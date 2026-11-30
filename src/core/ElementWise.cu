@@ -21,6 +21,94 @@ constexpr void constexpr_for(Func &&func) {
 namespace cheddar {
 namespace kernel {
 
+// PERSEUS-T2: seeded EVK regeneration.  Each output word has a unique
+// counter, so no host-side polynomial staging or persistent ax limb is needed.
+struct SeedWords {
+  uint32_t w[8];
+};
+
+template <typename word>
+struct SeededAccumInput {
+  const word *bx;
+  const word *modup;
+  uint32_t seed[8];
+  int digit;
+  int bx_extra;
+  int modup_extra;
+};
+template <typename word>
+struct SeededAccumInputs {
+  SeededAccumInput<word> v[8];
+};
+
+template <typename word>
+__global__ void CPAccumSeededKernel(word *dst_b, word *dst_a,
+                                    const word *primes,
+                                    const make_signed_t<word> *inv_primes,
+                                    int num_q_primes, int degree,
+                                    int front_offset, int evk_total_count,
+                                    int total_count, int num_accum,
+                                    SeededAccumInputs<word> inputs) {
+  using signed_word = make_signed_t<word>;
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= total_count) return;
+  int prime_index = i / degree;
+  word prime = basic::StreamingLoadConst(primes + prime_index);
+  signed_word inv_prime = basic::StreamingLoadConst(inv_primes + prime_index);
+  bool aux = prime_index >= num_q_primes;
+  word result_b = 0;
+  word result_a = 0;
+#pragma unroll 1
+  for (int k = 0; k < 8; ++k) {
+    if (k >= num_accum) break;
+    const auto &in = inputs.v[k];
+    int src_index = aux ? i + in.bx_extra : i;
+    int common_index = aux ? i + in.modup_extra : i;
+    word m = basic::StreamingLoad(in.modup + common_index);
+    word bx = basic::StreamingLoad(in.bx + src_index);
+    int evk_index = front_offset + (aux ? src_index : i);
+    word ax;
+    uint32_t block_words[16];
+    chacha::Block(in.seed,
+                  static_cast<uint64_t>(in.digit) * evk_total_count +
+                      (evk_index & ~15),
+                  block_words);
+    uint32_t rnd = block_words[evk_index & 15];
+    if constexpr (std::is_same_v<word, uint32_t>)
+      ax = static_cast<word>((static_cast<uint64_t>(rnd) * prime) >> 32);
+    else
+      ax = static_cast<word>(rnd % prime);
+    result_b = basic::Add(result_b, basic::MultMontgomery(m, bx, prime, inv_prime), prime);
+    result_a = basic::Add(result_a, basic::MultMontgomery(m, ax, prime, inv_prime), prime);
+  }
+  dst_b[i] = result_b;
+  dst_a[i] = result_a;
+}
+
+template <typename word>
+__global__ void FillChaCha12UniformKernel(word *dst, const word *primes,
+                                          int num_total, int degree,
+                                          SeedWords seed, int digit) {
+  int index = blockIdx.x * blockDim.x + threadIdx.x;
+  int count = num_total * degree;
+  if (index >= count) return;
+  const int first = index * 16;
+  uint32_t random[16];
+  chacha::Block(seed.w, static_cast<uint64_t>(digit) * count + first,
+               random);
+#pragma unroll
+  for (int lane = 0; lane < 16 && first + lane < count; ++lane) {
+    int element = first + lane;
+    int prime_index = element / degree;
+    word prime = basic::StreamingLoadConst(primes + prime_index);
+    if constexpr (std::is_same_v<word, uint32_t>) {
+      dst[element] = static_cast<word>((static_cast<uint64_t>(random[lane]) * prime) >> 32);
+    } else {
+      dst[element] = static_cast<word>(random[lane]) % prime;
+    }
+  }
+}
+
 // ----- ElementWise functions ----- //
 
 // The order of arguments is:
@@ -1394,6 +1482,24 @@ void ElementWiseHandler<word>::CAccum(
 }
 
 template <typename word>
+void ElementWiseHandler<word>::FillSeededAx(DeviceVector<word> &dst,
+                                             const NPInfo &np,
+                                             const uint32_t seed[8],
+                                             int digit) const {
+  const int degree = param_.degree_;
+  const int count = np.GetNumTotal() * degree;
+  AssertTrue(static_cast<int>(dst.size()) == count,
+             "FillSeededAx: destination size mismatch");
+  kernel::SeedWords words{};
+  for (int i = 0; i < 8; ++i) words.w[i] = seed[i];
+  const int blocks = (count + 16 * kernel_block_dim_ - 1) /
+                     (16 * kernel_block_dim_);
+  kernel::FillChaCha12UniformKernel<word><<<blocks, kernel_block_dim_>>>(
+      dst.data(), param_.GetPrimesPtr(np), np.GetNumTotal(), degree, words,
+      digit);
+}
+
+template <typename word>
 void ElementWiseHandler<word>::PAccum(
     std::vector<DvView<word>> &dst, const NPInfo &np,
     const std::vector<std::vector<DvConstView<word>>> &ct_srcs,
@@ -1432,6 +1538,39 @@ void ElementWiseHandler<word>::PAccum(
     PMult(tmp_view, np, ct_srcs.at(i), common_srcs.at(i));
     Add(dst, np, tmp_const_view, dst_const_view);
   }
+}
+
+template <typename word>
+void ElementWiseHandler<word>::PAccumSeeded(
+    std::vector<DvView<word>> &dst, const NPInfo &np,
+    const std::vector<DvConstView<word>> &bx_srcs,
+    const std::vector<std::array<uint32_t, 8>> &seeds,
+    const std::vector<int> &digits,
+    const std::vector<DvConstView<word>> &modup_srcs,
+    int front_offset, int evk_total_count) const {
+  AssertTrue(dst.size() == 2, "PAccumSeeded requires two destination polynomials");
+  const int num_accum = static_cast<int>(bx_srcs.size());
+  AssertTrue(num_accum > 0 && num_accum <= 8,
+             "PAccumSeeded supports one through eight accumulations");
+  AssertTrue(seeds.size() == bx_srcs.size() && digits.size() == bx_srcs.size() &&
+                 modup_srcs.size() == bx_srcs.size(),
+             "PAccumSeeded input size mismatch");
+  kernel::SeededAccumInputs<word> inputs{};
+  const int q_size = np.GetNumQ() * param_.degree_;
+  for (int i = 0; i < num_accum; ++i) {
+    inputs.v[i].bx = bx_srcs[i].data();
+    inputs.v[i].modup = modup_srcs[i].data();
+    inputs.v[i].digit = digits[i];
+    inputs.v[i].bx_extra = bx_srcs[i].QSize() - q_size;
+    inputs.v[i].modup_extra = modup_srcs[i].QSize() - q_size;
+    for (int j = 0; j < 8; ++j) inputs.v[i].seed[j] = seeds[i][j];
+  }
+  const int total_count = np.GetNumTotal() * param_.degree_;
+  const int blocks = (total_count + kernel_block_dim_ - 1) / kernel_block_dim_;
+  kernel::CPAccumSeededKernel<word><<<blocks, kernel_block_dim_>>>(
+      dst[0].data(), dst[1].data(), param_.GetPrimesPtr(np),
+      param_.GetInvPrimesPtr(np), np.GetNumQ(), param_.degree_, front_offset,
+      evk_total_count, total_count, num_accum, inputs);
 }
 
 template <typename word>

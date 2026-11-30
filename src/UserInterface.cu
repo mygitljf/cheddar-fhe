@@ -5,6 +5,8 @@
 #include "common/PrimeUtils.h"
 #include "common/PtrList.h"
 
+#include <cstdlib>
+
 namespace cheddar {
 
 namespace kernel {
@@ -351,13 +353,15 @@ void UserInterface<word>::PrepareBasicEvks() {
     // We can simplify SparseToDenseKey
     // TODO: this key has beta times higher error than necessary
     auto &std_key = evk_map_.at(EvkMap<word>::kSparseToDenseKeyIndex);
-    int beta = DivCeil(L, alpha);
-    std::vector<DvView<word>> std_key_view = std_key.ViewVector(0);
-    std::vector<std::vector<DvConstView<word>>> std_key_accum_inputs;
-    for (int i = 0; i < beta; i++) {
-      std_key_accum_inputs.push_back(std_key.ConstViewVector(i));
+    if (!std_key.IsSeeded()) {
+      int beta = DivCeil(L, alpha);
+      std::vector<DvView<word>> std_key_view = std_key.ViewVector(0);
+      std::vector<std::vector<DvConstView<word>>> std_key_accum_inputs;
+      for (int i = 0; i < beta; i++) {
+        std_key_accum_inputs.push_back(std_key.ConstViewVector(i));
+      }
+      context_->elem_handler_.Accum(std_key_view, np, std_key_accum_inputs);
     }
-    context_->elem_handler_.Accum(std_key_view, np, std_key_accum_inputs);
   }
 }
 
@@ -422,6 +426,26 @@ void UserInterface<word>::PrepareEvk(int key_idx, const NPInfo &np,
   evk_map_.try_emplace(key_idx, np, beta);
   Evk &evk = evk_map_.at(key_idx);
 
+  // PERSEUS-T2: seeded EVKs keep only bx.  A stable per-key/digit seed makes
+  // ax reproducible in every consumer while removing its persistent VRAM.
+  const char *seeded_env = std::getenv("CHEDDAR_SEEDED_EVK");
+  const bool seeded = (seeded_env != nullptr && std::atoi(seeded_env) != 0) &&
+                      key_idx != EvkMap<word>::kSparseToDenseKeyIndex;
+  uint32_t seed[8]{};
+  if (seeded) {
+    uint64_t state = 0x243f6a8885a308d3ULL ^ static_cast<uint64_t>(key_idx);
+    auto splitmix = [&]() {
+      state += 0x9e3779b97f4a7c15ULL;
+      uint64_t z = state;
+      z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+      z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+      return static_cast<uint32_t>(z ^ (z >> 31));
+    };
+    for (auto &v : seed) v = splitmix();
+    evk.SetSeed(seed);
+    evk.ax_.clear();
+  }
+
   // 1. Prepare primes
   const word *primes = context_->param_.GetPrimesPtr(np);
   const make_signed_t<word> *inv_primes = context_->param_.GetInvPrimesPtr(np);
@@ -430,11 +454,19 @@ void UserInterface<word>::PrepareEvk(int key_idx, const NPInfo &np,
   // bx = -ax * encryption_secret + target_secret * const + error
   for (int i = 0; i < beta; i++) {
     // Preparing the encryption of 0
-    SampleRandomPolynomial(evk.ax_.at(i), np);
+    Dv ax_tmp(np.GetNumTotal() * degree);
+    if (seeded) {
+      context_->elem_handler_.FillSeededAx(ax_tmp, np, seed, i);
+    } else {
+      SampleRandomPolynomial(evk.ax_.at(i), np);
+      CopyDeviceToDevice(ax_tmp, evk.ax_.at(i));
+    }
     Dv ex_dv(np.GetNumTotal() * degree);
     SampleError(ex_dv, np);
 
-    auto evk_temp = evk.ViewVector(i);
+    std::vector<DvView<word>> evk_temp;
+    evk_temp.push_back(evk.bx_.at(i).View(np.num_aux_ * degree));
+    evk_temp.push_back(ax_tmp.View(np.num_aux_ * degree));
     OutputPtrList<word, 2> evk_ptr_list(evk_temp);
     InputPtrList<word, 1> ex(ex_dv.ConstView(np.num_aux_ * degree));
 
@@ -454,6 +486,7 @@ void UserInterface<word>::PrepareEvk(int key_idx, const NPInfo &np,
         primes + i * np.num_aux_, inv_primes + i * np.num_aux_,
         target_s_ptr + i * np.num_aux_ * degree,
         p_prod.data() + i * np.num_aux_);
+    if (seeded) cudaStreamSynchronize(cudaStreamLegacy);
   }
 }
 

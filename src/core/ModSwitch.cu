@@ -439,8 +439,10 @@ void ModSwitchHandler<word>::ModUp(std::vector<DvView<word>> &dst,
   AssertTrue(static_cast<int>(dst.size()) == beta_, "ModUp dst size mismatch");
 
   // Do NTT
-  DeviceVector<word> src_intt(num_q_primes * degree);
-  DvView<word> src_intt_view = src_intt.View(0, 0);
+  if (src_intt_scratch_.size() < static_cast<size_t>(num_q_primes * degree))
+    src_intt_scratch_.resize(num_q_primes * degree);
+  DvView<word> src_intt_view(src_intt_scratch_.data(),
+                            num_q_primes * degree, 0);
   ntt_handler_.INTTAndMultConst(src_intt_view, np, src,
                                 mod_up1_.ConstView(0, 0), true);
 
@@ -498,7 +500,7 @@ void ModSwitchHandler<word>::ModUp(std::vector<DvView<word>> &dst,
         kMaxNumAccum * (kUnrollNumber * kNumThreadsX) * sizeof(signed_word);
 
     const signed_word *src_ptr = reinterpret_cast<const signed_word *>(
-        src_intt.data() + prime_index_start * degree);
+        src_intt_scratch_.data() + prime_index_start * degree);
 
     kernel::ModSwitchMatrixMult<word><<<grid_dim, block_dim, smem_size>>>(
         dst_i.data(), primes, inv_primes, src_len, dst_len, prime_index_start,
@@ -579,24 +581,25 @@ void ModSwitchHandler<word>::ModDownWorker(DvView<word> &dst,
   int src_len = np_src.GetNumTotal() - np_non_intt.GetNumTotal();
   int dst_len = np_dst.GetNumTotal();
 
-  DeviceVector<word> src_extend_temp;
   if (!kFuseModDownEpilogue && type != ModDownType::ModDown) {
-    src_extend_temp.resize(src.TotalSize());
-    std::vector<DvView<word>> src_extend_temp_view{
-        src_extend_temp.View(src.AuxSize(), 0)};
+    if (src_extend_scratch_.size() < static_cast<size_t>(src.TotalSize()))
+      src_extend_scratch_.resize(src.TotalSize());
+    std::vector<DvView<word>> src_extend_temp_view{DvView<word>(
+        src_extend_scratch_.data(), src.TotalSize(), src.AuxSize())};
     DvConstView<word> padding_view(entire_padding_.data(), np_src.GetNumTotal(),
                                    num_src_aux);
     elem_handler_.MultConst(src_extend_temp_view, np_src, {src}, padding_view);
   }
   DvConstView<word> src_view =
       (!kFuseModDownEpilogue && type != ModDownType::ModDown)
-          ? src_extend_temp.ConstView(src.AuxSize())
+          ? DvConstView<word>(src_extend_scratch_.data(), src.TotalSize(),
+                              src.AuxSize())
           : src;
 
   // Performing INTTForModDown
-  DeviceVector<word> src_intt(src_len * degree);
-
-  DvView<word> src_intt_view = src_intt.View(0, 0);
+  if (src_intt_scratch_.size() < static_cast<size_t>(src_len * degree))
+    src_intt_scratch_.resize(src_len * degree);
+  DvView<word> src_intt_view(src_intt_scratch_.data(), src_len * degree, 0);
   DvConstView<word> const1 =
       (type == ModDownType::ModDown
            ? mod_down1_.ConstView(num_src_aux)
@@ -610,7 +613,7 @@ void ModSwitchHandler<word>::ModDownWorker(DvView<word> &dst,
   const signed_word *inv_primes = param_.GetInvPrimesPtr(np_dst);
 
   const signed_word *src_ptr =
-      reinterpret_cast<const signed_word *>(src_intt.data());
+      reinterpret_cast<const signed_word *>(src_intt_scratch_.data());
   const signed_word *bconv_table =
       (type == ModDownType::ModDown
            ? mod_down2_.data()

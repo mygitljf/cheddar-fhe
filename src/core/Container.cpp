@@ -236,7 +236,9 @@ EvaluationKey<word>::EvaluationKey(const NPInfo &num_primes /*= NPInfo{}*/,
 
 template <typename word>
 int EvaluationKey<word>::GetBeta() const {
-  AssertTrue(bx_.size() == ax_.size(), "Evk beta mismatch");
+  if (!seeded_) {
+    AssertTrue(bx_.size() == ax_.size(), "Evk beta mismatch");
+  }
   return bx_.size();
 }
 
@@ -251,7 +253,7 @@ NPInfo EvaluationKey<word>::GetNP() const {
                "Evaluation key num primes mismatch");
     for (int i = 0; i < beta; i++) {
       AssertTrue(bx_[i].size() == size, "Evk DV size mismatch");
-      AssertTrue(ax_[i].size() == size, "Evk DV size mismatch");
+      if (!seeded_) AssertTrue(ax_[i].size() == size, "Evk DV size mismatch");
     }
   }
   return this->num_primes_;
@@ -264,7 +266,7 @@ void EvaluationKey<word>::ModifyNP(const NPInfo &num_primes) {
   int new_size = num_primes.GetNumTotal() * Base::degree_;
   for (int i = 0; i < beta; i++) {
     bx_[i].resize(new_size);
-    ax_[i].resize(new_size);
+    if (!seeded_) ax_[i].resize(new_size);
   }
 }
 
@@ -289,6 +291,7 @@ DvConstView<word> EvaluationKey<word>::BxConstView(
 template <typename word>
 DvView<word> EvaluationKey<word>::AxView(int index,
                                          int np_front_ignore /*= 0*/) {
+  AssertTrue(!seeded_, "Seeded evaluation keys do not expose ax_ storage");
   int aux_size = this->num_primes_.num_aux_ * Base::degree_;
   int front_offset = np_front_ignore * Base::degree_;
   AssertTrue(index < GetBeta(), "Evk index out of range");
@@ -298,6 +301,7 @@ DvView<word> EvaluationKey<word>::AxView(int index,
 template <typename word>
 DvConstView<word> EvaluationKey<word>::AxConstView(
     int index, int np_front_ignore /*= 0*/) const {
+  AssertTrue(!seeded_, "Seeded evaluation keys do not expose ax_ storage");
   int aux_size = this->num_primes_.num_aux_ * Base::degree_;
   int front_offset = np_front_ignore * Base::degree_;
   AssertTrue(index < GetBeta(), "Evk index out of range");

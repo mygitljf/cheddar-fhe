@@ -49,6 +49,23 @@ class HoistHandler {
 
   std::map<int, std::map<int, Pt>> hoist_pt_map_;
 
+  // Reused device-side pointer tables.  Their allocation used to occur on
+  // every BS/GS call, creating a host-to-device micro-copy stream and a large
+  // amount of allocator churn in long bootstraps.
+  mutable DeviceVector<const word *> bs_modup_ptrs_;
+  mutable DeviceVector<const word *> bs_key_a_ptrs_;
+  mutable DeviceVector<const word *> bs_key_b_ptrs_;
+  mutable DeviceVector<word *> bs_dst_b_ptrs_;
+  mutable DeviceVector<word *> bs_dst_a_ptrs_;
+  mutable DeviceVector<word> bs_key_extra_;
+  mutable DeviceVector<word> bs_galois_factors_;
+  mutable DeviceVector<const word *> gs_bx_ptrs_;
+  mutable DeviceVector<const word *> gs_ax_ptrs_;
+  mutable DeviceVector<const word *> gs_mx_ptrs_;
+  mutable DeviceVector<word *> gs_dst_b_ptrs_;
+  mutable DeviceVector<word *> gs_dst_a_ptrs_;
+  mutable std::vector<Dv> bs_seeded_ax_cache_;
+
   // initialization-related methods
   void ExtractBSIndices(const PlainHoistMap &hoist_map);
   void CompilePlaintexts(ConstContextPtr<word> context,

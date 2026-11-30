@@ -1,9 +1,11 @@
 #pragma once
 
 #include <vector>
+#include <array>
 
 #include "core/DeviceVector.h"
 #include "core/Parameter.h"
+#include "core/ChaChaRegen.cuh"
 
 // ElementWise functions all have the same structure, which we
 
@@ -104,9 +106,20 @@ class ElementWiseHandler {
   void PAccum(std::vector<DvView<word>> &dst, const NPInfo &np,
               const std::vector<std::vector<DvConstView<word>>> &ct_srcs,
               const std::vector<DvConstView<word>> &pt_srcs) const;
+  void PAccumSeeded(std::vector<DvView<word>> &dst, const NPInfo &np,
+                    const std::vector<DvConstView<word>> &bx_srcs,
+                    const std::vector<std::array<uint32_t, 8>> &seeds,
+                    const std::vector<int> &digits,
+                    const std::vector<DvConstView<word>> &modup_srcs,
+                    int front_offset, int evk_total_count) const;
   void CAccum(std::vector<DvView<word>> &dst, const NPInfo &np,
               const std::vector<std::vector<DvConstView<word>>> &ct_srcs,
               const std::vector<DvConstView<word>> &const_srcs) const;
+
+  // PERSEUS-T2: regenerate one seeded EVK polynomial on the device.
+  void FillSeededAx(DeviceVector<word> &dst, const NPInfo &np,
+                    const uint32_t seed[8],
+                    int digit) const;
 
   // Special functions, only use it when you know what you are doing
   void ModUpToMax(DvView<word> &dst, const DvConstView<word> &src1) const;

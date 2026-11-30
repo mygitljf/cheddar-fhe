@@ -311,6 +311,24 @@ class EvaluationKey : public Container<word> {
   std::vector<DeviceVector<word>> bx_;
   std::vector<DeviceVector<word>> ax_;
 
+  // Seeded EVKs retain bx_ and regenerate ax_ in the consuming kernel.  The
+  // fields are present for every word type so serialized/container code keeps
+  // one stable layout.  Runtime regeneration is currently enabled for the
+  // uint32_t backend only.
+  uint32_t seed_[8] = {};
+  bool seeded_ = false;
+
+  bool IsSeeded() const { return seeded_; }
+  const uint32_t *Seed() const { return seed_; }
+  void SetSeed(const uint32_t seed[8]) {
+    for (int i = 0; i < 8; ++i) seed_[i] = seed[i];
+    seeded_ = true;
+  }
+  void ClearSeed() {
+    seeded_ = false;
+    for (auto &seed_word : seed_) seed_word = 0;
+  }
+
   /**
    * @brief Get beta, the number of polynomials in each vector of the evaluation
    * key.

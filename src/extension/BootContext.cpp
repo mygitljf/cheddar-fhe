@@ -365,6 +365,21 @@ void BootContext<word>::Boot(Ct &res, const Ct &input,
 }
 
 template <typename word>
+void BootContext<word>::BootBatch(std::vector<Ct *> &res,
+                                  const std::vector<const Ct *> &inputs,
+                                  const EvkMap<word> &evk_map,
+                                  bool min_ks) const {
+  AssertTrue(res.size() == inputs.size(), "BootBatch size mismatch");
+  AssertTrue(inputs.size() >= 2 && inputs.size() <= 8,
+             "BootBatch supports K in [2, 8]");
+  for (size_t i = 0; i < inputs.size(); ++i) {
+    AssertTrue(res[i] != nullptr && inputs[i] != nullptr,
+               "BootBatch received a null ciphertext");
+    Boot(*res[i], *inputs[i], evk_map, min_ks);
+  }
+}
+
+template <typename word>
 void BootContext<word>::Trace(Ct &res, int start_rot_dist, int num_accum,
                               const Ct &input,
                               const EvkMap<word> &evk_map) const {

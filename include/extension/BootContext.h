@@ -139,6 +139,13 @@ class BootContext : public Context<word>,
   void Boot(Ct &res, const Ct &input, const EvkMap<word> &evk_map,
             bool min_ks = false) const;
 
+  // Boot a same-level batch through the common prepared context.  The
+  // interface keeps ownership with the caller and permits an implementation
+  // to fuse CtS, EvalMod, and StC launches without changing single-boot code.
+  void BootBatch(std::vector<Ct *> &res,
+                 const std::vector<const Ct *> &inputs,
+                 const EvkMap<word> &evk_map, bool min_ks = false) const;
+
   // Other functions...
 
   /**

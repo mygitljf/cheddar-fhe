@@ -72,6 +72,11 @@ class ModSwitchHandler {
 
   Dv entire_padding_;
 
+  // ModUp/ModDown execute on the legacy stream and are serialized by the
+  // context. Keep their transient buffers resident between calls.
+  mutable Dv src_intt_scratch_;
+  mutable Dv src_extend_scratch_;
+
   // heuristic CUDA kernel block number;
   static constexpr int block_dim_ = 256;
   static inline bool cm_populated_ = false;

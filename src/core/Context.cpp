@@ -637,10 +637,59 @@ void Context<word>::MultKeyNoModDown(Ct &accum, const std::vector<Dv> &a_modup,
   std::vector<std::vector<DvConstView<word>>> key_views;
   std::vector<DvConstView<word>> modup_view;
 
+  if (key.IsSeeded() && key.ax_.empty()) {
+    std::vector<DvConstView<word>> seeded_bx;
+    std::vector<DvConstView<word>> seeded_modup;
+    std::vector<std::array<uint32_t, 8>> seeded_seeds;
+    std::vector<int> seeded_digits;
+    seeded_bx.reserve(beta);
+    seeded_modup.reserve(beta);
+    seeded_seeds.reserve(beta);
+    seeded_digits.reserve(beta);
+    for (int i = 0; i < beta; ++i) {
+      int prime_index_end = Min((i + 1) * num_aux, padded_num_q);
+      if (prime_index_end <= prime_offset) continue;
+      seeded_bx.push_back(key.BxConstView(i, prime_offset));
+      seeded_modup.push_back(a_modup.at(i).ConstView(num_aux * param_.degree_));
+      std::array<uint32_t, 8> seed{};
+      for (int j = 0; j < 8; ++j) seed[j] = key.Seed()[j];
+      seeded_seeds.push_back(seed);
+      seeded_digits.push_back(i);
+    }
+    elem_handler_.PAccumSeeded(accum_views, np, seeded_bx, seeded_seeds,
+                               seeded_digits, seeded_modup,
+                               prime_offset * param_.degree_,
+                               key.GetNP().GetNumTotal() * param_.degree_);
+    return;
+  }
+
+  // PERSEUS-T2: seeded keys regenerate ax into short-lived scratch limbs.
+  // bx remains resident and the scratch is released after the asynchronous
+  // accumulation, so setup never retains the second EVK polynomial.
+  std::vector<Dv> seeded_ax;
+  if (key.IsSeeded()) seeded_ax.reserve(beta);
+
   for (int i = 0; i < beta; i++) {
     int prime_index_end = Min((i + 1) * num_aux, padded_num_q);
     if (prime_index_end <= prime_offset) continue;
-    key_views.push_back(key.ConstViewVector(i, prime_offset));
+    if (key.IsSeeded()) {
+      if (key.ax_.empty()) {
+        seeded_ax.emplace_back(key.GetNP().GetNumTotal() * param_.degree_);
+        elem_handler_.FillSeededAx(seeded_ax.back(), key.GetNP(), key.Seed(), i);
+      }
+      const int front_offset = prime_offset * param_.degree_;
+      const auto ax_view = key.ax_.empty()
+                               ? seeded_ax.back().ConstView(
+                                     key.GetNP().num_aux_ * param_.degree_,
+                                     front_offset)
+                               : key.ax_.at(i).ConstView(
+                                     key.GetNP().num_aux_ * param_.degree_,
+                                     front_offset);
+      key_views.push_back({key.BxConstView(i, prime_offset),
+                           ax_view});
+    } else {
+      key_views.push_back(key.ConstViewVector(i, prime_offset));
+    }
     modup_view.push_back(a_modup.at(i).ConstView(num_aux * param_.degree_));
   }
   elem_handler_.PAccum(accum_views, np, key_views, modup_view);

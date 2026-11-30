@@ -256,6 +256,11 @@ void HoistHandler<word>::BSFusedKeyMult(
   HostVector<word *> dst_a_ptrs(num_rotations, nullptr);
   HostVector<word> key_extra(num_rotations, 0);
   HostVector<word> galois_factors_h(num_rotations, 0);
+  // PERSEUS-T2: seeded EVKs regenerate ax into operation-local scratch.
+  const size_t seeded_count = static_cast<size_t>(num_accum) * num_rotations;
+  if (bs_seeded_ax_cache_.size() < seeded_count)
+    bs_seeded_ax_cache_.resize(seeded_count);
+  size_t seeded_slot = 0;
 
   for (int i = 0; i < num_rotations; i++) {
     // keys
@@ -263,13 +268,38 @@ void HoistHandler<word>::BSFusedKeyMult(
       key_b_ptrs[i * num_accum + j] =
           keys.GetRotationKey(rotations[i]).bx_[j + num_accum_offset].data() +
           prime_offset * context->param_.degree_;
-      key_a_ptrs[i * num_accum + j] =
-          keys.GetRotationKey(rotations[i]).ax_[j + num_accum_offset].data() +
-          prime_offset * context->param_.degree_;
+      const Evk &rotation_key = keys.GetRotationKey(rotations[i]);
+      if (rotation_key.IsSeeded()) {
+        if (rotation_key.ax_.empty()) {
+          Dv &seeded_ax = bs_seeded_ax_cache_.at(seeded_slot++);
+          const int seeded_size = rotation_key.GetNP().GetNumTotal() *
+                                  context->param_.degree_;
+          if (seeded_ax.size() < static_cast<size_t>(seeded_size))
+            seeded_ax.resize(seeded_size);
+          context->elem_handler_.FillSeededAx(
+              seeded_ax, rotation_key.GetNP(), rotation_key.Seed(),
+              j + num_accum_offset);
+          key_a_ptrs[i * num_accum + j] = seeded_ax.data() +
+                                          prime_offset * context->param_.degree_;
+        } else {
+          key_a_ptrs[i * num_accum + j] =
+              rotation_key.ax_[j + num_accum_offset].data() +
+              prime_offset * context->param_.degree_;
+        }
+      } else {
+        key_a_ptrs[i * num_accum + j] =
+            rotation_key.ax_[j + num_accum_offset].data() +
+            prime_offset * context->param_.degree_;
+      }
     }
     const Evk &key = keys.GetRotationKey(rotations[i]);
-    DvConstView<word> key_view = key.AxConstView(0, prime_offset);
-    key_extra[i] = key_view.QSize() - num_q_primes * context->param_.degree_;
+    if (key.IsSeeded()) {
+      key_extra[i] = key.BxConstView(0, prime_offset).QSize() -
+                     num_q_primes * context->param_.degree_;
+    } else {
+      DvConstView<word> key_view = key.AxConstView(0, prime_offset);
+      key_extra[i] = key_view.QSize() - num_q_primes * context->param_.degree_;
+    }
 
     // dst
     dst_b_ptrs[i] = res.at(rotations[i]).bx_.data();
@@ -291,20 +321,20 @@ void HoistHandler<word>::BSFusedKeyMult(
   }
   int num_primes = np.GetNumTotal();
 
-  DeviceVector<const word *> modup_d_ptrs(num_accum);
-  DeviceVector<const word *> key_a_d_ptrs(num_accum * num_rotations);
-  DeviceVector<const word *> key_b_d_ptrs(num_accum * num_rotations);
-  DeviceVector<word *> dst_b_d_ptrs(num_rotations);
-  DeviceVector<word *> dst_a_d_ptrs(num_rotations);
-  DeviceVector<word> key_extra_d(num_rotations);
-  DeviceVector<word> galois_factors(num_rotations);
-  CopyHostToDevice(modup_d_ptrs, modup_ptrs);
-  CopyHostToDevice(key_a_d_ptrs, key_a_ptrs);
-  CopyHostToDevice(key_b_d_ptrs, key_b_ptrs);
-  CopyHostToDevice(dst_b_d_ptrs, dst_b_ptrs);
-  CopyHostToDevice(dst_a_d_ptrs, dst_a_ptrs);
-  CopyHostToDevice(key_extra_d, key_extra);
-  CopyHostToDevice(galois_factors, galois_factors_h);
+  if (bs_modup_ptrs_.size() != static_cast<size_t>(num_accum)) bs_modup_ptrs_.resize(num_accum);
+  if (bs_key_a_ptrs_.size() != static_cast<size_t>(num_accum * num_rotations)) bs_key_a_ptrs_.resize(num_accum * num_rotations);
+  if (bs_key_b_ptrs_.size() != static_cast<size_t>(num_accum * num_rotations)) bs_key_b_ptrs_.resize(num_accum * num_rotations);
+  if (bs_dst_b_ptrs_.size() != static_cast<size_t>(num_rotations)) bs_dst_b_ptrs_.resize(num_rotations);
+  if (bs_dst_a_ptrs_.size() != static_cast<size_t>(num_rotations)) bs_dst_a_ptrs_.resize(num_rotations);
+  if (bs_key_extra_.size() != static_cast<size_t>(num_rotations)) bs_key_extra_.resize(num_rotations);
+  if (bs_galois_factors_.size() != static_cast<size_t>(num_rotations)) bs_galois_factors_.resize(num_rotations);
+  CopyHostToDevice(bs_modup_ptrs_, modup_ptrs);
+  CopyHostToDevice(bs_key_a_ptrs_, key_a_ptrs);
+  CopyHostToDevice(bs_key_b_ptrs_, key_b_ptrs);
+  CopyHostToDevice(bs_dst_b_ptrs_, dst_b_ptrs);
+  CopyHostToDevice(bs_dst_a_ptrs_, dst_a_ptrs);
+  CopyHostToDevice(bs_key_extra_, key_extra);
+  CopyHostToDevice(bs_galois_factors_, galois_factors_h);
 
   const word *primes = context->param_.GetPrimesPtr(np);
   const make_signed_t<word> *inv_primes = context->param_.GetInvPrimesPtr(np);
@@ -319,10 +349,10 @@ void HoistHandler<word>::BSFusedKeyMult(
     if (num_accum > num_accum_padded) return;
     if (num_accum <= (1 << (i - 1))) return;
     kernel::BSFusedKernel<word, num_accum_padded><<<grid_dim, block_dim>>>(
-        dst_b_d_ptrs.data(), dst_a_d_ptrs.data(), modup_d_ptrs.data(),
-        key_b_d_ptrs.data(), key_a_d_ptrs.data(), num_accum, num_rotations,
-        primes, inv_primes, num_q_primes, key_extra_d.data(),
-        input_bx_pseudo_modup.data(), galois_factors.data());
+        bs_dst_b_ptrs_.data(), bs_dst_a_ptrs_.data(), bs_modup_ptrs_.data(),
+        bs_key_b_ptrs_.data(), bs_key_a_ptrs_.data(), num_accum, num_rotations,
+        primes, inv_primes, num_q_primes, bs_key_extra_.data(),
+        input_bx_pseudo_modup.data(), bs_galois_factors_.data());
   });
 }
 
@@ -410,16 +440,16 @@ void HoistHandler<word>::GSFusedPAccum(ConstContextPtr<word> context,
   }
 
   // Copy to device
-  DeviceVector<const word *> bx_d_ptrs(num_bs);
-  DeviceVector<const word *> ax_d_ptrs(num_bs);
-  DeviceVector<const word *> mx_d_ptrs(num_gs * num_bs);
-  DeviceVector<word *> dst_b_d_ptrs(num_gs);
-  DeviceVector<word *> dst_a_d_ptrs(num_gs);
-  CopyHostToDevice(bx_d_ptrs, bx_ptrs);
-  CopyHostToDevice(ax_d_ptrs, ax_ptrs);
-  CopyHostToDevice(mx_d_ptrs, mx_ptrs);
-  CopyHostToDevice(dst_b_d_ptrs, dst_b_ptrs);
-  CopyHostToDevice(dst_a_d_ptrs, dst_a_ptrs);
+  if (gs_bx_ptrs_.size() != static_cast<size_t>(num_bs)) gs_bx_ptrs_.resize(num_bs);
+  if (gs_ax_ptrs_.size() != static_cast<size_t>(num_bs)) gs_ax_ptrs_.resize(num_bs);
+  if (gs_mx_ptrs_.size() != static_cast<size_t>(num_gs * num_bs)) gs_mx_ptrs_.resize(num_gs * num_bs);
+  if (gs_dst_b_ptrs_.size() != static_cast<size_t>(num_gs)) gs_dst_b_ptrs_.resize(num_gs);
+  if (gs_dst_a_ptrs_.size() != static_cast<size_t>(num_gs)) gs_dst_a_ptrs_.resize(num_gs);
+  CopyHostToDevice(gs_bx_ptrs_, bx_ptrs);
+  CopyHostToDevice(gs_ax_ptrs_, ax_ptrs);
+  CopyHostToDevice(gs_mx_ptrs_, mx_ptrs);
+  CopyHostToDevice(gs_dst_b_ptrs_, dst_b_ptrs);
+  CopyHostToDevice(gs_dst_a_ptrs_, dst_a_ptrs);
 
   const word *primes = context->param_.GetPrimesPtr(np);
   const make_signed_t<word> *inv_primes = context->param_.GetInvPrimesPtr(np);
@@ -431,8 +461,8 @@ void HoistHandler<word>::GSFusedPAccum(ConstContextPtr<word> context,
     if (num_bs > num_bs_padded) return;
     if (num_bs <= (1 << (i - 1))) return;
     kernel::GSFusedKernel<word, num_bs_padded><<<grid_dim, block_dim>>>(
-        dst_b_d_ptrs.data(), dst_a_d_ptrs.data(), bx_d_ptrs.data(),
-        ax_d_ptrs.data(), mx_d_ptrs.data(), num_bs, num_gs, primes, inv_primes);
+        gs_dst_b_ptrs_.data(), gs_dst_a_ptrs_.data(), gs_bx_ptrs_.data(),
+        gs_ax_ptrs_.data(), gs_mx_ptrs_.data(), num_bs, num_gs, primes, inv_primes);
   });
 }
 
