@@ -16,6 +16,7 @@ set (CMAKE_CUDA_ARCHITECTURES 60 61 70 75 80 86 89 90)
 
 # dependencies
 find_package(CUDAToolkit 11.8 REQUIRED)
+find_library(CUBLASLT_LIBRARY cublasLt PATHS ${CUDAToolkit_LIBRARY_DIR} /usr/local/cuda-12.6/lib64 REQUIRED)
 
 include(FetchContent)
 option(BUILD_TESTS OFF)
@@ -71,6 +72,9 @@ if(ENABLE_EXTENSION)
     src/extension/Hoist.cu
     src/extension/LinearTransform.cpp
     src/extension/StripedMatrix.cpp
+    src/extension/StcFirst.cu
+    src/extension/Pcmm.cu
+    src/extension/Ccmm.cu
   )
 endif()
 
@@ -89,7 +93,7 @@ else()
 endif()
 
 target_link_libraries(cheddar
-  PUBLIC CUDA::cudart rmm ${MATH_LIB}
+  PUBLIC CUDA::cudart ${CUBLASLT_LIBRARY} rmm ${MATH_LIB}
 )
 
 target_include_directories(cheddar

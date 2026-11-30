@@ -380,6 +380,102 @@ void BootContext<word>::BootBatch(std::vector<Ct *> &res,
 }
 
 template <typename word>
+double BootContext<word>::GetEvalModEndScale() const {
+  AssertTrue(eval_mod_ != nullptr, "EvalMod not prepared");
+  return eval_mod_->end_scale_;
+}
+
+template <typename word>
+void BootContext<word>::SlotToCoeffToCoeffDomain(
+    Ct &res, int num_slots, const Ct &input, const EvkMap<word> &evk_map,
+    bool min_ks) const {
+  Ct ntt_ct;
+  SlotToCoeff(ntt_ct, num_slots, input, evk_map, min_ks);
+  res.ModifyNP(ntt_ct.GetNP());
+  res.SetNumSlots(ntt_ct.GetNumSlots());
+  res.SetScale(ntt_ct.GetScale());
+  auto res_bx = res.BxView();
+  auto res_ax = res.AxView();
+  this->ntt_handler_.INTT(res_bx, ntt_ct.GetNP(), ntt_ct.BxConstView(), true);
+  this->ntt_handler_.INTT(res_ax, ntt_ct.GetNP(), ntt_ct.AxConstView(), true);
+}
+
+template <typename word>
+void BootContext<word>::SlotToCoeffToCoeffDomainAtLevel(
+    Ct &res, int num_slots, const Ct &input, const EvkMap<word> &evk_map,
+    int target_level, bool min_ks) const {
+  Ct ntt_ct, down;
+  SlotToCoeff(ntt_ct, num_slots, input, evk_map, min_ks);
+  this->LevelDown(down, ntt_ct, target_level);
+  res.ModifyNP(down.GetNP());
+  res.SetNumSlots(down.GetNumSlots());
+  res.SetScale(down.GetScale());
+  auto bx = res.BxView();
+  auto ax = res.AxView();
+  this->ntt_handler_.INTT(bx, down.GetNP(), down.BxConstView(), true);
+  this->ntt_handler_.INTT(ax, down.GetNP(), down.AxConstView(), true);
+}
+
+template <typename word>
+void BootContext<word>::BootFromCoeffDomain(
+    Ct &res, const Ct &input, const EvkMap<word> &evk_map, bool min_ks) const {
+  Ct ntt_ct;
+  ntt_ct.ModifyNP(input.GetNP());
+  ntt_ct.SetNumSlots(input.GetNumSlots());
+  ntt_ct.SetScale(input.GetScale());
+  auto ntt_bx = ntt_ct.BxView();
+  auto ntt_ax = ntt_ct.AxView();
+  this->ntt_handler_.NTT(ntt_bx, input.GetNP(), input.BxConstView(), true);
+  this->ntt_handler_.NTT(ntt_ax, input.GetNP(), input.AxConstView(), true);
+
+  // True Perseus StC-first continuation: input already underwent SlotToCoeff
+  // before coefficient-domain PCMM, so run ModUp -> Trace -> CtS -> EvalMod
+  // without a redundant trailing SlotToCoeff.
+  int half_degree = this->param_.degree_ / 2;
+  int input_num_slots = ntt_ct.GetNumSlots();
+  int num_slots = GetBootEnabledNumSlots(input_num_slots);
+  bool full_slot = (num_slots == half_degree);
+  AssertTrue(eval_mod_ != nullptr, "EvalMod not prepared");
+
+  Ct main_ct;
+  int input_level = this->param_.NPToLevel(ntt_ct.GetNP());
+  if (input_level > 0) {
+    this->LevelDown(main_ct, ntt_ct, 0);
+  } else {
+    this->Copy(main_ct, ntt_ct);
+  }
+
+  NPInfo min_np = this->param_.LevelToNP(-1);
+  AssertTrue(min_np.IsSubsetOf(main_ct.GetNP()), "BootFromCoeffDomain: Invalid input NP");
+  this->MultUnsafe(main_ct, main_ct, scaleup_const_, -1);
+
+  ModUpToMax(main_ct, main_ct, evk_map);
+
+  main_ct.SetNumSlots(half_degree);
+  Trace(main_ct, num_slots, (half_degree / num_slots), main_ct, evk_map);
+  main_ct.SetNumSlots(num_slots);
+
+  CoeffToSlot(main_ct, num_slots, main_ct, evk_map, min_ks);
+
+  main_ct.SetScale(eval_mod_->start_scale_);
+  if (full_slot) {
+    Ct ct_conj;
+    this->HConj(ct_conj, main_ct, evk_map.GetConjugationKey());
+    this->Add(res, main_ct, ct_conj);
+    this->Sub(ct_conj, ct_conj, main_ct);
+    this->MultImaginaryUnit(ct_conj, ct_conj);
+    EvaluateMod(res, res, evk_map.GetMultiplicationKey());
+    EvaluateMod(ct_conj, ct_conj, evk_map.GetMultiplicationKey());
+    this->MultImaginaryUnit(ct_conj, ct_conj);
+    this->Add(res, res, ct_conj);
+  } else {
+    this->HConjAdd(res, main_ct, main_ct, evk_map.GetConjugationKey());
+    EvaluateMod(res, res, evk_map.GetMultiplicationKey());
+  }
+  res.SetNumSlots(full_slot ? half_degree : num_slots * 2);
+}
+
+template <typename word>
 void BootContext<word>::Trace(Ct &res, int start_rot_dist, int num_accum,
                               const Ct &input,
                               const EvkMap<word> &evk_map) const {

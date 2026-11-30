@@ -146,6 +146,24 @@ class BootContext : public Context<word>,
                  const std::vector<const Ct *> &inputs,
                  const EvkMap<word> &evk_map, bool min_ks = false) const;
 
+  // Explicit coefficient-domain boundaries for StC-first matrix operators.
+  // Cheddar stores polynomial data in NTT form at normal operator boundaries.
+  // These helpers make the two transforms explicit so a coefficient-domain
+  // GPU operator can run between them without changing ciphertext semantics.
+  double GetEvalModEndScale() const;
+
+  void SlotToCoeffToCoeffDomain(Ct &res, int num_slots, const Ct &input,
+                                const EvkMap<word> &evk_map,
+                                bool min_ks = false) const;
+  void SlotToCoeffToCoeffDomainAtLevel(Ct &res, int num_slots,
+                                       const Ct &input,
+                                       const EvkMap<word> &evk_map,
+                                       int target_level,
+                                       bool min_ks = false) const;
+  void BootFromCoeffDomain(Ct &res, const Ct &input,
+                           const EvkMap<word> &evk_map,
+                           bool min_ks = false) const;
+
   // Other functions...
 
   /**
