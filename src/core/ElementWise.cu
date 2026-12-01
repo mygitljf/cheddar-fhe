@@ -40,7 +40,86 @@ struct SeededAccumInputs {
   SeededAccumInput<word> v[5];
 };
 
-template <typename word, bool use_original_slices>
+template <typename word>
+struct MultKeyStoredDigit {
+  const word *bx;
+  const word *ax;
+  const word *modup;
+  const word *orig_ptr;
+  int key_extra;
+  int modup_extra;
+  int orig_start;
+  int orig_end;
+};
+
+template <typename word, bool has_rx, bool do_permute, typename... Digits>
+__global__ void MultKeyFusedStoredKernel(
+    word *dst_b, word *dst_a, const word *primes,
+    const make_signed_t<word> *inv_primes, int num_q_primes,
+    const word *p_prod, const word *orig_b, const word *orig_a,
+    uint32_t inv_galois_factor, const Digits... digits) {
+  static_assert(sizeof...(Digits) > 0, "MultKeyFusedStoredKernel needs digits");
+  using signed_word = make_signed_t<word>;
+  const int log_degree = cm_log_degree();
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  const int prime_index = (i >> log_degree);
+  const word prime = basic::StreamingLoadConst(primes + prime_index);
+  const signed_word inv_prime =
+      basic::StreamingLoadConst(inv_primes + prime_index);
+  const bool aux_part = (prime_index >= num_q_primes);
+
+  word res_b = 0;
+  word res_a = 0;
+  (
+      [&] {
+        const int key_idx = aux_part ? i + digits.key_extra : i;
+        int mod_idx = aux_part ? i + digits.modup_extra : i;
+        const word *m_ptr = digits.modup;
+        if (digits.orig_ptr != nullptr && prime_index >= digits.orig_start &&
+            prime_index < digits.orig_end) {
+          m_ptr = digits.orig_ptr;
+          mod_idx = i;
+        }
+        const word m = basic::StreamingLoad(m_ptr + mod_idx);
+        const word kb = basic::StreamingLoad(digits.bx + key_idx);
+        const word ka = basic::StreamingLoad(digits.ax + key_idx);
+        res_b = basic::Add(res_b, basic::MultMontgomery(m, kb, prime, inv_prime),
+                           prime);
+        res_a = basic::Add(res_a, basic::MultMontgomery(m, ka, prime, inv_prime),
+                           prime);
+      }(),
+      ...);
+
+  if (!aux_part && p_prod != nullptr) {
+    const word pp = basic::StreamingLoadConst(p_prod + prime_index);
+    if (orig_b != nullptr) {
+      const word ob = basic::StreamingLoad(orig_b + i);
+      res_b = basic::Add(res_b, basic::MultMontgomery(ob, pp, prime, inv_prime),
+                         prime);
+    }
+    if constexpr (has_rx) {
+      if (orig_a != nullptr) {
+        const word oa = basic::StreamingLoad(orig_a + i);
+        res_a = basic::Add(
+            res_a, basic::MultMontgomery(oa, pp, prime, inv_prime), prime);
+      }
+    }
+  }
+
+  int dst_idx = i;
+  if constexpr (do_permute) {
+    const int degree = 1 << log_degree;
+    const uint32_t x_idx = static_cast<uint32_t>(i & (degree - 1));
+    const uint32_t x_rev = basic::BitReverse(x_idx, log_degree + 1) + 1;
+    const uint32_t dst_x =
+        basic::BitReverse(x_rev * inv_galois_factor - 1, log_degree + 1);
+    dst_idx = (prime_index << log_degree) + static_cast<int>(dst_x);
+  }
+  dst_b[dst_idx] = res_b;
+  dst_a[dst_idx] = res_a;
+}
+
+template <typename word, bool use_original_slices, bool has_rx, bool do_permute>
 __global__ void PAccumSeededKernel(word *dst_b, word *dst_a,
                                     const word *primes,
                                     const make_signed_t<word> *inv_primes,
@@ -48,7 +127,11 @@ __global__ void PAccumSeededKernel(word *dst_b, word *dst_a,
                                     int total_primes,
                                     int front_offset,
                                     SeededAccumInputs<word> inputs,
-                                    const word *original_ptr) {
+                                    const word *original_ptr,
+                                    const word *p_prod,
+                                    const word *orig_b,
+                                    const word *orig_a,
+                                    uint32_t inv_galois_factor) {
   const size_t t = blockIdx.x * blockDim.x + threadIdx.x;
   const size_t i = (t / 32) * 256 + (t % 32);
   const size_t total = size_t(total_primes) * degree;
@@ -83,10 +166,35 @@ __global__ void PAccumSeededKernel(word *dst_b, word *dst_a,
       ra[v] = basic::Add(ra[v], basic::MultMontgomery(m, static_cast<word>(random[v]), q, qi), q);
     }
   }
+  const bool add_orig = (prime_index < num_q_primes) && (p_prod != nullptr);
+  const word pp = add_orig ? basic::StreamingLoadConst(p_prod + prime_index) : 0;
+  const int log_degree = do_permute ? cm_log_degree() : 0;
 #pragma unroll
   for (int v = 0; v < 8; ++v) {
-    dst_b[i + v * 32] = rb[v];
-    dst_a[i + v * 32] = ra[v];
+    const size_t elem = i + v * 32;
+    if (add_orig) {
+      if (orig_b != nullptr) {
+        const word ob = basic::StreamingLoad(orig_b + elem);
+        rb[v] = basic::Add(rb[v], basic::MultMontgomery(ob, pp, q, qi), q);
+      }
+      if constexpr (has_rx) {
+        if (orig_a != nullptr) {
+          const word oa = basic::StreamingLoad(orig_a + elem);
+          ra[v] = basic::Add(ra[v], basic::MultMontgomery(oa, pp, q, qi), q);
+        }
+      }
+    }
+    if constexpr (do_permute) {
+      const uint32_t x_idx = static_cast<uint32_t>(elem & static_cast<size_t>(degree - 1));
+      const uint32_t x_rev = basic::BitReverse(x_idx, log_degree + 1) + 1;
+      const size_t dst_idx = (static_cast<size_t>(prime_index) << log_degree) +
+                             basic::BitReverse(x_rev * inv_galois_factor - 1, log_degree + 1);
+      dst_b[dst_idx] = rb[v];
+      dst_a[dst_idx] = ra[v];
+    } else {
+      dst_b[elem] = rb[v];
+      dst_a[elem] = ra[v];
+    }
   }
 }
 
@@ -1668,6 +1776,12 @@ void ElementWiseHandler<word>::PAccum(
   }
 }
 
+static inline uint32_t InvertOddMod2Pow32(uint32_t gf) {
+  uint32_t inv = 1;
+  for (int it = 0; it < 5; ++it) inv *= (2u - gf * inv);
+  return inv;
+}
+
 template <typename word>
 void ElementWiseHandler<word>::PAccumSeeded(
     std::vector<DvView<word>> &dst, const NPInfo &np,
@@ -1676,7 +1790,9 @@ void ElementWiseHandler<word>::PAccumSeeded(
     const std::vector<int> &digits,
     const std::vector<DvConstView<word>> &modup_srcs,
     int front_offset, int evk_total_count,
-    const ModUpOriginalSlices<word> *original_slices) const {
+    const ModUpOriginalSlices<word> *original_slices,
+    const word *p_prod, const word *orig_bx, const word *orig_ax,
+    int permute_amount) const {
   AssertTrue(dst.size() == 2, "PAccumSeeded requires two destination polynomials");
   const int num_accum = static_cast<int>(bx_srcs.size());
   AssertTrue(num_accum > 0 && num_accum <= 5,
@@ -1703,16 +1819,129 @@ void ElementWiseHandler<word>::PAccumSeeded(
   AssertTrue(std::is_same_v<word, uint32_t> && param_.degree_ % 1024 == 0,
              "PAccumSeeded requires coalesced uint32 input");
   const int blocks = (total_count + 128 * 8 - 1) / (128 * 8);
-  if (original_slices != nullptr && original_slices->original != nullptr) {
-    kernel::PAccumSeededKernel<word, true><<<blocks, 128>>>(
+  const bool use_orig = (original_slices != nullptr && original_slices->original != nullptr);
+  const word *orig_ptr = use_orig ? original_slices->original : nullptr;
+  const bool has_rx = (orig_ax != nullptr);
+  const bool do_perm = (permute_amount != 0);
+  const uint32_t inv_gf =
+      do_perm ? InvertOddMod2Pow32(PermuteAmountToGaloisFactor(permute_amount)) : 1u;
+  auto launch = [&](auto uo_tag, auto rx_tag, auto perm_tag) {
+    kernel::PAccumSeededKernel<word, decltype(uo_tag)::value,
+                               decltype(rx_tag)::value,
+                               decltype(perm_tag)::value><<<blocks, 128>>>(
         dst[0].data(), dst[1].data(), param_.GetPrimesPtr(np),
         param_.GetInvPrimesPtr(np), np.GetNumQ(), param_.degree_, num_accum,
-        np.GetNumTotal(), front_offset, inputs, original_slices->original);
+        np.GetNumTotal(), front_offset, inputs, orig_ptr, p_prod, orig_bx,
+        orig_ax, inv_gf);
+  };
+  if (use_orig) {
+    if (has_rx) {
+      if (do_perm) launch(std::true_type{}, std::true_type{}, std::true_type{});
+      else launch(std::true_type{}, std::true_type{}, std::false_type{});
+    } else {
+      if (do_perm) launch(std::true_type{}, std::false_type{}, std::true_type{});
+      else launch(std::true_type{}, std::false_type{}, std::false_type{});
+    }
   } else {
-    kernel::PAccumSeededKernel<word, false><<<blocks, 128>>>(
-        dst[0].data(), dst[1].data(), param_.GetPrimesPtr(np),
-        param_.GetInvPrimesPtr(np), np.GetNumQ(), param_.degree_, num_accum,
-        np.GetNumTotal(), front_offset, inputs, nullptr);
+    if (has_rx) {
+      if (do_perm) launch(std::false_type{}, std::true_type{}, std::true_type{});
+      else launch(std::false_type{}, std::true_type{}, std::false_type{});
+    } else {
+      if (do_perm) launch(std::false_type{}, std::false_type{}, std::true_type{});
+      else launch(std::false_type{}, std::false_type{}, std::false_type{});
+    }
+  }
+}
+
+template <typename word>
+void ElementWiseHandler<word>::MultKeyFusedStored(
+    std::vector<DvView<word>> &dst, const NPInfo &np,
+    const std::vector<std::vector<DvConstView<word>>> &ct_srcs,
+    const std::vector<DvConstView<word>> &pt_srcs,
+    const ModUpOriginalSlices<word> *original_slices,
+    const std::vector<int> *original_digits,
+    const word *p_prod, const word *orig_bx, const word *orig_ax,
+    int permute_amount) const {
+  AssertTrue(dst.size() == 2, "MultKeyFusedStored requires two destination polynomials");
+  const int num_accum = static_cast<int>(pt_srcs.size());
+  AssertTrue(num_accum > 0 && num_accum <= 5 &&
+                 static_cast<int>(ct_srcs.size()) == num_accum,
+             "MultKeyFusedStored supports 1..5 digits");
+  const int q_size = np.GetNumQ() * param_.degree_;
+  const int total_count = np.GetNumTotal() * param_.degree_;
+  const int grid_dim = total_count / kernel_block_dim_;
+  kernel::MultKeyStoredDigit<word> d[5]{};
+  for (int i = 0; i < num_accum; ++i) {
+    d[i].bx = ct_srcs[i][0].data();
+    d[i].ax = ct_srcs[i][1].data();
+    d[i].modup = pt_srcs[i].data();
+    d[i].key_extra = ct_srcs[i][0].QSize() - q_size;
+    d[i].modup_extra = pt_srcs[i].QSize() - q_size;
+    d[i].orig_ptr = nullptr;
+    d[i].orig_start = 0;
+    d[i].orig_end = 0;
+    if (original_slices != nullptr && original_slices->original != nullptr &&
+        original_digits != nullptr && i < static_cast<int>(original_digits->size())) {
+      const int dig = (*original_digits)[i];
+      if (dig >= 0 && dig < original_slices->beta &&
+          original_slices->end[dig] > original_slices->start[dig]) {
+        d[i].orig_ptr = original_slices->original;
+        d[i].orig_start = original_slices->start[dig];
+        d[i].orig_end = original_slices->end[dig];
+      }
+    }
+  }
+  const bool has_rx = (orig_ax != nullptr);
+  const bool do_perm = (permute_amount != 0);
+  const uint32_t inv_gf =
+      do_perm ? InvertOddMod2Pow32(PermuteAmountToGaloisFactor(permute_amount)) : 1u;
+  auto dispatch_digits = [&](auto rx_tag, auto perm_tag) {
+    constexpr bool kRx = decltype(rx_tag)::value;
+    constexpr bool kPerm = decltype(perm_tag)::value;
+    const word *primes = param_.GetPrimesPtr(np);
+    const auto *inv_primes = param_.GetInvPrimesPtr(np);
+    const int nq = np.GetNumQ();
+    switch (num_accum) {
+      case 1:
+        kernel::MultKeyFusedStoredKernel<word, kRx, kPerm>
+            <<<grid_dim, kernel_block_dim_>>>(
+                dst[0].data(), dst[1].data(), primes, inv_primes, nq, p_prod,
+                orig_bx, orig_ax, inv_gf, d[0]);
+        break;
+      case 2:
+        kernel::MultKeyFusedStoredKernel<word, kRx, kPerm>
+            <<<grid_dim, kernel_block_dim_>>>(
+                dst[0].data(), dst[1].data(), primes, inv_primes, nq, p_prod,
+                orig_bx, orig_ax, inv_gf, d[0], d[1]);
+        break;
+      case 3:
+        kernel::MultKeyFusedStoredKernel<word, kRx, kPerm>
+            <<<grid_dim, kernel_block_dim_>>>(
+                dst[0].data(), dst[1].data(), primes, inv_primes, nq, p_prod,
+                orig_bx, orig_ax, inv_gf, d[0], d[1], d[2]);
+        break;
+      case 4:
+        kernel::MultKeyFusedStoredKernel<word, kRx, kPerm>
+            <<<grid_dim, kernel_block_dim_>>>(
+                dst[0].data(), dst[1].data(), primes, inv_primes, nq, p_prod,
+                orig_bx, orig_ax, inv_gf, d[0], d[1], d[2], d[3]);
+        break;
+      case 5:
+        kernel::MultKeyFusedStoredKernel<word, kRx, kPerm>
+            <<<grid_dim, kernel_block_dim_>>>(
+                dst[0].data(), dst[1].data(), primes, inv_primes, nq, p_prod,
+                orig_bx, orig_ax, inv_gf, d[0], d[1], d[2], d[3], d[4]);
+        break;
+      default:
+        Fail("MultKeyFusedStored: unsupported num_accum");
+    }
+  };
+  if (has_rx) {
+    if (do_perm) dispatch_digits(std::true_type{}, std::true_type{});
+    else dispatch_digits(std::true_type{}, std::false_type{});
+  } else {
+    if (do_perm) dispatch_digits(std::false_type{}, std::true_type{});
+    else dispatch_digits(std::false_type{}, std::false_type{});
   }
 }
 

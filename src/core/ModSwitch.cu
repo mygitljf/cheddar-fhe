@@ -120,17 +120,11 @@ __global__ void CopyModUpQCompact8(word *d0, word *d1, word *d2, word *d3,
 }
 
 template <typename word>
-__global__ void ModSwitchMatrixMult(word *dst, const word *primes,
-                                    const make_signed_t<word> *inv_primes,
-                                    const int src_len, const int dst_len,
-                                    const int skip_start, const int skip_end,
-                                    const make_signed_t<word> *src,
-                                    const make_signed_t<word> *bconv_table,
-                                    MatrixBatchPtrs<word> batch = {}) {
-  if (batch.size > 0) {
-    dst = batch.dst[blockIdx.z];
-    src = batch.src[blockIdx.z];
-  }
+__device__ __forceinline__ void ModSwitchMatrixMultImpl(
+    word *dst, const word *primes, const make_signed_t<word> *inv_primes,
+    const int src_len, const int dst_len, const int skip_start,
+    const int skip_end, const make_signed_t<word> *src,
+    const make_signed_t<word> *bconv_table) {
   // Load bconv_table into shared memory
   using signed_word = make_signed_t<word>;
   using signed_d_word = make_signed_double_word_t<word>;
@@ -272,6 +266,23 @@ __global__ void ModSwitchMatrixMult(word *dst, const word *primes,
         dst + (prime_index << log_degree) + degree_index, res_tmp);
   }
 }
+
+template <typename word>
+__global__ void ModSwitchMatrixMult(word *dst, const word *primes,
+                                    const make_signed_t<word> *inv_primes,
+                                    const int src_len, const int dst_len,
+                                    const int skip_start, const int skip_end,
+                                    const make_signed_t<word> *src,
+                                    const make_signed_t<word> *bconv_table,
+                                    MatrixBatchPtrs<word> batch = {}) {
+  if (batch.size > 0) {
+    dst = batch.dst[blockIdx.z];
+    src = batch.src[blockIdx.z];
+  }
+  ModSwitchMatrixMultImpl<word>(dst, primes, inv_primes, src_len, dst_len,
+                                skip_start, skip_end, src, bconv_table);
+}
+
 template <typename word>
 __global__ void ModSwitchMatrixMultModUpDigits(
     const word *primes, const make_signed_t<word> *inv_primes,
@@ -434,9 +445,10 @@ __global__ void ModSwitchMatrixMultPair(
     const make_signed_t<word> *inv_primes, int src_len, int dst_len,
     int skip_start, int skip_end, const make_signed_t<word> *src0,
     const make_signed_t<word> *src1, const make_signed_t<word> *bconv_table) {
-  (void)dst0; (void)dst1; (void)primes; (void)inv_primes; (void)src_len;
-  (void)dst_len; (void)skip_start; (void)skip_end; (void)src0; (void)src1;
-  (void)bconv_table;
+  word *dst = (blockIdx.z == 0) ? dst0 : dst1;
+  const make_signed_t<word> *src = (blockIdx.z == 0) ? src0 : src1;
+  ModSwitchMatrixMultImpl<word>(dst, primes, inv_primes, src_len, dst_len,
+                                skip_start, skip_end, src, bconv_table);
 }
 
 
@@ -1082,16 +1094,25 @@ void ModSwitchHandler<word>::ModDownBatchWorker(
 
   for (int base = 0; base < batch_size; base += 64) {
     const int count = Min(64, batch_size - base);
-    kernel::MatrixBatchPtrs<word> batch;
-    batch.size = count;
-    for (int i = 0; i < count; ++i) {
-      batch.dst[i] = dst_ptrs[base + i];
-      batch.src[i] = reinterpret_cast<const signed_word*>(scratch_ptrs[base + i]);
-    }
     dim3 grid(blocks_x, DivCeil(dst_len, kLimbBatching * kNumThreadsY), count);
-    kernel::ModSwitchMatrixMult<word><<<grid, block, shared, stream>>>(
-        batch.dst[0], primes, inv_primes, src_len, dst_len, 0, 0,
-        batch.src[0], bconv_table, batch);
+    if (count == 2) {
+      kernel::ModSwitchMatrixMultPair<word><<<grid, block, shared, stream>>>(
+          dst_ptrs[base], dst_ptrs[base + 1], primes, inv_primes, src_len,
+          dst_len, 0, 0,
+          reinterpret_cast<const signed_word*>(scratch_ptrs[base]),
+          reinterpret_cast<const signed_word*>(scratch_ptrs[base + 1]),
+          bconv_table);
+    } else {
+      kernel::MatrixBatchPtrs<word> batch;
+      batch.size = count;
+      for (int i = 0; i < count; ++i) {
+        batch.dst[i] = dst_ptrs[base + i];
+        batch.src[i] = reinterpret_cast<const signed_word*>(scratch_ptrs[base + i]);
+      }
+      kernel::ModSwitchMatrixMult<word><<<grid, block, shared, stream>>>(
+          batch.dst[0], primes, inv_primes, src_len, dst_len, 0, 0,
+          batch.src[0], bconv_table, batch);
+    }
   }
 
   const int pad_start = type == ModDownType::ModDown ? 0 : rescale_pad_start_;

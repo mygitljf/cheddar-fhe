@@ -332,7 +332,8 @@ class Context {
    * @param a input ciphertext
    * @param key any evaluation key
    */
-  void MultKey(Ct &res, const Ct &a, const Evk &key) const;
+  void MultKey(Ct &res, const Ct &a, const Evk &key,
+               int permute_amount = 0) const;
 
   // Short-hand functions
 
@@ -420,8 +421,13 @@ class Context {
   // Special-purpose functions for bootstrapping/hoisting
   void MultKeyNoModDown(Ct &accum, const std::vector<Dv> &a_modup,
                         const Ct &a_orig, const Evk &key,
-                        const ModUpOriginalSlices<word> *original_slices = nullptr) const;
-  void MultKeyNoModDown(Ct &accum, const Ct &a, const Evk &key) const;
+                        const ModUpOriginalSlices<word> *original_slices = nullptr,
+                        const word *p_prod = nullptr,
+                        const word *orig_bx = nullptr,
+                        const word *orig_ax = nullptr,
+                        int permute_amount = 0) const;
+  void MultKeyNoModDown(Ct &accum, const Ct &a, const Evk &key,
+                        int permute_amount = 0) const;
 };
 
 template <typename word>

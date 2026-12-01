@@ -1764,10 +1764,17 @@ void NTTHandler<word>::INTTForModDownBatch(
     int shared_mem_size = block_dim * (1 << stage_merging) * sizeof(word);
     constexpr_for<min_log_degree_, max_log_degree_ + 1>([&](auto j) {
       if (log_degree != j) return;
-      kernel::INTTPhase1<word, j><<<grid_dim, block_dim, shared_mem_size, stream>>>(
-          batch.dst[0], primes, inv_primes, tw_ptr, tw_msb_ptr,
-          intt_on_ter ? tw_y_extra : main_left, num_intt_q,
-          InputPtrList<signed_word, 1>(), batch);
+      if (count == 2) {
+        kernel::INTTPhase1Pair<word, j><<<grid_dim, block_dim, shared_mem_size, stream>>>(
+            batch.dst[0], batch.dst[1], primes, inv_primes, tw_ptr, tw_msb_ptr,
+            intt_on_ter ? tw_y_extra : main_left, num_intt_q,
+            batch.src[0], batch.src[1], batch.extra);
+      } else {
+        kernel::INTTPhase1<word, j><<<grid_dim, block_dim, shared_mem_size, stream>>>(
+            batch.dst[0], primes, inv_primes, tw_ptr, tw_msb_ptr,
+            intt_on_ter ? tw_y_extra : main_left, num_intt_q,
+            InputPtrList<signed_word, 1>(), batch);
+      }
     });
     batch.extra = 0;
     for (int i = 0; i < count; ++i) batch.src[i] = batch.dst[i];
@@ -1777,11 +1784,18 @@ void NTTHandler<word>::INTTForModDownBatch(
     shared_mem_size = block_dim * (1 << stage_merging) * sizeof(word);
     constexpr_for<min_log_degree_, max_log_degree_ + 1>([&](auto j) {
       if (log_degree != j) return;
-      kernel::INTTPhase2<word, j, kernel::MultConstNormalize<word>>
-          <<<grid_dim, block_dim, shared_mem_size, stream>>>(
-              batch.dst[0], primes, inv_primes, tw_ptr,
-              intt_on_ter ? tw_y_extra : main_left, num_intt_q,
-              InputPtrList<signed_word, 1>(), const_list, batch);
+      if (count == 2) {
+        kernel::INTTPhase2Pair<word, j, kernel::MultConstNormalize<word>>
+            <<<grid_dim, block_dim, shared_mem_size, stream>>>(
+                batch.dst[0], batch.dst[1], primes, inv_primes, tw_ptr,
+                intt_on_ter ? tw_y_extra : main_left, num_intt_q, const_list);
+      } else {
+        kernel::INTTPhase2<word, j, kernel::MultConstNormalize<word>>
+            <<<grid_dim, block_dim, shared_mem_size, stream>>>(
+                batch.dst[0], primes, inv_primes, tw_ptr,
+                intt_on_ter ? tw_y_extra : main_left, num_intt_q,
+                InputPtrList<signed_word, 1>(), const_list, batch);
+      }
     });
   }
 }
@@ -1830,9 +1844,15 @@ void NTTHandler<word>::NTTForModDownBatch(
     InputPtrList<signed_word, 1> empty_src;
     constexpr_for<min_log_degree_, max_log_degree_ + 1>([&](auto j) {
       if (log_degree != j) return;
-      kernel::NTTPhase1<word, j><<<grid_dim, block_dim, shared_mem_size, stream>>>(
-          batch.dst[0], primes, inv_primes, tw_ptr, main_left, num_q_primes,
-          0, 0, empty_src, InputPtrList<word, 1>(), batch);
+      if (count == 2) {
+        kernel::NTTPhase1Pair<word, j><<<grid_dim, block_dim, shared_mem_size, stream>>>(
+            batch.dst[0], batch.dst[1], primes, inv_primes, tw_ptr, main_left,
+            num_q_primes, 0, 0, batch.src[0], batch.src[1]);
+      } else {
+        kernel::NTTPhase1<word, j><<<grid_dim, block_dim, shared_mem_size, stream>>>(
+            batch.dst[0], primes, inv_primes, tw_ptr, main_left, num_q_primes,
+            0, 0, empty_src, InputPtrList<word, 1>(), batch);
+      }
     });
     block_dim = GetBlockDim(NTTType::NTT, Phase::Phase2);
     stage_merging = GetStageMerging(NTTType::NTT, Phase::Phase2);
@@ -1840,10 +1860,17 @@ void NTTHandler<word>::NTTForModDownBatch(
     shared_mem_size = block_dim * (1 << stage_merging) * sizeof(word);
     constexpr_for<min_log_degree_, max_log_degree_ + 1>([&](auto j) {
       if (log_degree != j) return;
-      kernel::NTTPhase2ForModDown<word, j><<<grid_dim, block_dim, shared_mem_size, stream>>>(
-          batch.dst[0], primes, inv_primes, tw_ptr, tw_msb_ptr, src2_start,
-          src2_end, batch.src[0], batch.src2[0], inv_p_prod.data(),
-          src2_padding.data(), batch);
+      if (count == 2) {
+        kernel::NTTPhase2ForModDownPair<word, j><<<grid_dim, block_dim, shared_mem_size, stream>>>(
+            batch.dst[0], batch.dst[1], primes, inv_primes, tw_ptr, tw_msb_ptr,
+            src2_start, src2_end, batch.src2[0], batch.src2[1], inv_p_prod.data(),
+            src2_padding.data());
+      } else {
+        kernel::NTTPhase2ForModDown<word, j><<<grid_dim, block_dim, shared_mem_size, stream>>>(
+            batch.dst[0], primes, inv_primes, tw_ptr, tw_msb_ptr, src2_start,
+            src2_end, batch.src[0], batch.src2[0], inv_p_prod.data(),
+            src2_padding.data(), batch);
+      }
     });
   }
 }

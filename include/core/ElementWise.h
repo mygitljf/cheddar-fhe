@@ -128,7 +128,19 @@ class ElementWiseHandler {
                     const std::vector<int> &digits,
                     const std::vector<DvConstView<word>> &modup_srcs,
                     int front_offset, int evk_total_count,
-                    const ModUpOriginalSlices<word> *original_slices = nullptr) const;
+                    const ModUpOriginalSlices<word> *original_slices = nullptr,
+                    const word *p_prod = nullptr,
+                    const word *orig_bx = nullptr,
+                    const word *orig_ax = nullptr,
+                    int permute_amount = 0) const;
+  void MultKeyFusedStored(
+      std::vector<DvView<word>> &dst, const NPInfo &np,
+      const std::vector<std::vector<DvConstView<word>>> &ct_srcs,
+      const std::vector<DvConstView<word>> &pt_srcs,
+      const ModUpOriginalSlices<word> *original_slices,
+      const std::vector<int> *original_digits,
+      const word *p_prod, const word *orig_bx, const word *orig_ax,
+      int permute_amount = 0) const;
   void CAccum(std::vector<DvView<word>> &dst, const NPInfo &np,
               const std::vector<std::vector<DvConstView<word>>> &ct_srcs,
               const std::vector<DvConstView<word>> &const_srcs) const;

@@ -586,7 +586,8 @@ void Context<word>::AdjustLevelForMultKey(int &level, const int num_q,
 }
 
 template <typename word>
-void Context<word>::MultKey(Ct &res, const Ct &a, const Evk &key) const {
+void Context<word>::MultKey(Ct &res, const Ct &a, const Evk &key,
+                            int permute_amount) const {
   NPInfo np = a.GetNP();
   int level = param_.NPToLevel(np);
   int num_aux = key.GetNP().num_aux_;
@@ -596,7 +597,7 @@ void Context<word>::MultKey(Ct &res, const Ct &a, const Evk &key) const {
       level == -1 ? GetDtSModSwitchHandler() : mod_switch_handlers_.at(level);
 
   Ct accum;
-  MultKeyNoModDown(accum, a, key);
+  MultKeyNoModDown(accum, a, key, permute_amount);
 
   // Prepare result
   res.RemoveRx();
@@ -616,7 +617,11 @@ void Context<word>::MultKey(Ct &res, const Ct &a, const Evk &key) const {
 template <typename word>
 void Context<word>::MultKeyNoModDown(Ct &accum, const std::vector<Dv> &a_modup,
                                      const Ct &a_orig, const Evk &key,
-                                     const ModUpOriginalSlices<word> *original_slices) const {
+                                     const ModUpOriginalSlices<word> *original_slices,
+                                     const word *p_prod,
+                                     const word *orig_bx,
+                                     const word *orig_ax,
+                                     int permute_amount) const {
   NPInfo a_orig_np = a_orig.GetNP();
   int level = param_.NPToLevel(a_orig_np);
   int num_main = a_orig_np.num_main_;
@@ -668,7 +673,8 @@ void Context<word>::MultKeyNoModDown(Ct &accum, const std::vector<Dv> &a_modup,
                                seeded_digits, seeded_modup,
                                prime_offset * param_.degree_,
                                key.GetNP().GetNumTotal() * param_.degree_,
-                               original_slices);
+                               original_slices, p_prod, orig_bx, orig_ax,
+                               permute_amount);
     return;
   }
 
@@ -704,13 +710,22 @@ void Context<word>::MultKeyNoModDown(Ct &accum, const std::vector<Dv> &a_modup,
     modup_view.push_back(a_modup.at(i).ConstView(num_aux * param_.degree_));
     active_digits.push_back(i);
   }
-  elem_handler_.PAccum(accum_views, np, key_views, modup_view, original_slices,
-                       original_slices != nullptr ? &active_digits : nullptr);
+  if ((p_prod != nullptr || permute_amount != 0) &&
+      !modup_view.empty() && modup_view.size() <= 5) {
+    elem_handler_.MultKeyFusedStored(
+        accum_views, np, key_views, modup_view, original_slices,
+        original_slices != nullptr ? &active_digits : nullptr,
+        p_prod, orig_bx, orig_ax, permute_amount);
+  } else {
+    elem_handler_.PAccum(accum_views, np, key_views, modup_view, original_slices,
+                         original_slices != nullptr ? &active_digits : nullptr);
+  }
 }
 
 template <typename word>
 void Context<word>::MultKeyNoModDown(Ct &accum, const Ct &a,
-                                     const Evk &key) const {
+                                     const Evk &key,
+                                     int permute_amount) const {
   NPInfo a_np = a.GetNP();
   AssertTrue(a_np.num_aux_ == 0,
              "MultKeyNoModDown is not supported for ciphertexts with p primes");
@@ -750,42 +765,60 @@ void Context<word>::MultKeyNoModDown(Ct &accum, const Ct &a,
   const bool use_original = CanUseHoistOriginalSlices<word>(
       level, beta, prime_offset, num_aux, param_.degree_, key.IsSeeded());
 
+  int active_count = 0;
+  for (int i = 0; i < beta; ++i) {
+    if (Min((i + 1) * num_aux, padded_num_q) > prime_offset) ++active_count;
+  }
+  const bool can_fuse = (active_count > 0 && active_count <= 5);
+
   // relinearization or simple mult-key
   if (a.HasRx()) {
+    const ModUpOriginalSlices<word> *os_ptr = nullptr;
     if (use_original) {
       original_slices = mod_switcher.ModUpForHoist(
           mod_up_result_view, a.RxConstView(), cudaStreamLegacy);
-      MultKeyNoModDown(accum, mod_up_result, a, key, &original_slices);
+      os_ptr = &original_slices;
     } else {
       mod_switcher.ModUp(mod_up_result_view, a.RxConstView());
-      MultKeyNoModDown(accum, mod_up_result, a, key);
     }
-    // accum.bx_ += p_prod * a.bx_
-    // accum.ax_ += p_prod * a.ax_
-    DvView<word> accum_bx_view(accum.bx_.data(), num_q * param_.degree_, 0);
-    DvView<word> accum_ax_view(accum.ax_.data(), num_q * param_.degree_, 0);
-    std::vector<DvView<word>> caccum_res{accum_bx_view, accum_ax_view};
-    std::vector<std::vector<DvConstView<word>>> src_const_views;
-    src_const_views.push_back(a.ConstViewVector(0, true));
-    src_const_views.push_back(accum.ConstViewVector());
-    elem_handler_.CAccum(caccum_res, a_np, src_const_views, {p_prod});
+    if (can_fuse) {
+      MultKeyNoModDown(accum, mod_up_result, a, key, os_ptr, p_prod.data(),
+                       a.BxConstView().data(), a.AxConstView().data(),
+                       permute_amount);
+    } else {
+      MultKeyNoModDown(accum, mod_up_result, a, key, os_ptr);
+      DvView<word> accum_bx_view(accum.bx_.data(), num_q * param_.degree_, 0);
+      DvView<word> accum_ax_view(accum.ax_.data(), num_q * param_.degree_, 0);
+      std::vector<DvView<word>> caccum_res{accum_bx_view, accum_ax_view};
+      std::vector<std::vector<DvConstView<word>>> src_const_views;
+      src_const_views.push_back(a.ConstViewVector(0, true));
+      src_const_views.push_back(accum.ConstViewVector());
+      elem_handler_.CAccum(caccum_res, a_np, src_const_views, {p_prod});
+      AssertTrue(permute_amount == 0, "MultKeyNoModDown fallback does not permute");
+    }
   } else {
+    const ModUpOriginalSlices<word> *os_ptr = nullptr;
     if (use_original) {
       original_slices = mod_switcher.ModUpForHoist(
           mod_up_result_view, a.AxConstView(), cudaStreamLegacy);
-      MultKeyNoModDown(accum, mod_up_result, a, key, &original_slices);
+      os_ptr = &original_slices;
     } else {
       mod_switcher.ModUp(mod_up_result_view, a.AxConstView());
-      MultKeyNoModDown(accum, mod_up_result, a, key);
     }
-    // accum.bx_ += p_prod * a.bx_
-    DvView<word> accum_bx_view(accum.bx_.data(), num_q * param_.degree_, 0);
-    std::vector<DvView<word>> caccum_res{accum_bx_view};
-    std::vector<std::vector<DvConstView<word>>> src_const_views;
-    src_const_views.push_back(std::vector<DvConstView<word>>{a.BxConstView()});
-    src_const_views.push_back(
-        std::vector<DvConstView<word>>{accum.BxConstView()});
-    elem_handler_.CAccum(caccum_res, a_np, src_const_views, {p_prod});
+    if (can_fuse) {
+      MultKeyNoModDown(accum, mod_up_result, a, key, os_ptr, p_prod.data(),
+                       a.BxConstView().data(), nullptr, permute_amount);
+    } else {
+      MultKeyNoModDown(accum, mod_up_result, a, key, os_ptr);
+      DvView<word> accum_bx_view(accum.bx_.data(), num_q * param_.degree_, 0);
+      std::vector<DvView<word>> caccum_res{accum_bx_view};
+      std::vector<std::vector<DvConstView<word>>> src_const_views;
+      src_const_views.push_back(std::vector<DvConstView<word>>{a.BxConstView()});
+      src_const_views.push_back(
+          std::vector<DvConstView<word>>{accum.BxConstView()});
+      elem_handler_.CAccum(caccum_res, a_np, src_const_views, {p_prod});
+      AssertTrue(permute_amount == 0, "MultKeyNoModDown fallback does not permute");
+    }
   }
 }
 
@@ -880,16 +913,13 @@ void Context<word>::HRot(Ct &res, const Ct &a, const Evk &rot_key,
     return;
   }
 
-  Ct tmp;
-  MultKey(tmp, a, rot_key);
-  Permute(res, tmp, rot_dist);
+  // Fuse PAccum + p_prod*a.bx + Permute before ModDownPair (zero Ct tmp, zero CAccum, zero Permute).
+  MultKey(res, a, rot_key, rot_dist);
 }
 
 template <typename word>
 void Context<word>::HConj(Ct &res, const Ct &a, const Evk &conj_key) const {
-  Ct tmp;
-  MultKey(tmp, a, conj_key);
-  PermuteConjugate(res, tmp);
+  MultKey(res, a, conj_key, -1);
 }
 
 template <typename word>
