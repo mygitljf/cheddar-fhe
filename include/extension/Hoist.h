@@ -5,6 +5,7 @@
 #include <set>
 #include <unordered_map>
 #include <utility>
+#include <stdexcept>
 
 #include "core/Context.h"
 #include "core/EvkMap.h"
@@ -48,6 +49,14 @@ class HoistHandler {
   constexpr static int max_log_bs_ = 7;
 
   std::map<int, std::map<int, Pt>> hoist_pt_map_;
+  struct CompactPlaintext {
+    DeviceVector<word> values;
+    int shift = 0;
+  };
+  std::map<std::pair<int, int>, CompactPlaintext> compact_plaintexts_;
+  int compact_degree_ = 0;
+  bool compact_drop_dense_ = false;
+  void BuildCompactPlaintexts();
 
   // Reused device-side pointer tables.  Their allocation used to occur on
   // every BS/GS call, creating a host-to-device micro-copy stream and a large

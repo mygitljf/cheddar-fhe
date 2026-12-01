@@ -5,6 +5,7 @@
 #include "common/Assert.h"
 #include "common/CommonUtils.h"
 #include "common/PrimeUtils.h"
+#include "extension/BootScale.h"
 
 namespace {
 
@@ -35,9 +36,18 @@ std::shared_ptr<BootContext<word>> BootContext<word>::Create(
 }
 
 template <typename word>
+std::shared_ptr<BootContext<word>> BootContext<word>::Create(
+    const Parameter<word> &param, const BootParameter &boot_param,
+    const BootExecutionPlan &execution_plan) {
+  return std::shared_ptr<BootContext<word>>(
+      new BootContext<word>(param, boot_param, execution_plan));
+}
+
+template <typename word>
 BootContext<word>::BootContext(const Parameter<word> &param,
-                               const BootParameter &boot_param)
-    : Base(param), boot_param_{boot_param} {
+                               const BootParameter &boot_param,
+                               const BootExecutionPlan &execution_plan)
+    : Base(param), execution_plan_{execution_plan}, boot_param_{boot_param} {
   // Check if param and boot_param is consistent
   AssertTrue(
       param.max_level_ == boot_param.max_level_ &&
@@ -69,11 +79,11 @@ BootContext<word>::BootContext(const Parameter<word> &param,
   AssertTrue(log_q0_prod <= 62, "Invalid q0_prod");
   AssertTrue(log_level_zero_scale <= 62, "Invalid level_zero_scale");
 
-  int log_eval_mod_start_scale =
-      Log2Scale(param.GetRescalePrimeProd(boot_param.GetEvalModStartLevel()));
+  const double eval_mod_start_scale =
+      GetBootEvalModStartScale(param, boot_param);
   int actual_K = (1 << boot_param.num_double_angle_) * boot_param.initial_K_;
 
-  double eval_mod_end_scale = (UINT64_C(1) << log_eval_mod_start_scale);
+  double eval_mod_end_scale = eval_mod_start_scale;
   int eval_mod_levels = boot_param.GetNumEvalModLevels();
   int eval_mod_start_level = boot_param.GetEvalModStartLevel();
   for (int i = 0; i < eval_mod_levels; i++) {
@@ -83,7 +93,7 @@ BootContext<word>::BootContext(const Parameter<word> &param,
 
   // See the development notes for details
   cts_const_ =
-      (UINT64_C(1) << (log_eval_mod_start_scale - this->param_.log_degree_)) /
+      (eval_mod_start_scale / this->param_.degree_) /
       (q0_prod * actual_K);
   stc_const_ = (q0_prod * param.GetScale(boot_param.GetEndLevel())) /
                (eval_mod_end_scale * level_zero_scale);
@@ -161,7 +171,7 @@ void BootContext<word>::PrepareEvalSpecialFFT(int num_slots,
   AssertTrue(IsPowOfTwo(num_slots), "Only power-of-two slots are supported");
   // TODO: Implement PrepareBootConversionMatrices
   eval_fft_.try_emplace(num_slots, GetContext(), boot_param_, num_slots,
-                        GetCtSConst(), GetStCConst(variant));
+                        GetCtSConst(), GetStCConst(variant), execution_plan_);
   boot_variant_.try_emplace(num_slots, variant);
 }
 

@@ -2,6 +2,10 @@
 #include "common/CommonUtils.h"
 #include "common/ConstantMemory.cuh"
 #include "extension/Hoist.h"
+#include "extension/GSInlineKernels.cuh"
+#include "extension/HoistFusedBSGS.cuh"
+#include "extension/HoistGiantTail.cuh"
+#include <cstdlib>
 
 namespace {
 // https://artificial-mind.net/blog/2020/10/31/constexpr-for
@@ -142,6 +146,52 @@ void HoistHandler<word>::CompilePlaintexts(ConstContextPtr<word> context,
     }
   }
   std::sort(gs_indices_.begin(), gs_indices_.end());
+  compact_degree_ = context->param_.degree_;
+  BuildCompactPlaintexts();
+}
+
+template <typename word>
+void HoistHandler<word>::BuildCompactPlaintexts() {
+  compact_plaintexts_.clear();
+  if constexpr (!std::is_same_v<word, uint32_t>) {
+    return;
+  }
+  const char *enabled = std::getenv("CHEDDAR_COMPACT_PTXT");
+  if (enabled && std::atoi(enabled) == 0) return;
+  if (compact_degree_ < 4) return;
+  const char *drop = std::getenv("CHEDDAR_COMPACT_PTXT_DROP_DENSE");
+  compact_drop_dense_ = !(drop && std::atoi(drop) == 0);
+  for (auto &[gs, by_bs] : hoist_pt_map_) {
+    for (auto &[bs, pt] : by_bs) {
+      HostVector<word> host;
+      CopyDeviceToHost(host, pt.mx_);
+      AssertTrue(cudaDeviceSynchronize() == cudaSuccess,
+                 "compact plaintext read failed");
+      const size_t degree = static_cast<size_t>(compact_degree_);
+      if (host.size() < degree || host.size() % degree != 0) continue;
+      int shift = Log2Ceil(static_cast<int>(degree));
+      for (size_t base = 0; base < host.size(); base += degree) {
+        for (size_t i = 1; i < degree; ++i) {
+          if (host[base + i] != host[base + i - 1]) {
+            shift = Min(shift, __builtin_ctzll(static_cast<unsigned long long>(i)));
+          }
+        }
+      }
+      if (shift < 2) continue;
+      const size_t packed_degree = degree >> shift;
+      HostVector<word> packed(host.size() >> shift);
+      for (size_t base = 0; base < host.size(); base += degree) {
+        const size_t packed_base = (base >> shift);
+        for (size_t i = 0; i < packed_degree; ++i)
+          packed[packed_base + i] = host[base + (i << shift)];
+      }
+      CompactPlaintext compact;
+      compact.shift = shift;
+      CopyHostToDevice(compact.values, packed);
+      compact_plaintexts_.emplace(std::make_pair(gs, bs), std::move(compact));
+      if (compact_drop_dense_) pt.mx_ = DeviceVector<word>();
+    }
+  }
 }
 
 template <typename word>
@@ -321,6 +371,43 @@ void HoistHandler<word>::BSFusedKeyMult(
   }
   int num_primes = np.GetNumTotal();
 
+  if (num_rotations <= 16 && num_accum <= 5) {
+    kernel::BSInlinePointers<word> ptrs{};
+    for (int i = 0; i < num_accum; ++i) ptrs.modup[i] = modup_ptrs[i];
+    for (int i = 0; i < num_rotations; ++i) {
+      ptrs.dst_bx[i] = dst_b_ptrs[i];
+      ptrs.dst_ax[i] = dst_a_ptrs[i];
+      ptrs.key_extra[i] = key_extra[i];
+      ptrs.galois[i] = galois_factors_h[i];
+      for (int j = 0; j < num_accum; ++j) {
+        ptrs.key_b[i][j] = key_b_ptrs[i * num_accum + j];
+        ptrs.key_a[i][j] = key_a_ptrs[i * num_accum + j];
+      }
+    }
+    const word *primes = context->param_.GetPrimesPtr(np);
+    const make_signed_t<word> *inv_primes = context->param_.GetInvPrimesPtr(np);
+    const dim3 block_dim(kernel_block_dim_);
+    const dim3 grid_dim((num_primes * context->param_.degree_ + block_dim.x - 1) /
+                        block_dim.x);
+    if (num_accum <= 1)
+      kernel::BSFusedInlineKernel<word, 1><<<grid_dim, block_dim>>>(
+          ptrs, num_accum, num_rotations, primes, inv_primes, num_q_primes,
+          input_bx_pseudo_modup.data());
+    else if (num_accum <= 2)
+      kernel::BSFusedInlineKernel<word, 2><<<grid_dim, block_dim>>>(
+          ptrs, num_accum, num_rotations, primes, inv_primes, num_q_primes,
+          input_bx_pseudo_modup.data());
+    else if (num_accum <= 4)
+      kernel::BSFusedInlineKernel<word, 4><<<grid_dim, block_dim>>>(
+          ptrs, num_accum, num_rotations, primes, inv_primes, num_q_primes,
+          input_bx_pseudo_modup.data());
+    else
+      kernel::BSFusedInlineKernel<word, 8><<<grid_dim, block_dim>>>(
+          ptrs, num_accum, num_rotations, primes, inv_primes, num_q_primes,
+          input_bx_pseudo_modup.data());
+    return;
+  }
+
   if (bs_modup_ptrs_.size() != static_cast<size_t>(num_accum)) bs_modup_ptrs_.resize(num_accum);
   if (bs_key_a_ptrs_.size() != static_cast<size_t>(num_accum * num_rotations)) bs_key_a_ptrs_.resize(num_accum * num_rotations);
   if (bs_key_b_ptrs_.size() != static_cast<size_t>(num_accum * num_rotations)) bs_key_b_ptrs_.resize(num_accum * num_rotations);
@@ -439,7 +526,48 @@ void HoistHandler<word>::GSFusedPAccum(ConstContextPtr<word> context,
     idx++;
   }
 
-  // Copy to device
+  // Inline launch metadata is copied by CUDA as part of the kernel argument.
+  // This removes the five pointer-table H2D transfers on the common bounded
+  // FFT path. Keep the resident-table path for large user rotations.
+  if (num_bs <= 16 && num_gs <= 16) {
+    kernel::GSInlinePointers<word> ptrs{};
+    for (int i = 0; i < num_bs; ++i) {
+      ptrs.bx[i] = bx_ptrs[i];
+      ptrs.ax[i] = ax_ptrs[i];
+    }
+    for (int k = 0; k < num_gs; ++k) {
+      for (int j = 0; j < num_bs; ++j) {
+        const int entry = k * num_bs + j;
+        const auto compact = compact_plaintexts_.find({gs_indices[k], *std::next(bs_indices_.begin(), j)});
+        if (compact != compact_plaintexts_.end()) {
+          ptrs.mx[entry] = compact->second.values.data();
+          ptrs.mx_shifts[entry] = compact->second.shift;
+        } else {
+          ptrs.mx[entry] = mx_ptrs[entry];
+          ptrs.mx_shifts[entry] = 0;
+        }
+      }
+      ptrs.dst_bx[k] = dst_b_ptrs[k];
+      ptrs.dst_ax[k] = dst_a_ptrs[k];
+    }
+    const word *primes = context->param_.GetPrimesPtr(np);
+    const make_signed_t<word> *inv_primes = context->param_.GetInvPrimesPtr(np);
+    const dim3 block_dim(128);
+    if (num_bs <= 8) {
+      const dim3 grid_dim((num_primes * context->param_.degree_ + block_dim.x * 2 - 1) /
+                          (block_dim.x * 2));
+      kernel::GSFusedVectorKernel<word, 8, 2><<<grid_dim, block_dim>>>(
+          ptrs, num_bs, num_gs, primes, inv_primes);
+    } else {
+      const dim3 grid_dim((num_primes * context->param_.degree_ + block_dim.x - 1) /
+                          block_dim.x);
+      kernel::GSFusedPipelineKernel<word, 16, 1, 2><<<grid_dim, block_dim>>>(
+          ptrs, num_bs, num_gs, primes, inv_primes);
+    }
+    return;
+  }
+
+  // Copy to device for user workloads with more than sixteen babies or giants.
   if (gs_bx_ptrs_.size() != static_cast<size_t>(num_bs)) gs_bx_ptrs_.resize(num_bs);
   if (gs_ax_ptrs_.size() != static_cast<size_t>(num_bs)) gs_ax_ptrs_.resize(num_bs);
   if (gs_mx_ptrs_.size() != static_cast<size_t>(num_gs * num_bs)) gs_mx_ptrs_.resize(num_gs * num_bs);

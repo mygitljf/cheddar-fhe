@@ -27,6 +27,27 @@ EvalSpecialFFT<word>::EvalSpecialFFT(ConstContextPtr<word> context,
 }
 
 template <typename word>
+EvalSpecialFFT<word>::EvalSpecialFFT(ConstContextPtr<word> context,
+                                     const BootParameter &boot_param,
+                                     int num_slots, double cts_const,
+                                     double stc_const,
+                                     const BootExecutionPlan &execution_plan)
+    : num_slots_{num_slots}, boot_param_{boot_param},
+      cts_const_{cts_const}, stc_const_{stc_const},
+      full_slot_{num_slots == context->param_.degree_ / 2} {
+  AssertTrue(num_slots >= 256, "Currently only high number of slots are supported");
+  AssertTrue(IsPowOfTwo(num_slots), "Number of slots must be a power of 2");
+  AssertTrue(num_slots <= context->param_.degree_ / 2,
+             "Number of slots exceeds the maximum possible");
+  const auto resolved = execution_plan.Resolve(Log2Ceil(num_slots),
+      boot_param_.num_cts_levels_, boot_param_.num_stc_levels_);
+  cts_plan_ = resolved.cts;
+  stc_plan_ = resolved.stc;
+  PopulatePlainMatrices(context);
+  PreparePlaintexts(context);
+}
+
+template <typename word>
 std::pair<int, int> EvalSpecialFFT<word>::BSGSSplit(int num_diag) const {
   AssertTrue(IsPowOfTwo(num_diag) || IsPowOfTwo(num_diag + 1),
              "Invalid number of diagonals for EvalSpecialFFT");
@@ -195,12 +216,10 @@ void EvalSpecialFFT<word>::PreparePlaintexts(ConstContextPtr<word> context) {
   for (int i = 0; i < num_cts_phases; i++) {
     std::cout << "CtS preparation phase " << i << std::endl;
     // CtS: high strides (num_slots / 2) --> low strides (1)
-    int num_stages;
-    if (i == 0) {
-      num_stages = DivCeil(cts_stages_left, num_cts_phases);
-    } else {
-      num_stages = cts_stages_left / (num_cts_phases - i);
-    }
+    int num_stages = cts_plan_.empty()
+        ? (i == 0 ? DivCeil(cts_stages_left, num_cts_phases)
+                  : cts_stages_left / (num_cts_phases - i))
+        : cts_plan_.at(i).stages;
     cts_stages_left -= num_stages;
 
     StripedMatrix phase_matrix = plain_ifft_stages_[cts_stages_cumul];
@@ -228,6 +247,12 @@ void EvalSpecialFFT<word>::PreparePlaintexts(ConstContextPtr<word> context) {
     int num_eff_diag = phase_matrix.GetNumDiag();
     if (i == num_cts_phases - 1) num_eff_diag += 1;
     auto [bs, gs] = BSGSSplit(num_eff_diag);
+    if (!cts_plan_.empty()) {
+      AssertTrue(cts_plan_.at(i).effective_diagonals == num_eff_diag,
+                 "CtS execution plan diagonal count mismatch");
+      bs = cts_plan_.at(i).bs;
+      gs = cts_plan_.at(i).gs;
+    }
 
     // std::cout << "CtS phase " << i << ": bs = " << bs << ", gs = " << gs
     //          << std::endl;
@@ -258,7 +283,9 @@ void EvalSpecialFFT<word>::PreparePlaintexts(ConstContextPtr<word> context) {
   for (int i = 0; i < num_stc_phases; i++) {
     std::cout << "StC preparation phase " << i << std::endl;
     // StC: low strides (1) --> high strides (num_slots / 2)
-    int num_stages = stc_stages_left / (num_stc_phases - i);
+    int num_stages = stc_plan_.empty()
+        ? stc_stages_left / (num_stc_phases - i)
+        : stc_plan_.at(i).stages;
     stc_stages_left -= num_stages;
 
     StripedMatrix phase_matrix = plain_fft_stages_[stc_stages_cumul];
@@ -284,6 +311,12 @@ void EvalSpecialFFT<word>::PreparePlaintexts(ConstContextPtr<word> context) {
     int num_eff_diag = phase_matrix.GetNumDiag();
     if (i == 0) num_eff_diag += 1;
     auto [bs, gs] = BSGSSplit(num_eff_diag);
+    if (!stc_plan_.empty()) {
+      AssertTrue(stc_plan_.at(i).effective_diagonals == num_eff_diag,
+                 "StC execution plan diagonal count mismatch");
+      bs = stc_plan_.at(i).bs;
+      gs = stc_plan_.at(i).gs;
+    }
 
     // std::cout << "StC phase " << i << ": bs = " << bs << ", gs = " << gs
     //          << std::endl;

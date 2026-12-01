@@ -5,6 +5,7 @@
 #include "core/EvkRequest.h"
 #include "extension/BootParameter.h"
 #include "extension/LinearTransform.h"
+#include "extension/BootExecutionPlan.h"
 
 namespace cheddar {
 
@@ -28,6 +29,8 @@ class EvalSpecialFFT {
   const double cts_const_;
   const double stc_const_;
   const bool full_slot_;
+  std::vector<BootFFTPhasePlan> cts_plan_;
+  std::vector<BootFFTPhasePlan> stc_plan_;
 
   std::vector<LinearTransform<word>> cts_phases_;
   std::vector<LinearTransform<word>> stc_phases_;
@@ -42,6 +45,9 @@ class EvalSpecialFFT {
  public:
   EvalSpecialFFT(ConstContextPtr<word> context, const BootParameter &boot_param,
                  int num_slots, double cts_const, double stc_const);
+  EvalSpecialFFT(ConstContextPtr<word> context, const BootParameter &boot_param,
+                 int num_slots, double cts_const, double stc_const,
+                 const BootExecutionPlan &execution_plan);
 
   EvalSpecialFFT(const EvalSpecialFFT &) = delete;
   EvalSpecialFFT &operator=(const EvalSpecialFFT &) = delete;

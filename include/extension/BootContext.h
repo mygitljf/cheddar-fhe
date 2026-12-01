@@ -10,6 +10,7 @@
 #include "extension/BootParameter.h"
 #include "extension/EvalMod.h"
 #include "extension/EvalSpecialFFT.h"
+#include "extension/BootExecutionPlan.h"
 
 namespace cheddar {
 
@@ -52,8 +53,10 @@ class BootContext : public Context<word>,
   std::map<int, EvalSpecialFFT<word>> eval_fft_;
   std::map<int, BootVariant> boot_variant_;
   std::unique_ptr<EvalMod<word>> eval_mod_;
+  BootExecutionPlan execution_plan_;
 
-  BootContext(const Parameter<word> &, const BootParameter &);
+  BootContext(const Parameter<word> &, const BootParameter &,
+              const BootExecutionPlan & = BootExecutionPlan());
 
   int GetBootEnabledNumSlots(int num_slots) const;
   double GetCtSConst() const;
@@ -81,6 +84,9 @@ class BootContext : public Context<word>,
    */
   static std::shared_ptr<BootContext<word>> Create(
       const Parameter<word> &param, const BootParameter &boot_param);
+  static std::shared_ptr<BootContext<word>> Create(
+      const Parameter<word> &param, const BootParameter &boot_param,
+      const BootExecutionPlan &execution_plan);
 
   BootContext(const BootContext &) = delete;
   BootContext &operator=(const BootContext &) = delete;
