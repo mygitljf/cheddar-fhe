@@ -665,8 +665,10 @@ void HoistHandler<word>::EvaluateFinalModDown(ConstContextPtr<word> context,
 
   DvView<word> res_bx = res.BxView();
   DvView<word> res_ax = res.AxView();
-  mod_switcher.ModDownAndRescale(res_bx, final_accum.BxConstView());
-  mod_switcher.ModDownAndRescale(res_ax, final_accum.AxConstView());
+  word *dst_ptrs[2] = {res_bx.data(), res_ax.data()};
+  const word *src_ptrs[2] = {final_accum.BxConstView().data(),
+                             final_accum.AxConstView().data()};
+  mod_switcher.ModDownAndRescaleBatch(dst_ptrs, src_ptrs, 2);
 
   res.SetScale(pt_scale_ * input_scale /
                context->param_.GetRescalePrimeProd(pt_level_));

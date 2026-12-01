@@ -76,9 +76,21 @@ class NTTHandler {
                      const DvConstView<word> &inv_p_prod,
                      const DvConstView<word> &src2_padding =
                          DvConstView<word>(nullptr, 0)) const;
+  void NTTForModDownBatch(
+      word *const *dst_ptrs, int batch_size, const NPInfo &np_src1,
+      const NPInfo &np_src2, const word *const *src1_ptrs,
+      const word *const *src2_ptrs, const DvConstView<word> &inv_p_prod,
+      const DvConstView<word> &src2_padding =
+          DvConstView<word>(nullptr, 0),
+      cudaStream_t stream = cudaStreamLegacy) const;
   void INTTForModDown(DvView<word> &dst, const NPInfo &np_src,
                       const NPInfo &np_non_intt, const DvConstView<word> &src,
                       const DvConstView<word> &src_const) const;
+  void INTTForModDownBatch(word *const *dst_ptrs, const word *const *src_ptrs,
+                           int batch_size, const NPInfo &np_src,
+                           const NPInfo &np_non_intt,
+                           const DvConstView<word> &src_const,
+                           cudaStream_t stream = cudaStreamLegacy) const;
 
   DvConstView<word> ImaginaryUnitConstView(const NPInfo &np) const;
 

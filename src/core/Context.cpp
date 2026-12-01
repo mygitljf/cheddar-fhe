@@ -606,8 +606,10 @@ void Context<word>::MultKey(Ct &res, const Ct &a, const Evk &key) const {
 
   auto res_bx_view = res.BxView();
   auto res_ax_view = res.AxView();
-  mod_switcher.ModDown(res_bx_view, accum.BxConstView());
-  mod_switcher.ModDown(res_ax_view, accum.AxConstView());
+  word *dst_ptrs[2] = {res_bx_view.data(), res_ax_view.data()};
+  const word *src_ptrs[2] = {accum.BxConstView().data(),
+                             accum.AxConstView().data()};
+  mod_switcher.ModDownBatch(dst_ptrs, src_ptrs, 2);
 }
 
 template <typename word>
@@ -783,10 +785,10 @@ void Context<word>::RelinearizeRescale(Ct &res, const Ct &a,
 
   auto res_bx_view = res.BxView();
   auto res_ax_view = res.AxView();
-  mod_switch_handlers_.at(level).ModDownAndRescale(res_bx_view,
-                                                   accum.BxConstView());
-  mod_switch_handlers_.at(level).ModDownAndRescale(res_ax_view,
-                                                   accum.AxConstView());
+  word *dst_ptrs[2] = {res_bx_view.data(), res_ax_view.data()};
+  const word *src_ptrs[2] = {accum.BxConstView().data(),
+                             accum.AxConstView().data()};
+  mod_switch_handlers_.at(level).ModDownAndRescaleBatch(dst_ptrs, src_ptrs, 2);
 }
 
 template <typename word>
@@ -817,12 +819,17 @@ void Context<word>::Rescale(Ct &res, const Ct &a) const {
 
   auto res_bx_view = res.BxView();
   auto res_ax_view = res.AxView();
-
-  mod_switch_handlers_.at(level).Rescale(res_bx_view, a.BxConstView());
-  mod_switch_handlers_.at(level).Rescale(res_ax_view, a.AxConstView());
   if (a.HasRx()) {
     auto res_rx_view = res.RxView();
-    mod_switch_handlers_.at(level).Rescale(res_rx_view, a.RxConstView());
+    word *dst_ptrs[3] = {res_bx_view.data(), res_ax_view.data(),
+                         res_rx_view.data()};
+    const word *src_ptrs[3] = {a.BxConstView().data(), a.AxConstView().data(),
+                               a.RxConstView().data()};
+    mod_switch_handlers_.at(level).RescaleBatch(dst_ptrs, src_ptrs, 3);
+  } else {
+    word *dst_ptrs[2] = {res_bx_view.data(), res_ax_view.data()};
+    const word *src_ptrs[2] = {a.BxConstView().data(), a.AxConstView().data()};
+    mod_switch_handlers_.at(level).RescaleBatch(dst_ptrs, src_ptrs, 2);
   }
 }
 

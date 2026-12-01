@@ -6,6 +6,20 @@
 
 namespace cheddar {
 
+template <typename word, int kMaxBatch>
+struct Batch2PtrList {
+  word *dst[kMaxBatch];
+  const word *src[kMaxBatch];
+  int extra = 0;
+};
+
+template <typename word, int kMaxBatch>
+struct Batch3PtrList {
+  word *dst[kMaxBatch];
+  const word *src[kMaxBatch];
+  const word *src2[kMaxBatch];
+};
+
 // Max length is likely to be 3
 template <typename word, int num_poly>
 struct OutputPtrList {
@@ -39,7 +53,7 @@ struct InputPtrList {
   const word *ptrs_[num_poly];
   int extra_ = 0;
 
-  InputPtrList() {
+  __host__ __device__ InputPtrList() {
     for (int i = 0; i < num_poly; i++) {
       ptrs_[i] = nullptr;
     }

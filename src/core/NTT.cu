@@ -21,12 +21,11 @@ constexpr void constexpr_for(Func &&func) {
 namespace cheddar {
 namespace kernel {
 template <typename word, int log_degree>
-__global__ void INTTPhase1(make_signed_t<word> *dst, const word *primes,
-                           const make_signed_t<word> *inv_primes,
-                           const word *twiddle_factors,
-                           const word *twiddle_factors_msb, int tw_y_extra,
-                           int num_q_primes,
-                           const InputPtrList<make_signed_t<word>, 1> src) {
+__device__ __forceinline__ void INTTPhase1Impl(
+    make_signed_t<word> *dst, const word *primes,
+    const make_signed_t<word> *inv_primes, const word *twiddle_factors,
+    const word *twiddle_factors_msb, int tw_y_extra, int num_q_primes,
+    const InputPtrList<make_signed_t<word>, 1> src) {
   // Shared memory initialization
   extern __shared__ char shared_mem[];
   using signed_word = make_signed_t<word>;
@@ -125,9 +124,34 @@ __global__ void INTTPhase1(make_signed_t<word> *dst, const word *primes,
   }
 }
 
+template <typename word, int log_degree>
+__global__ void INTTPhase1(make_signed_t<word> *dst, const word *primes,
+                           const make_signed_t<word> *inv_primes,
+                           const word *twiddle_factors,
+                           const word *twiddle_factors_msb, int tw_y_extra,
+                           int num_q_primes,
+                           const InputPtrList<make_signed_t<word>, 1> src) {
+  INTTPhase1Impl<word, log_degree>(dst, primes, inv_primes, twiddle_factors,
+                                   twiddle_factors_msb, tw_y_extra,
+                                   num_q_primes, src);
+}
+
+template <typename word, int log_degree, int kMaxBatch>
+__global__ void INTTPhase1Batched(
+    Batch2PtrList<make_signed_t<word>, kMaxBatch> batch, const word *primes,
+    const make_signed_t<word> *inv_primes, const word *twiddle_factors,
+    const word *twiddle_factors_msb, int tw_y_extra, int num_q_primes) {
+  InputPtrList<make_signed_t<word>, 1> src;
+  src.ptrs_[0] = batch.src[blockIdx.z];
+  src.extra_ = batch.extra;
+  INTTPhase1Impl<word, log_degree>(batch.dst[blockIdx.z], primes, inv_primes,
+                                   twiddle_factors, twiddle_factors_msb,
+                                   tw_y_extra, num_q_primes, src);
+}
+
 template <typename word, int log_degree,
           elem_func_t<word> elem_func = NopFunc<word>>
-__global__ void INTTPhase2(
+__device__ __forceinline__ void INTTPhase2Impl(
     make_signed_t<word> *dst, const word *primes,
     const make_signed_t<word> *inv_primes, const word *twiddle_factors,
     int tw_y_extra, int num_q_primes,
@@ -228,8 +252,35 @@ __global__ void INTTPhase2(
   }
 }
 
+template <typename word, int log_degree,
+          elem_func_t<word> elem_func = NopFunc<word>>
+__global__ void INTTPhase2(
+    make_signed_t<word> *dst, const word *primes,
+    const make_signed_t<word> *inv_primes, const word *twiddle_factors,
+    int tw_y_extra, int num_q_primes,
+    const InputPtrList<make_signed_t<word>, 1> src,
+    const InputPtrList<word, 1> src_const = InputPtrList<word, 1>()) {
+  INTTPhase2Impl<word, log_degree, elem_func>(dst, primes, inv_primes,
+                                              twiddle_factors, tw_y_extra,
+                                              num_q_primes, src, src_const);
+}
+
+template <typename word, int log_degree, elem_func_t<word> elem_func,
+          int kMaxBatch>
+__global__ void INTTPhase2Batched(
+    Batch2PtrList<make_signed_t<word>, kMaxBatch> batch, const word *primes,
+    const make_signed_t<word> *inv_primes, const word *twiddle_factors,
+    int tw_y_extra, int num_q_primes, const InputPtrList<word, 1> src_const) {
+  InputPtrList<make_signed_t<word>, 1> src;
+  src.ptrs_[0] = batch.src[blockIdx.z];
+  src.extra_ = batch.extra;
+  INTTPhase2Impl<word, log_degree, elem_func>(
+      batch.dst[blockIdx.z], primes, inv_primes, twiddle_factors, tw_y_extra,
+      num_q_primes, src, src_const);
+}
+
 template <typename word, int log_degree>
-__global__ void NTTPhase1(
+__device__ __forceinline__ void NTTPhase1Impl(
     make_signed_t<word> *dst, const word *primes,
     const make_signed_t<word> *inv_primes, const word *twiddle_factors,
     int tw_y_extra, int num_q_primes, int skip_start, int skip_end,
@@ -335,6 +386,32 @@ __global__ void NTTPhase1(
   for (int i = 0; i < kPerThreadElems; i++) {
     dst_limb[dst_idx + (i << (log_degree - kNumStages))] = local[i];
   }
+}
+
+template <typename word, int log_degree>
+__global__ void NTTPhase1(
+    make_signed_t<word> *dst, const word *primes,
+    const make_signed_t<word> *inv_primes, const word *twiddle_factors,
+    int tw_y_extra, int num_q_primes, int skip_start, int skip_end,
+    const InputPtrList<make_signed_t<word>, 1> src,
+    const InputPtrList<word, 1> src_const = InputPtrList<word, 1>()) {
+  NTTPhase1Impl<word, log_degree>(dst, primes, inv_primes, twiddle_factors,
+                                  tw_y_extra, num_q_primes, skip_start,
+                                  skip_end, src, src_const);
+}
+
+template <typename word, int log_degree, int kMaxBatch>
+__global__ void NTTPhase1Batched(
+    Batch2PtrList<make_signed_t<word>, kMaxBatch> batch, const word *primes,
+    const make_signed_t<word> *inv_primes, const word *twiddle_factors,
+    int tw_y_extra, int num_q_primes, int skip_start, int skip_end,
+    const InputPtrList<word, 1> src_const = InputPtrList<word, 1>()) {
+  InputPtrList<make_signed_t<word>, 1> src;
+  src.ptrs_[0] = batch.src[blockIdx.z];
+  src.extra_ = batch.extra;
+  NTTPhase1Impl<word, log_degree>(batch.dst[blockIdx.z], primes, inv_primes,
+                                  twiddle_factors, tw_y_extra, num_q_primes,
+                                  skip_start, skip_end, src, src_const);
 }
 
 template <typename word, int log_degree>
@@ -455,7 +532,7 @@ __global__ void NTTPhase2(make_signed_t<word> *dst, const word *primes,
 
 // We can safely assume that skip_start = 0, skip_end = 0, and all extra = 0
 template <typename word, int log_degree>
-__global__ void NTTPhase2ForModDown(
+__device__ __forceinline__ void NTTPhase2ForModDownImpl(
     make_signed_t<word> *dst, const word *primes,
     const make_signed_t<word> *inv_primes, const word *twiddle_factors,
     const word *twiddle_factors_msb, int src2_start, int src2_end,
@@ -598,6 +675,30 @@ __global__ void NTTPhase2ForModDown(
     }
     dst_pos[i] = res;
   }
+}
+
+template <typename word, int log_degree>
+__global__ void NTTPhase2ForModDown(
+    make_signed_t<word> *dst, const word *primes,
+    const make_signed_t<word> *inv_primes, const word *twiddle_factors,
+    const word *twiddle_factors_msb, int src2_start, int src2_end,
+    const make_signed_t<word> *src, const make_signed_t<word> *src2,
+    const word *inv_p_prod, const word *src2_padding = nullptr) {
+  NTTPhase2ForModDownImpl<word, log_degree>(
+      dst, primes, inv_primes, twiddle_factors, twiddle_factors_msb, src2_start,
+      src2_end, src, src2, inv_p_prod, src2_padding);
+}
+
+template <typename word, int log_degree, int kMaxBatch>
+__global__ void NTTPhase2ForModDownBatched(
+    Batch3PtrList<make_signed_t<word>, kMaxBatch> batch, const word *primes,
+    const make_signed_t<word> *inv_primes, const word *twiddle_factors,
+    const word *twiddle_factors_msb, int src2_start, int src2_end,
+    const word *inv_p_prod, const word *src2_padding = nullptr) {
+  NTTPhase2ForModDownImpl<word, log_degree>(
+      batch.dst[blockIdx.z], primes, inv_primes, twiddle_factors,
+      twiddle_factors_msb, src2_start, src2_end, batch.src[blockIdx.z],
+      batch.src2[blockIdx.z], inv_p_prod, src2_padding);
 }
 
 }  // namespace kernel
@@ -1124,6 +1225,198 @@ void NTTHandler<word>::INTTForModDown(
               dst_ptr, primes, inv_primes, tw_ptr, tw_y_extra, num_q_primes,
               src_ptr_list, src_const_ptr_list);
     });
+  }
+}
+
+template <typename word>
+void NTTHandler<word>::INTTForModDownBatch(
+    word *const *dst_ptrs, const word *const *src_ptrs, int batch_size,
+    const NPInfo &np_src, const NPInfo &np_non_intt,
+    const DvConstView<word> &src_const, cudaStream_t stream) const {
+  AssertTrue(dst_ptrs != nullptr && src_ptrs != nullptr && batch_size > 0,
+             "INTTForModDownBatch: invalid batch");
+  using signed_word = make_signed_t<word>;
+  const int log_degree = param_.log_degree_;
+  const int degree = param_.degree_;
+  const int num_total_primes = np_src.GetNumTotal() - np_non_intt.GetNumTotal();
+  const bool intt_on_main = np_src.num_main_ > np_non_intt.num_main_;
+  const bool intt_on_ter = np_src.num_ter_ > np_non_intt.num_ter_;
+  AssertTrue(!intt_on_main || !intt_on_ter,
+             "INTTForModDownBatch: invalid np combination");
+
+  InputPtrList<word, 1> src_const_ptr_list;
+  src_const_ptr_list.ptrs_[0] = src_const.data();
+  src_const_ptr_list.extra_ = 0;
+
+  int num_q_primes = 0;
+  int tw_y_extra = 0;
+  int src_offset_words = 0;
+  int src_extra_words = 0;
+  const word *primes = nullptr;
+  const signed_word *inv_primes = nullptr;
+  const word *tw_ptr = nullptr;
+  const word *tw_msb_ptr = nullptr;
+
+  if (!intt_on_ter) {
+    num_q_primes = np_src.num_main_ - np_non_intt.num_main_;
+    const int num_src_offset_primes = np_src.num_ter_ + np_non_intt.num_main_;
+    const int num_tw_offset_primes =
+        param_.GetMaxNumTer() + np_non_intt.num_main_;
+    primes = param_.GetPrimesPtr(np_src) + num_src_offset_primes;
+    inv_primes = param_.GetInvPrimesPtr(np_src) + num_src_offset_primes;
+    tw_y_extra = param_.GetMaxNumMain() - np_src.num_main_;
+    src_offset_words = num_src_offset_primes * degree;
+    src_extra_words = 0;
+    tw_ptr = inv_twiddle_factors_.data() + num_tw_offset_primes * degree;
+    tw_msb_ptr =
+        inv_twiddle_factors_msb_.data() + num_tw_offset_primes * GetMsbSize();
+  } else {
+    num_q_primes = np_src.num_ter_ - np_non_intt.num_ter_;
+    const int q_size = num_q_primes * degree;
+    primes = param_.__GetPrimesPtrModDownWithTerPrimes(np_src, np_non_intt);
+    inv_primes =
+        param_.__GetInvPrimesPtrModDownWithTerPrimes(np_src, np_non_intt);
+    const int ter_left = param_.GetMaxNumTer() - np_src.num_ter_;
+    tw_y_extra = param_.GetMaxNumMain() + np_non_intt.num_ter_;
+    src_offset_words = 0;
+    src_extra_words = np_src.GetNumQ() * degree - q_size;
+    tw_ptr = inv_twiddle_factors_.data() + ter_left * degree;
+    tw_msb_ptr = inv_twiddle_factors_msb_.data() + ter_left * GetMsbSize();
+  }
+
+  const int p1_block = GetBlockDim(NTTType::INTT, Phase::Phase1);
+  const int p1_merge = GetStageMerging(NTTType::INTT, Phase::Phase1);
+  const int p1_shared = p1_block * (1 << p1_merge) * sizeof(word);
+  const int p2_block = GetBlockDim(NTTType::INTT, Phase::Phase2);
+  const int p2_merge = GetStageMerging(NTTType::INTT, Phase::Phase2);
+  const int p2_shared = p2_block * (1 << p2_merge) * sizeof(word);
+
+  auto launch_chunk = [&](auto max_batch_tag, int base, int count) {
+    constexpr int kMaxBatch = decltype(max_batch_tag)::value;
+    Batch2PtrList<signed_word, kMaxBatch> batch;
+    batch.extra = src_extra_words;
+    for (int i = 0; i < count; ++i) {
+      batch.dst[i] = reinterpret_cast<signed_word *>(dst_ptrs[base + i]);
+      batch.src[i] = reinterpret_cast<const signed_word *>(
+          src_ptrs[base + i] + src_offset_words);
+    }
+    const dim3 grid1(degree / (1 << p1_merge) / p1_block, num_total_primes,
+                     count);
+    constexpr_for<min_log_degree_, max_log_degree_ + 1>([&](auto j) {
+      if (log_degree != j) return;
+      kernel::INTTPhase1Batched<word, j, kMaxBatch>
+          <<<grid1, p1_block, p1_shared, stream>>>(
+              batch, primes, inv_primes, tw_ptr, tw_msb_ptr, tw_y_extra,
+              num_q_primes);
+    });
+    batch.extra = 0;
+    for (int i = 0; i < count; ++i) batch.src[i] = batch.dst[i];
+    const dim3 grid2(degree / (1 << p2_merge) / p2_block, num_total_primes,
+                     count);
+    constexpr_for<min_log_degree_, max_log_degree_ + 1>([&](auto j) {
+      if (log_degree != j) return;
+      kernel::INTTPhase2Batched<word, j, kernel::MultConstNormalize<word>,
+                                kMaxBatch>
+          <<<grid2, p2_block, p2_shared, stream>>>(
+              batch, primes, inv_primes, tw_ptr, tw_y_extra, num_q_primes,
+              src_const_ptr_list);
+    });
+  };
+
+  for (int base = 0; base < batch_size; base += 32) {
+    const int count = Min(32, batch_size - base);
+    if (count <= 8) {
+      launch_chunk(std::integral_constant<int, 8>{}, base, count);
+    } else {
+      launch_chunk(std::integral_constant<int, 32>{}, base, count);
+    }
+  }
+}
+
+template <typename word>
+void NTTHandler<word>::NTTForModDownBatch(
+    word *const *dst_ptrs, int batch_size, const NPInfo &np_src1,
+    const NPInfo &np_src2, const word *const *src1_ptrs,
+    const word *const *src2_ptrs, const DvConstView<word> &inv_p_prod,
+    const DvConstView<word> &src2_padding, cudaStream_t stream) const {
+  AssertTrue(dst_ptrs != nullptr && src1_ptrs != nullptr &&
+                 src2_ptrs != nullptr && batch_size > 0,
+             "NTTForModDownBatch: invalid batch");
+  AssertTrue(np_src1.num_aux_ == 0,
+             "NTTForModDownBatch: num_aux should be 0");
+  using signed_word = make_signed_t<word>;
+  const int log_degree = param_.log_degree_;
+  const int degree = param_.degree_;
+  const int num_total_primes = np_src1.GetNumTotal();
+  const int num_q_primes = np_src1.GetNumQ();
+  const int src2_start = np_src1.num_ter_ - np_src2.num_ter_;
+  const int src2_end = src2_start + np_src2.GetNumQ();
+  const int ter_left = param_.GetMaxNumTer() - np_src1.num_ter_;
+  const int main_left = param_.GetMaxNumMain() - np_src1.num_main_;
+  const word *primes = param_.GetPrimesPtr(np_src1);
+  const signed_word *inv_primes = param_.GetInvPrimesPtr(np_src1);
+  const word *tw_ptr = twiddle_factors_.data() + ter_left * degree;
+  const word *tw_msb_ptr =
+      twiddle_factors_msb_.data() + ter_left * GetMsbSize();
+
+  const int p1_block = GetBlockDim(NTTType::NTT, Phase::Phase1);
+  const int p1_merge = GetStageMerging(NTTType::NTT, Phase::Phase1);
+  const int p1_shared = p1_block * (1 << p1_merge) * sizeof(word);
+  const int p2_block = GetBlockDim(NTTType::NTT, Phase::Phase2);
+  const int p2_merge = GetStageMerging(NTTType::NTT, Phase::Phase2);
+  const int p2_shared = p2_block * (1 << p2_merge) * sizeof(word);
+
+  auto launch_chunk = [&](auto max_batch_tag, int base, int count) {
+    constexpr int kMaxBatch = decltype(max_batch_tag)::value;
+    Batch2PtrList<signed_word, kMaxBatch> batch1;
+    batch1.extra = 0;
+    Batch3PtrList<signed_word, kMaxBatch> batch2;
+    for (int i = 0; i < count; ++i) {
+      batch1.dst[i] = reinterpret_cast<signed_word *>(dst_ptrs[base + i]);
+      batch1.src[i] =
+          reinterpret_cast<const signed_word *>(src1_ptrs[base + i]);
+      batch2.dst[i] = batch1.dst[i];
+      batch2.src[i] = batch1.dst[i];
+      batch2.src2[i] =
+          reinterpret_cast<const signed_word *>(src2_ptrs[base + i]);
+    }
+    const dim3 grid1(degree / (1 << p1_merge) / p1_block, num_total_primes,
+                     count);
+    constexpr_for<min_log_degree_, max_log_degree_ + 1>([&](auto j) {
+      if (log_degree != j) return;
+      if constexpr (kFuseMontgomery) {
+        kernel::NTTPhase1Batched<word, j, kMaxBatch>
+            <<<grid1, p1_block, p1_shared, stream>>>(
+                batch1, primes, inv_primes, tw_ptr, main_left, num_q_primes, 0,
+                0);
+      } else {
+        InputPtrList<word, 1> src_const_ptr_list;
+        src_const_ptr_list.ptrs_[0] = montgomery_converter_.data() + ter_left;
+        src_const_ptr_list.extra_ = main_left;
+        kernel::NTTPhase1Batched<word, j, kMaxBatch>
+            <<<grid1, p1_block, p1_shared, stream>>>(
+                batch1, primes, inv_primes, tw_ptr, main_left, num_q_primes, 0,
+                0, src_const_ptr_list);
+      }
+    });
+    const dim3 grid2(degree / (1 << p2_merge) / p2_block, num_total_primes,
+                     count);
+    constexpr_for<min_log_degree_, max_log_degree_ + 1>([&](auto j) {
+      if (log_degree != j) return;
+      kernel::NTTPhase2ForModDownBatched<word, j, kMaxBatch>
+          <<<grid2, p2_block, p2_shared, stream>>>(
+              batch2, primes, inv_primes, tw_ptr, tw_msb_ptr, src2_start,
+              src2_end, inv_p_prod.data(), src2_padding.data());
+    });
+  };
+
+  for (int base = 0; base < batch_size; base += 32) {
+    const int count = Min(32, batch_size - base);
+    if (count <= 8) {
+      launch_chunk(std::integral_constant<int, 8>{}, base, count);
+    } else {
+      launch_chunk(std::integral_constant<int, 32>{}, base, count);
+    }
   }
 }
 

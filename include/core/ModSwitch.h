@@ -42,6 +42,15 @@ class ModSwitchHandler {
   void ModDown(DvView<word> &dst, const DvConstView<word> &src) const;
   void Rescale(DvView<word> &dst, const DvConstView<word> &src) const;
   void ModDownAndRescale(DvView<word> &dst, const DvConstView<word> &src) const;
+  void ModDownBatch(word *const *dst_ptrs, const word *const *src_ptrs,
+                    int batch_size,
+                    cudaStream_t stream = cudaStreamLegacy) const;
+  void RescaleBatch(word *const *dst_ptrs, const word *const *src_ptrs,
+                    int batch_size,
+                    cudaStream_t stream = cudaStreamLegacy) const;
+  void ModDownAndRescaleBatch(word *const *dst_ptrs,
+                              const word *const *src_ptrs, int batch_size,
+                              cudaStream_t stream = cudaStreamLegacy) const;
 
  private:
   // ModUp constants
@@ -75,6 +84,7 @@ class ModSwitchHandler {
   // ModUp/ModDown execute on the legacy stream and are serialized by the
   // context. Keep their transient buffers resident between calls.
   mutable Dv src_intt_scratch_;
+  mutable Dv batch_src_intt_scratch_;
   mutable Dv src_extend_scratch_;
   // Destination views are independent allocations.  Keep their device
   // pointers resident so ModUp can copy all Q segments with one launch.
@@ -97,6 +107,9 @@ class ModSwitchHandler {
   enum class ModDownType { ModDown, Rescale, ModDownAndRescale };
   void ModDownWorker(DvView<word> &dst, const DvConstView<word> &src,
                      ModDownType type) const;
+  void ModDownBatchWorker(word *const *dst_ptrs, const word *const *src_ptrs,
+                          int batch_size, ModDownType type,
+                          cudaStream_t stream) const;
 };
 
 }  // namespace cheddar
