@@ -1,10 +1,11 @@
 #include "common/Basic.cuh"
 #include "common/CommonUtils.h"
 #include "common/ConstantMemory.cuh"
+#include "common/SeededKey.cuh"
 #include "extension/Hoist.h"
-#include "extension/GSInlineKernels.cuh"
-#include "extension/HoistFusedBSGS.cuh"
-#include "extension/HoistGiantTail.cuh"
+#include "GSInlineKernels.cuh"
+#include "HoistFusedBSGS.cuh"
+#include "HoistGiantTail.cuh"
 #include <cstdlib>
 
 namespace {
@@ -27,7 +28,9 @@ __global__ void BSFusedKernel(
     word **dst_bx, word **dst_ax, const word **mod_up, const word **key_bx,
     const word **key_ax, int num_accum, int num_rotations, const word *primes,
     const make_signed_t<word> *inv_primes, int num_q_primes, word *key_extra,
-    const word *input_bx_pseudo_modup, word *galois_factors) {
+    const word *input_bx_pseudo_modup, word *galois_factors,
+    ModUpOriginalSlices<word> original_slices = {}, int digit_offset = 0,
+    bool use_original_slices = false) {
   int i = blockIdx.x * blockDim.x + threadIdx.x;
   int log_degree = cm_log_degree();
   int prime_index = (i >> log_degree);
@@ -37,8 +40,12 @@ __global__ void BSFusedKernel(
   const make_signed_t<word> montgomery = inv_primes[prime_index];
   // do not need to synchronize here
   word mod_up_a[num_accum_padded];
-  for (int i = 0; i < num_accum; i++) {
-    mod_up_a[i] = basic::StreamingLoad(mod_up[i] + mod_up_index);
+  for (int j = 0; j < num_accum; j++) {
+    const word *digit_ptr = mod_up[j];
+    if (use_original_slices)
+      digit_ptr = original_slices.Select(digit_offset + j, prime_index,
+                                         digit_ptr);
+    mod_up_a[j] = basic::StreamingLoad(digit_ptr + mod_up_index);
   }
 
   word input_bx_pseudo_modup_value = 0;
@@ -78,6 +85,107 @@ __global__ void BSFusedKernel(
     }
     dst_bx[k][dst_index + (prime_index << log_degree)] = res_bx_value;
     dst_ax[k][dst_index + (prime_index << log_degree)] = res_ax_value;
+  }
+}
+
+struct SeededBSPack {
+  uint32_t seeds[8][8]{};
+  int digits[8]{};
+  int key_extra[8]{};
+  int galois[8]{};
+  int prime_offset = 0;
+  int polynomial_offset = 0;
+  ModUpOriginalSlices<uint32_t> original_slices{};
+};
+
+template <int padded, bool use_original_slices = false>
+__launch_bounds__(128) __global__ void BSSeededKernel(
+    uint32_t **dst_bx, uint32_t **dst_ax, const uint32_t **mod_up,
+    const uint32_t **key_bx, int num_accum, int num_rotations,
+    const uint32_t *primes, const int32_t *inv_primes, int num_q_primes,
+    const uint32_t *input_bx_pseudo_modup, SeededBSPack pack) {
+  const size_t t = blockIdx.x * blockDim.x + threadIdx.x;
+  const int log_degree = cm_log_degree();
+  const size_t i = (t / 32) * 256 + (t % 32);
+  const int prime_index = static_cast<int>(i >> log_degree);
+  const uint32_t q = primes[prime_index];
+  const int32_t qi = inv_primes[prime_index];
+  for (int k = 0; k < num_rotations; ++k) {
+    uint32_t rb[8] = {};
+    uint32_t ra[8] = {};
+    const size_t key_i = i + (prime_index >= num_q_primes ? pack.key_extra[k] : 0);
+    const size_t absolute = key_i + size_t(pack.prime_offset) * (size_t(1) << log_degree);
+    const uint32_t counter = static_cast<uint32_t>((absolute / 256) * 32 + absolute % 32);
+#pragma unroll
+    for (int j = 0; j < padded; ++j) {
+      if (j >= num_accum) break;
+      uint32_t random[8];
+      seeded::Random8(random, pack.seeds[k], counter,
+                      static_cast<uint32_t>(pack.digits[k] + j), q);
+#pragma unroll
+      for (int v = 0; v < 8; ++v) {
+        const size_t off = v * 32;
+        const uint32_t *digit = mod_up[j];
+        size_t mod_i = i + off;
+        if constexpr (use_original_slices) {
+          digit = pack.original_slices.Select(pack.digits[k] + j,
+                                              prime_index, digit);
+          if (digit == pack.original_slices.original) mod_i = i + off;
+        }
+        const uint32_t m = basic::StreamingLoad(digit + mod_i);
+        const uint32_t b = basic::StreamingLoad(key_bx[k * num_accum + j] + key_i + off);
+        rb[v] = basic::Add(rb[v], basic::MultMontgomery(m, b, q, qi), q);
+        ra[v] = basic::Add(ra[v], basic::MultMontgomery(m, random[v], q, qi), q);
+      }
+    }
+    if (prime_index < num_q_primes) {
+#pragma unroll
+      for (int v = 0; v < 8; ++v)
+        rb[v] = basic::Add(rb[v], basic::StreamingLoad(input_bx_pseudo_modup + i + v * 32), q);
+    }
+#pragma unroll
+    for (int v = 0; v < 8; ++v) {
+      const size_t x = (i + v * 32) & ((size_t(1) << log_degree) - 1);
+      size_t dst = basic::BitReverse(x, log_degree + 1) + 1;
+      dst = dst * pack.galois[k] - 1;
+      dst = basic::BitReverse(dst, log_degree + 1);
+      const size_t out = dst + (size_t(prime_index) << log_degree);
+      dst_bx[k][out] = rb[v];
+      dst_ax[k][out] = ra[v];
+    }
+  }
+}
+
+template <typename word, int padded>
+__global__ void BSSeededLegacyKernel(
+    word **dst_bx, word **dst_ax, const word **mod_up,
+    const word **key_bx, const uint32_t *seeds, int seed_stride, int num_accum,
+    int num_rotations, const word *primes,
+    const make_signed_t<word> *inv_primes, int num_q_primes, int prime_offset,
+    const word *key_extra, const word *input_bx, const word *galois) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  int log_degree = cm_log_degree();
+  int p = i >> log_degree;
+  word q = primes[p];
+  auto qi = inv_primes[p];
+  for (int k = 0; k < num_rotations; ++k) {
+    word rb = 0, ra = 0;
+    int key_i = i + (p >= num_q_primes ? key_extra[k] : 0);
+    for (int j = 0; j < num_accum; ++j) {
+      word m = basic::StreamingLoad(mod_up[j] + i);
+      word b = basic::StreamingLoad(key_bx[k * num_accum + j] + key_i);
+      uint32_t ax = seeded::SampleAt(seeds + k * seed_stride,
+          key_i + prime_offset * (1 << log_degree), j, q);
+      rb = basic::Add(rb, basic::MultMontgomery(m, b, q, qi), q);
+      ra = basic::Add(ra, basic::MultMontgomery(m, static_cast<word>(ax), q, qi), q);
+    }
+    if (p < num_q_primes) rb = basic::Add(rb, basic::StreamingLoad(input_bx + i), q);
+    int x = i & ((1 << log_degree) - 1);
+    int d = basic::BitReverse(x, log_degree + 1) + 1;
+    d = d * galois[k] - 1;
+    d = basic::BitReverse(d, log_degree + 1);
+    dst_bx[k][d + (p << log_degree)] = rb;
+    dst_ax[k][d + (p << log_degree)] = ra;
   }
 }
 
@@ -258,7 +366,8 @@ template <typename word>
 void HoistHandler<word>::BSFusedKeyMult(
     ConstContextPtr<word> context, std::map<int, Ct> &res,
     std::vector<Dv> &a_modup, const Ct &a_orig, const EvkMap<word> &keys,
-    std::vector<int> &rotations, const Dv &input_bx_pseudo_modup) const {
+    std::vector<int> &rotations, const Dv &input_bx_pseudo_modup,
+    const ModUpOriginalSlices<word> *original_slices) const {
   NPInfo a_orig_np = a_orig.GetNP();
   int level = context->param_.NPToLevel(a_orig_np);
   int num_main = a_orig_np.num_main_;
@@ -306,11 +415,17 @@ void HoistHandler<word>::BSFusedKeyMult(
   HostVector<word *> dst_a_ptrs(num_rotations, nullptr);
   HostVector<word> key_extra(num_rotations, 0);
   HostVector<word> galois_factors_h(num_rotations, 0);
-  // PERSEUS-T2: seeded EVKs regenerate ax into operation-local scratch.
-  const size_t seeded_count = static_cast<size_t>(num_accum) * num_rotations;
-  if (bs_seeded_ax_cache_.size() < seeded_count)
-    bs_seeded_ax_cache_.resize(seeded_count);
-  size_t seeded_slot = 0;
+  HostVector<uint32_t> seeded_seeds(num_accum * num_rotations * 8, 0);
+  HostVector<uint32_t> seeded_flags(num_accum * num_rotations, 0);
+  HostVector<uint32_t> seeded_digits(num_accum * num_rotations, 0);
+  bool all_seeded = std::is_same_v<word, uint32_t>;
+  bool any_seeded = false;
+  kernel::SeededBSPack seeded_pack{};
+  seeded_pack.prime_offset = prime_offset;
+  seeded_pack.polynomial_offset = num_accum_offset;
+  if constexpr (std::is_same_v<word, uint32_t>) {
+    if (original_slices != nullptr) seeded_pack.original_slices = *original_slices;
+  }
 
   for (int i = 0; i < num_rotations; i++) {
     // keys
@@ -320,23 +435,19 @@ void HoistHandler<word>::BSFusedKeyMult(
           prime_offset * context->param_.degree_;
       const Evk &rotation_key = keys.GetRotationKey(rotations[i]);
       if (rotation_key.IsSeeded()) {
-        if (rotation_key.ax_.empty()) {
-          Dv &seeded_ax = bs_seeded_ax_cache_.at(seeded_slot++);
-          const int seeded_size = rotation_key.GetNP().GetNumTotal() *
-                                  context->param_.degree_;
-          if (seeded_ax.size() < static_cast<size_t>(seeded_size))
-            seeded_ax.resize(seeded_size);
-          context->elem_handler_.FillSeededAx(
-              seeded_ax, rotation_key.GetNP(), rotation_key.Seed(),
-              j + num_accum_offset);
-          key_a_ptrs[i * num_accum + j] = seeded_ax.data() +
-                                          prime_offset * context->param_.degree_;
-        } else {
-          key_a_ptrs[i * num_accum + j] =
-              rotation_key.ax_[j + num_accum_offset].data() +
-              prime_offset * context->param_.degree_;
+        any_seeded = true;
+        const int slot = i * num_accum + j;
+        seeded_flags[slot] = 1;
+        seeded_digits[slot] = static_cast<uint32_t>(j + num_accum_offset);
+        for (int w = 0; w < 8; ++w)
+          seeded_seeds[slot * 8 + w] = rotation_key.Seed()[w];
+        key_a_ptrs[slot] = nullptr;
+        if (i < 8) {
+          for (int w = 0; w < 8; ++w) seeded_pack.seeds[i][w] = rotation_key.Seed()[w];
+          seeded_pack.digits[i] = num_accum_offset;
         }
       } else {
+        all_seeded = false;
         key_a_ptrs[i * num_accum + j] =
             rotation_key.ax_[j + num_accum_offset].data() +
             prime_offset * context->param_.degree_;
@@ -371,7 +482,7 @@ void HoistHandler<word>::BSFusedKeyMult(
   }
   int num_primes = np.GetNumTotal();
 
-  if (num_rotations <= 16 && num_accum <= 5) {
+  if (!any_seeded && num_rotations <= 16 && num_accum <= 5) {
     kernel::BSInlinePointers<word> ptrs{};
     for (int i = 0; i < num_accum; ++i) ptrs.modup[i] = modup_ptrs[i];
     for (int i = 0; i < num_rotations; ++i) {
@@ -383,6 +494,11 @@ void HoistHandler<word>::BSFusedKeyMult(
         ptrs.key_b[i][j] = key_b_ptrs[i * num_accum + j];
         ptrs.key_a[i][j] = key_a_ptrs[i * num_accum + j];
       }
+    }
+    if (original_slices != nullptr) {
+      ptrs.original_slices = *original_slices;
+      ptrs.digit_offset = num_accum_offset;
+      ptrs.use_original_slices = true;
     }
     const word *primes = context->param_.GetPrimesPtr(np);
     const make_signed_t<word> *inv_primes = context->param_.GetInvPrimesPtr(np);
@@ -422,6 +538,12 @@ void HoistHandler<word>::BSFusedKeyMult(
   CopyHostToDevice(bs_dst_a_ptrs_, dst_a_ptrs);
   CopyHostToDevice(bs_key_extra_, key_extra);
   CopyHostToDevice(bs_galois_factors_, galois_factors_h);
+  bs_seeded_seeds_.resize(seeded_seeds.size());
+  bs_seeded_flags_.resize(seeded_flags.size());
+  bs_seeded_digits_.resize(seeded_digits.size());
+  CopyHostToDevice(bs_seeded_seeds_, seeded_seeds);
+  CopyHostToDevice(bs_seeded_flags_, seeded_flags);
+  CopyHostToDevice(bs_seeded_digits_, seeded_digits);
 
   const word *primes = context->param_.GetPrimesPtr(np);
   const make_signed_t<word> *inv_primes = context->param_.GetInvPrimesPtr(np);
@@ -431,15 +553,94 @@ void HoistHandler<word>::BSFusedKeyMult(
   AssertTrue(num_accum <= (1 << max_log_beta_),
              "num_accum should not be greater than " +
                  std::to_string(1 << max_log_beta_));
-  constexpr_for<1, max_log_beta_ + 1>([&](auto i) {
+  const ModUpOriginalSlices<word> bs_slices =
+      original_slices != nullptr ? *original_slices : ModUpOriginalSlices<word>{};
+  const bool bs_use_slices = (original_slices != nullptr);
+  constexpr_for<0, max_log_beta_ + 1>([&](auto i) {
     constexpr int num_accum_padded = 1 << i;
     if (num_accum > num_accum_padded) return;
-    if (num_accum <= (1 << (i - 1))) return;
-    kernel::BSFusedKernel<word, num_accum_padded><<<grid_dim, block_dim>>>(
-        bs_dst_b_ptrs_.data(), bs_dst_a_ptrs_.data(), bs_modup_ptrs_.data(),
-        bs_key_b_ptrs_.data(), bs_key_a_ptrs_.data(), num_accum, num_rotations,
-        primes, inv_primes, num_q_primes, bs_key_extra_.data(),
-        input_bx_pseudo_modup.data(), bs_galois_factors_.data());
+    if constexpr (i > 0) {
+      if (num_accum <= (1 << (i - 1))) return;
+    }
+    if constexpr (std::is_same_v<word, uint32_t>) {
+    if (false && all_seeded && num_rotations > 8) {
+      kernel::BSSeededLegacyKernel<word, num_accum_padded><<<grid_dim, block_dim>>>(
+          bs_dst_b_ptrs_.data(), bs_dst_a_ptrs_.data(), bs_modup_ptrs_.data(),
+          bs_key_b_ptrs_.data(), bs_seeded_seeds_.data(), num_accum * 8,
+          num_accum, num_rotations, primes, inv_primes, num_q_primes,
+          prime_offset, bs_key_extra_.data(), input_bx_pseudo_modup.data(),
+          bs_galois_factors_.data());
+    } else if (all_seeded) {
+      const int coalesced_blocks = num_primes * context->param_.degree_ / (128 * 8);
+      for (int rotation_offset = 0; rotation_offset < num_rotations;
+           rotation_offset += 8) {
+        const int batch_rotations = std::min(8, num_rotations - rotation_offset);
+        kernel::SeededBSPack batch_pack = seeded_pack;
+        for (int k = 0; k < batch_rotations; ++k) {
+          batch_pack.key_extra[k] = key_extra[rotation_offset + k];
+          batch_pack.galois[k] = galois_factors_h[rotation_offset + k];
+          for (int w = 0; w < 8; ++w)
+            batch_pack.seeds[k][w] = seeded_seeds[(rotation_offset + k) * num_accum * 8 + w];
+          batch_pack.digits[k] = num_accum_offset;
+        }
+        auto *dst_b = bs_dst_b_ptrs_.data() + rotation_offset;
+        auto *dst_a = bs_dst_a_ptrs_.data() + rotation_offset;
+        auto *key_b = bs_key_b_ptrs_.data() + rotation_offset * num_accum;
+      if (num_accum == 1 && original_slices != nullptr)
+        kernel::BSSeededKernel<1, true><<<coalesced_blocks, 128>>>(
+            dst_b, dst_a, bs_modup_ptrs_.data(), key_b, num_accum, batch_rotations, primes, inv_primes,
+            num_q_primes, input_bx_pseudo_modup.data(), batch_pack);
+      else if (num_accum == 1)
+        kernel::BSSeededKernel<1><<<coalesced_blocks, 128>>>(
+            dst_b, dst_a, bs_modup_ptrs_.data(), key_b, num_accum, batch_rotations, primes, inv_primes,
+            num_q_primes, input_bx_pseudo_modup.data(), batch_pack);
+      else if (num_accum <= 2 && original_slices != nullptr)
+        kernel::BSSeededKernel<2, true><<<coalesced_blocks, 128>>>(
+            dst_b, dst_a, bs_modup_ptrs_.data(), key_b, num_accum, batch_rotations, primes, inv_primes,
+            num_q_primes, input_bx_pseudo_modup.data(), batch_pack);
+      else if (num_accum <= 2)
+        kernel::BSSeededKernel<2><<<coalesced_blocks, 128>>>(
+            dst_b, dst_a, bs_modup_ptrs_.data(), key_b, num_accum, batch_rotations, primes, inv_primes,
+            num_q_primes, input_bx_pseudo_modup.data(), batch_pack);
+      else if (num_accum <= 4 && original_slices != nullptr)
+        kernel::BSSeededKernel<4, true><<<coalesced_blocks, 128>>>(
+            dst_b, dst_a, bs_modup_ptrs_.data(), key_b, num_accum, batch_rotations, primes, inv_primes,
+            num_q_primes, input_bx_pseudo_modup.data(), batch_pack);
+      else if (num_accum <= 4)
+        kernel::BSSeededKernel<4><<<coalesced_blocks, 128>>>(
+            dst_b, dst_a, bs_modup_ptrs_.data(), key_b, num_accum, batch_rotations, primes, inv_primes,
+            num_q_primes, input_bx_pseudo_modup.data(), batch_pack);
+      else if (original_slices != nullptr)
+        kernel::BSSeededKernel<8, true><<<coalesced_blocks, 128>>>(
+            dst_b, dst_a, bs_modup_ptrs_.data(), key_b, num_accum, batch_rotations, primes, inv_primes,
+            num_q_primes, input_bx_pseudo_modup.data(), batch_pack);
+      else
+        kernel::BSSeededKernel<8><<<coalesced_blocks, 128>>>(
+            dst_b, dst_a, bs_modup_ptrs_.data(), key_b, num_accum, batch_rotations, primes, inv_primes,
+            num_q_primes, input_bx_pseudo_modup.data(), batch_pack);
+      }
+    } else if (any_seeded) {
+      // Mixed batches retain the existing stored-key kernel. Callers that use
+      // seeded EVKs construct homogeneous rotation batches.
+      return;
+    } else {
+      kernel::BSFusedKernel<word, num_accum_padded><<<grid_dim, block_dim>>>(
+          bs_dst_b_ptrs_.data(), bs_dst_a_ptrs_.data(), bs_modup_ptrs_.data(),
+          bs_key_b_ptrs_.data(), bs_key_a_ptrs_.data(), num_accum,
+          num_rotations, primes, inv_primes, num_q_primes,
+          bs_key_extra_.data(), input_bx_pseudo_modup.data(),
+          bs_galois_factors_.data(), bs_slices, num_accum_offset,
+          bs_use_slices);
+    }
+    } else {
+      kernel::BSFusedKernel<word, num_accum_padded><<<grid_dim, block_dim>>>(
+          bs_dst_b_ptrs_.data(), bs_dst_a_ptrs_.data(), bs_modup_ptrs_.data(),
+          bs_key_b_ptrs_.data(), bs_key_a_ptrs_.data(), num_accum,
+          num_rotations, primes, inv_primes, num_q_primes,
+          bs_key_extra_.data(), input_bx_pseudo_modup.data(),
+          bs_galois_factors_.data(), bs_slices, num_accum_offset,
+          bs_use_slices);
+    }
   });
 }
 
@@ -665,10 +866,13 @@ void HoistHandler<word>::EvaluateFinalModDown(ConstContextPtr<word> context,
 
   DvView<word> res_bx = res.BxView();
   DvView<word> res_ax = res.AxView();
-  word *dst_ptrs[2] = {res_bx.data(), res_ax.data()};
-  const word *src_ptrs[2] = {final_accum.BxConstView().data(),
-                             final_accum.AxConstView().data()};
-  mod_switcher.ModDownAndRescaleBatch(dst_ptrs, src_ptrs, 2);
+  const DvView<word> result_views[2] = {res_bx, res_ax};
+  word *result_ptrs[2] = {res_bx.data(), res_ax.data()};
+  const word *source_ptrs[2] = {final_accum.BxConstView().data(),
+                                final_accum.AxConstView().data()};
+  mod_switcher.ModDownAndRescaleBatch(result_views, result_ptrs, source_ptrs,
+                                      nullptr, nullptr, 2,
+                                      final_accum.GetNP());
 
   res.SetScale(pt_scale_ * input_scale /
                context->param_.GetRescalePrimeProd(pt_level_));
@@ -727,9 +931,302 @@ void HoistHandler<word>::EvaluateMinKSGiantStep(
 }
 
 template <typename word>
+void HoistHandler<word>::FusedBSGSPAccum(
+    ConstContextPtr<word> context, std::map<int, Ct> &accum,
+    const Ct &input, const EvkMap<word> &keys) const {
+  if constexpr (!std::is_same_v<word, uint32_t>) {
+    return;
+  } else {
+
+  const NPInfo input_np = input.GetNP();
+  const int degree = context->param_.degree_;
+  const int num_q = input_np.GetNumQ();
+  const int num_p = context->param_.alpha_;
+  const int prime_offset = context->param_.GetMaxNumTer() - input_np.num_ter_;
+  const int beta = DivCeil(num_q + prime_offset, num_p);
+  const int num_accum = beta - prime_offset / num_p;
+  AssertTrue(num_accum >= 1 && num_accum <= 5,
+             "Fused BSGS: unsupported live digit count");
+  AssertTrue(gs_indices_.size() == 2 || gs_indices_.size() == 4,
+             "Fused BSGS requires GS2 or GS4");
+
+  auto &mod_switcher = context->mod_switch_handlers_.at(pt_level_);
+  std::vector<Dv> modup;
+  std::vector<DvView<word>> modup_view;
+  modup.reserve(beta);
+  modup_view.reserve(beta);
+  for (int i = 0; i < beta; ++i) {
+    modup.emplace_back((num_q + num_p) * degree);
+    modup_view.push_back(modup.back().View(num_p * degree));
+  }
+  mod_switcher.ModUp(modup_view, input.AxConstView());
+
+  NPInfo modup_np(input_np.num_main_, input_np.num_ter_, num_p);
+  Ct baby_zero(input_np);
+  baby_zero.SetScale(input.GetScale());
+  baby_zero.SetNumSlots(input.GetNumSlots());
+  DvConstView<word> p_prod_view(context->p_prod_.data() + prime_offset,
+                                num_q);
+  auto baby_zero_bx = baby_zero.BxView();
+  auto baby_zero_ax = baby_zero.AxView();
+  mod_switcher.PseudoModUp(baby_zero_bx, input.BxConstView(), p_prod_view);
+  mod_switcher.PseudoModUp(baby_zero_ax, input.AxConstView(), p_prod_view);
+  baby_zero.bx_.ZeroExtend(num_p * degree);
+  baby_zero.ax_.ZeroExtend(num_p * degree);
+  baby_zero.ModifyNP(modup_np);
+
+  kernel::FusedBSGSStoredPack pack{};
+  pack.num_bs = static_cast<int>(bs_indices_.size());
+  pack.num_accum = num_accum;
+  pack.num_q = num_q;
+  pack.num_total = num_q + num_p;
+  pack.prime_offset = prime_offset;
+  pack.polynomial_offset = prime_offset / num_p;
+  pack.zero_index = -1;
+  pack.baby0_b = baby_zero.bx_.data();
+  pack.baby0_a = baby_zero.ax_.data();
+  pack.pseudo_b = baby_zero.bx_.data();
+  for (int digit = 0; digit < num_accum; ++digit)
+    pack.modup[digit] = modup[digit + pack.polynomial_offset].data();
+
+  int baby = 0;
+  for (int rotation : bs_indices_) {
+    if (rotation == 0) {
+      pack.zero_index = baby;
+      ++baby;
+      continue;
+    }
+    AssertTrue(rotation > 0 && rotation < degree / 2,
+               "Fused BSGS: invalid baby rotation");
+    const auto &key = keys.GetRotationKey(rotation);
+    const int key_offset = prime_offset * degree;
+    pack.key_extra[baby] = key.BxConstView(0, prime_offset).QSize() -
+                           num_q * degree;
+    // Fused BSGS gathers the source tile, so this is the forward factor.
+    pack.galois[baby] = context->param_.GetGaloisFactor(rotation);
+    for (int digit = 0; digit < num_accum; ++digit) {
+      pack.key_b[baby][digit] =
+          key.bx_[digit + pack.polynomial_offset].data() + key_offset;
+      pack.key_a[baby][digit] =
+          key.ax_[digit + pack.polynomial_offset].data() + key_offset;
+    }
+    ++baby;
+  }
+
+  const Pt &first_pt = hoist_pt_map_.at(gs_indices_.front()).begin()->second;
+  const double scale = input.GetScale() * first_pt.GetScale();
+  int num_slots = input.GetNumSlots();
+  for (const auto &[gs, pt_map] : hoist_pt_map_) {
+    Ct &out = accum.try_emplace(gs, modup_np).first->second;
+    out.SetScale(scale);
+    out.SetNumSlots(num_slots);
+    int baby_index = 0;
+    for (int bs : bs_indices_) {
+      auto pt = pt_map.find(bs);
+      if (pt != pt_map.end()) {
+        context->AssertSameScale(scale, input.GetScale() * pt->second.GetScale());
+        num_slots = Max(num_slots, pt->second.GetNumSlots());
+        const auto compact = compact_plaintexts_.find({gs, bs});
+        if (compact != compact_plaintexts_.end()) {
+          pack.plaintext[std::distance(gs_indices_.begin(),
+                                       std::find(gs_indices_.begin(), gs_indices_.end(), gs))][baby_index] =
+              compact->second.values.data();
+          pack.plaintext_shift[std::distance(gs_indices_.begin(),
+                                             std::find(gs_indices_.begin(), gs_indices_.end(), gs))][baby_index] =
+              compact->second.shift;
+        } else {
+          pack.plaintext[std::distance(gs_indices_.begin(),
+                                       std::find(gs_indices_.begin(), gs_indices_.end(), gs))][baby_index] =
+              pt->second.mx_.data();
+        }
+      }
+      ++baby_index;
+    }
+  }
+  for (auto &[_, out] : accum) out.SetNumSlots(num_slots);
+  const int giant_count = static_cast<int>(gs_indices_.size());
+  for (int giant = 0; giant < giant_count; ++giant) {
+    pack.dst_b[giant] = accum.at(gs_indices_[giant]).bx_.data();
+    pack.dst_a[giant] = accum.at(gs_indices_[giant]).ax_.data();
+  }
+  const NPInfo np = accum.begin()->second.GetNP();
+  const dim3 block(128);
+  const dim3 grid((np.GetNumTotal() * degree + 1023) / 1024);
+  if (giant_count == 2)
+    kernel::FusedBSGSStoredKernel<2><<<grid, block>>>(
+        pack, context->param_.GetPrimesPtr(np),
+        context->param_.GetInvPrimesPtr(np));
+  else
+    kernel::FusedBSGSStoredKernel<4><<<grid, block>>>(
+        pack, context->param_.GetPrimesPtr(np),
+        context->param_.GetInvPrimesPtr(np));
+  AssertTrue(cudaPeekAtLastError() == cudaSuccess, "Fused BSGS launch failed");
+  }
+}
+
+template <typename word>
+void HoistHandler<word>::FinishGiantStep(
+    ConstContextPtr<word> context, Ct &res, std::map<int, Ct> &accum,
+    const EvkMap<word> &evk_map, int input_num_slots, double input_scale,
+    bool gs_idx_0_exists) const {
+  const Ct &ref = accum.begin()->second;
+  const NPInfo np = ref.GetNP();
+  const int degree = context->param_.degree_;
+  const int num_q = np.GetNumQ();
+  const int num_p = np.num_aux_;
+  const int prime_offset = context->param_.GetMaxNumTer() - np.num_ter_;
+  const int beta = DivCeil(num_q + prime_offset, num_p);
+  auto &mod_switcher = context->mod_switch_handlers_.at(pt_level_);
+  Ct final_accum;
+  if (gs_idx_0_exists) {
+    final_accum = std::move(accum.at(0));
+  } else {
+    final_accum.ModifyNP(np);
+    final_accum.SetScale(input_scale);
+    final_accum.SetNumSlots(input_num_slots);
+  }
+
+  const char *setting = std::getenv("CHEDDAR_HOIST_GS_FUSED_ADD");
+  const bool fused_enabled = setting ? std::atoi(setting) != 0
+                                     : degree == 65536;
+  const bool can_fuse = fused_enabled && std::is_same_v<word, uint32_t> &&
+                        beta >= 1 && beta <= 5;
+  Ct tmp;
+  Dv tmp_moddown(num_q * degree);
+  std::vector<Dv> tmp_modup;
+  tmp_modup.reserve(beta);
+  std::vector<DvView<word>> tmp_modup_view;
+  tmp_modup_view.reserve(beta);
+  for (int i = 0; i < beta; ++i) {
+    tmp_modup.emplace_back((num_q + num_p) * degree);
+    tmp_modup_view.push_back(tmp_modup[i].View(num_p * degree));
+  }
+
+  bool first = !gs_idx_0_exists;
+  std::vector<std::vector<DvConstView<word>>> ct_bx_view;
+  std::vector<int> rot_indices;
+  for (const auto &[gs_idx, ct] : accum) {
+    if (gs_idx == 0) continue;
+    auto tmp_moddown_view = tmp_moddown.View(0);
+    mod_switcher.ModDown(tmp_moddown_view, ct.AxConstView());
+    const auto &key = evk_map.GetRotationKey(gs_idx);
+    ModUpOriginalSlices<word> original_slices;
+    const bool use_original_slices = CanUseHoistOriginalSlices<word>(
+        pt_level_, beta, prime_offset, num_p, degree, true);
+    if (use_original_slices)
+      original_slices = mod_switcher.ModUpForHoist(
+          tmp_modup_view, tmp_moddown.ConstView(), cudaStreamLegacy);
+    else
+      mod_switcher.ModUp(tmp_modup_view, tmp_moddown.ConstView());
+    bool use_tail = false;
+    if constexpr (std::is_same_v<word, uint32_t>) {
+      use_tail = can_fuse && !key.ax_.empty() && beta <= 5 &&
+                 gs_idx > 0 && gs_idx < degree / 2;
+    }
+    if constexpr (std::is_same_v<word, uint32_t>) {
+      if (use_tail) {
+        kernel::GiantStoredTailPack pack{};
+        const int offset = prime_offset / num_p;
+        pack.count = beta - offset;
+        pack.num_q = num_q;
+        pack.num_total = np.GetNumTotal();
+        pack.prime_offset = prime_offset;
+        pack.key_extra = key.BxConstView(0, prime_offset).QSize() -
+                         num_q * degree;
+        pack.galois = context->param_.GetGaloisFactor(degree / 2 - gs_idx);
+        if (use_original_slices) {
+          pack.original_slices = original_slices;
+          pack.digit_offset = offset;
+          pack.use_original_slices = true;
+        }
+        for (int digit = 0; digit < pack.count; ++digit) {
+          pack.modup[digit] = tmp_modup[digit + offset].data();
+          pack.key_b[digit] = key.bx_[digit + offset].data() +
+                              size_t(prime_offset) * degree;
+          pack.key_a[digit] = key.ax_[digit + offset].data() +
+                              size_t(prime_offset) * degree;
+        }
+        const int total = np.GetNumTotal() * degree;
+        const dim3 block(256);
+        const dim3 grid((total + 8 * block.x - 1) / (8 * block.x));
+        if (first) {
+          kernel::GiantStoredPermuteAddKernel<false><<<grid, block>>>(
+              final_accum.bx_.data(), final_accum.ax_.data(),
+              context->param_.GetPrimesPtr(np),
+              context->param_.GetInvPrimesPtr(np), pack);
+        } else {
+          kernel::GiantStoredPermuteAddKernel<true><<<grid, block>>>(
+              final_accum.bx_.data(), final_accum.ax_.data(),
+              context->param_.GetPrimesPtr(np),
+              context->param_.GetInvPrimesPtr(np), pack);
+        }
+        AssertTrue(cudaPeekAtLastError() == cudaSuccess,
+                   "Giant fused tail launch failed");
+      }
+    }
+    if (!use_tail) {
+      if (first) {
+        context->MultKeyNoModDown(
+            final_accum, tmp_modup, ct, key,
+            use_original_slices ? &original_slices : nullptr);
+        context->Permute(final_accum, final_accum, gs_idx);
+      } else {
+        context->MultKeyNoModDown(
+            tmp, tmp_modup, ct, key,
+            use_original_slices ? &original_slices : nullptr);
+        context->Permute(tmp, tmp, gs_idx);
+        context->Add(final_accum, final_accum, tmp);
+      }
+    }
+    ct_bx_view.push_back({ct.BxConstView()});
+    rot_indices.push_back(gs_idx);
+    first = false;
+  }
+  if (!rot_indices.empty()) {
+    std::vector<DvView<word>> final_view = {final_accum.BxView()};
+    ct_bx_view.push_back({final_accum.BxConstView()});
+    context->elem_handler_.PermuteAccum(final_view, np, rot_indices, ct_bx_view);
+  }
+  EvaluateFinalModDown(context, res, final_accum, input_num_slots, input_scale);
+}
+
+template <typename word>
 void HoistHandler<word>::Evaluate(ConstContextPtr<word> context, Ct &res,
                                   const Ct &input, const EvkMap<word> &evk_map,
                                   bool min_ks) const {
+  if constexpr (std::is_same_v<word, uint32_t>) {
+    const char *setting = std::getenv("CHEDDAR_BSGS_FUSED");
+    // Stored-key FusedBSGS re-reads modup per baby and spills accumulators on
+    // A100 (+3.1 ms vs inline BS+GS); keep opt-in for Seeded/4090 A/B.
+    const bool enabled = setting ? std::atoi(setting) != 0 : false;
+    const int prime_offset = context->param_.GetMaxNumTer() - input.GetNP().num_ter_;
+    const int live_digits = DivCeil(input.GetNP().GetNumQ() + prime_offset,
+                                    context->param_.alpha_) -
+                            prime_offset / context->param_.alpha_;
+    bool eligible = enabled && !min_ks && kOptimizeAutomorphism &&
+        kFuseBSKeyMult && kFuseGSPAccum && context->param_.degree_ % 1024 == 0 &&
+        live_digits >= 1 && live_digits <= 5 && bs_indices_.size() > 1 &&
+        bs_indices_.size() <= 16 && bs_indices_.count(0) &&
+        (gs_indices_.size() == 2 || gs_indices_.size() == 4) &&
+        gs_indices_.front() == 0;
+    if (eligible) {
+      for (int rotation : bs_indices_) {
+        if (rotation != 0 &&
+            (rotation < 0 || rotation >= context->param_.degree_ / 2 ||
+             evk_map.GetRotationKey(rotation).ax_.empty())) {
+          eligible = false;
+          break;
+        }
+      }
+    }
+    if (eligible) {
+      std::map<int, Ct> fused_accum;
+      FusedBSGSPAccum(context, fused_accum, input, evk_map);
+      FinishGiantStep(context, res, fused_accum, evk_map, input.GetNumSlots(),
+                      input.GetScale(), hoist_pt_map_.count(0) != 0);
+      return;
+    }
+  }
   std::map<int, Ct> bs;
   EvaluateBabyStep(context, bs, input, evk_map, min_ks);
   EvaluateGiantStep(context, res, bs, evk_map, min_ks);
@@ -777,7 +1274,14 @@ void HoistHandler<word>::EvaluateBabyStep(ConstContextPtr<word> context,
     tmp_modup.emplace_back((num_q_primes + num_p_primes) * degree);
     tmp_modup_view.push_back(tmp_modup[i].View(num_p_primes * degree));
   }
-  mod_switcher.ModUp(tmp_modup_view, input.AxConstView());
+  ModUpOriginalSlices<word> original_slices;
+  const bool use_original_slices = CanUseHoistOriginalSlices<word>(
+      pt_level_, beta, prime_offset, num_p_primes, degree, true);
+  if (use_original_slices)
+    original_slices = mod_switcher.ModUpForHoist(
+        tmp_modup_view, input.AxConstView(), cudaStreamLegacy);
+  else
+    mod_switcher.ModUp(tmp_modup_view, input.AxConstView());
 
   // 2. Baby-step rotations
   Dv *input_bx_pseudo_modup;
@@ -823,7 +1327,8 @@ void HoistHandler<word>::EvaluateBabyStep(ConstContextPtr<word> context,
       }
     }
     BSFusedKeyMult(context, bs, tmp_modup, input, evk_map, rotations,
-                   *input_bx_pseudo_modup);
+                   *input_bx_pseudo_modup,
+                   use_original_slices ? &original_slices : nullptr);
   } else {
     Ct tmp(modup_np);
 
@@ -833,7 +1338,9 @@ void HoistHandler<word>::EvaluateBabyStep(ConstContextPtr<word> context,
         bs.try_emplace(bs_idx, modup_np);
 
         // KeyMult
-        context->MultKeyNoModDown(tmp, tmp_modup, input, key);
+        context->MultKeyNoModDown(
+            tmp, tmp_modup, input, key,
+            use_original_slices ? &original_slices : nullptr);
         DvView<word> tmp_bx_q_view(tmp.bx_.data(), num_q_primes * degree, 0);
         std::vector<DvView<word>> tmp_bx_view = {tmp_bx_q_view};
         std::vector<DvConstView<word>> tmp_bx_const_view = {tmp_bx_q_view};
@@ -882,7 +1389,14 @@ void HoistHandler<word>::EvaluateGiantStep(ConstContextPtr<word> context,
       ax_modup.emplace_back((num_q_primes + num_aux_primes) * degree);
       ax_modup_view.push_back(ax_modup[i].View(num_aux_primes * degree));
     }
-    mod_switcher.ModUp(ax_modup_view, ct.AxConstView());
+    ModUpOriginalSlices<word> ax_slices;
+    const bool use_ax_slices = CanUseHoistOriginalSlices<word>(
+        pt_level_, beta, prime_offset, num_aux_primes, degree, true);
+    if (use_ax_slices)
+      ax_slices = mod_switcher.ModUpForHoist(ax_modup_view, ct.AxConstView(),
+                                             cudaStreamLegacy);
+    else
+      mod_switcher.ModUp(ax_modup_view, ct.AxConstView());
     std::map<int, Ct> pt_mult;
 
     Dv *bx_pseudo = nullptr;
@@ -928,7 +1442,8 @@ void HoistHandler<word>::EvaluateGiantStep(ConstContextPtr<word> context,
 
       pt_mult.try_emplace(gs_idx, q_p_prime_np);
 
-      context->MultKeyNoModDown(pt_mult.at(gs_idx), ax_modup, ct, key);
+      context->MultKeyNoModDown(pt_mult.at(gs_idx), ax_modup, ct, key,
+                                use_ax_slices ? &ax_slices : nullptr);
       DvView<word> pt_mult_bx_view(pt_mult.at(gs_idx).bx_.data(),
                                    num_q_primes * degree, 0);
       std::vector<DvView<word>> pt_mult_bx_view_vec = {pt_mult_bx_view};
@@ -1032,6 +1547,24 @@ void HoistHandler<word>::EvaluateGiantStepOptimized(
     ConstContextPtr<word> context, Ct &res, const std::map<int, Ct> &bs,
     const EvkMap<word> &evk_map) const {
   AssertFalse(bs.empty(), "Hoist: bs should not be empty");
+  // The optimized accumulation path shares the same giant-step tail as the
+  // fused BSGS producer. This keeps the stored-key tail active for ordinary
+  // materialized baby steps as well.
+  {
+    const Ct &ref = bs.begin()->second;
+    NPInfo np = ref.GetNP();
+    std::map<int, Ct> accum;
+    for (const auto &[gs_idx, pt_map] : hoist_pt_map_)
+      accum.try_emplace(gs_idx, np);
+    if (kFuseGSPAccum && bs_indices_.size() <= (1 << max_log_bs_))
+      GSFusedPAccum(context, accum, gs_indices_, bs);
+    else
+      for (const auto &[gs_idx, pt_map] : hoist_pt_map_)
+        EvaluateSingleAccum(context, accum.at(gs_idx), bs, pt_map);
+    FinishGiantStep(context, res, accum, evk_map, ref.GetNumSlots(),
+                    ref.GetScale(), hoist_pt_map_.count(0) != 0);
+    return;
+  }
   const Ct &ref_ct = bs.begin()->second;
 
   NPInfo ref_ct_np = ref_ct.GetNP();
@@ -1097,14 +1630,24 @@ void HoistHandler<word>::EvaluateGiantStepOptimized(
       tmp_modup_view_vector.push_back(tmp_modup[i].View(num_p_primes * degree));
     }
 
-    mod_switcher.ModUp(tmp_modup_view, tmp_moddown_view);
     const auto &key = evk_map.GetRotationKey(gs_idx);
+    ModUpOriginalSlices<word> original_slices;
+    const bool use_original_slices = CanUseHoistOriginalSlices<word>(
+        pt_level_, beta, prime_offset, num_p_primes, degree,
+        key.IsSeeded());
+    if (use_original_slices)
+      original_slices = mod_switcher.ModUpForHoist(
+          tmp_modup_view, tmp_moddown_view, cudaStreamLegacy);
+    else
+      mod_switcher.ModUp(tmp_modup_view, tmp_moddown_view);
 
     if (first & !gs_idx_0_exists) {
-      context->MultKeyNoModDown(*final_accum, tmp_modup, ct, key);
+      context->MultKeyNoModDown(*final_accum, tmp_modup, ct, key,
+                                use_original_slices ? &original_slices : nullptr);
       context->Permute(*final_accum, *final_accum, gs_idx);
     } else {
-      context->MultKeyNoModDown(tmp, tmp_modup, ct, key);
+      context->MultKeyNoModDown(tmp, tmp_modup, ct, key,
+                                use_original_slices ? &original_slices : nullptr);
       context->Permute(tmp, tmp, gs_idx);
       context->Add(*final_accum, *final_accum, tmp);
     }

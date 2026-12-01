@@ -97,7 +97,7 @@ target_link_libraries(cheddar
 )
 
 target_include_directories(cheddar
-  PUBLIC include
+  PUBLIC include src/extension
 )
 
 target_compile_options(cheddar PRIVATE

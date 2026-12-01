@@ -272,10 +272,12 @@ void BootContext<word>::ModUpToMax(Ct &res, const Ct &input,
     res.ModifyNP(max_level_np);
     DvView<word> final_bx_view = res.BxView();
     DvView<word> final_ax_view = res.AxView();
-    word *dst_ptrs[2] = {final_bx_view.data(), final_ax_view.data()};
-    const word *src_ptrs[2] = {tmp_std.BxConstView().data(),
-                               tmp_std.AxConstView().data()};
-    std_mod_switcher.ModDownBatch(dst_ptrs, src_ptrs, 2);
+    const DvView<word> result_views[2] = {final_bx_view, final_ax_view};
+    word *result_ptrs[2] = {final_bx_view.data(), final_ax_view.data()};
+    const word *source_ptrs[2] = {tmp_std.BxConstView().data(),
+                                  tmp_std.AxConstView().data()};
+    std_mod_switcher.ModDownBatch(result_views, result_ptrs, source_ptrs, 2,
+                                  tmp_std.GetNP());
   } else {
     res.bx_ = std::move(tmp_bx);
     res.ax_ = std::move(tmp_ax);

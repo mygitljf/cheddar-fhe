@@ -6,6 +6,7 @@
 #include "core/DeviceVector.h"
 #include "core/Parameter.h"
 #include "core/ChaChaRegen.cuh"
+#include "common/ModUpSlices.h"
 
 // ElementWise functions all have the same structure, which we
 
@@ -30,9 +31,12 @@ class ElementWiseHandler {
   void AssertNPMatch(std::vector<DvView<word>> &dst, const NPInfo &np) const;
 
   template <bool const_accum>
-  void CPAccumWorker(std::vector<DvView<word>> &dst, const NPInfo &np,
-                     const std::vector<std::vector<DvConstView<word>>> &ct_srcs,
-                     const std::vector<DvConstView<word>> &common_srcs) const;
+  void CPAccumWorker(
+      std::vector<DvView<word>> &dst, const NPInfo &np,
+      const std::vector<std::vector<DvConstView<word>>> &ct_srcs,
+      const std::vector<DvConstView<word>> &common_srcs,
+      const ModUpOriginalSlices<word> *original_slices = nullptr,
+      const std::vector<int> *original_digits = nullptr) const;
 
   void PermuteAccumWorker(
       std::vector<DvView<word>> &dst, const NPInfo &np,
@@ -115,13 +119,16 @@ class ElementWiseHandler {
              const std::vector<std::vector<DvConstView<word>>> &srcs) const;
   void PAccum(std::vector<DvView<word>> &dst, const NPInfo &np,
               const std::vector<std::vector<DvConstView<word>>> &ct_srcs,
-              const std::vector<DvConstView<word>> &pt_srcs) const;
+              const std::vector<DvConstView<word>> &pt_srcs,
+              const ModUpOriginalSlices<word> *original_slices = nullptr,
+              const std::vector<int> *original_digits = nullptr) const;
   void PAccumSeeded(std::vector<DvView<word>> &dst, const NPInfo &np,
                     const std::vector<DvConstView<word>> &bx_srcs,
                     const std::vector<std::array<uint32_t, 8>> &seeds,
                     const std::vector<int> &digits,
                     const std::vector<DvConstView<word>> &modup_srcs,
-                    int front_offset, int evk_total_count) const;
+                    int front_offset, int evk_total_count,
+                    const ModUpOriginalSlices<word> *original_slices = nullptr) const;
   void CAccum(std::vector<DvView<word>> &dst, const NPInfo &np,
               const std::vector<std::vector<DvConstView<word>>> &ct_srcs,
               const std::vector<DvConstView<word>> &const_srcs) const;

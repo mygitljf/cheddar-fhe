@@ -3,6 +3,7 @@
 #include "common/CommonUtils.h"
 #include "common/ConstantMemory.cuh"
 #include "common/DoubleWord.h"
+#include "common/SeededKey.cuh"
 #include "common/PrimeUtils.h"
 #include "common/PtrList.h"
 #include "core/ElementWise.h"
@@ -23,10 +24,6 @@ namespace kernel {
 
 // PERSEUS-T2: seeded EVK regeneration.  Each output word has a unique
 // counter, so no host-side polynomial staging or persistent ax limb is needed.
-struct SeedWords {
-  uint32_t w[8];
-};
-
 template <typename word>
 struct SeededAccumInput {
   const word *bx;
@@ -35,11 +32,63 @@ struct SeededAccumInput {
   int digit;
   int bx_extra;
   int modup_extra;
+  int orig_start;
+  int orig_end;
 };
 template <typename word>
 struct SeededAccumInputs {
-  SeededAccumInput<word> v[8];
+  SeededAccumInput<word> v[5];
 };
+
+template <typename word, bool use_original_slices>
+__global__ void PAccumSeededKernel(word *dst_b, word *dst_a,
+                                    const word *primes,
+                                    const make_signed_t<word> *inv_primes,
+                                    int num_q_primes, int degree, int num_accum,
+                                    int total_primes,
+                                    int front_offset,
+                                    SeededAccumInputs<word> inputs,
+                                    const word *original_ptr) {
+  const size_t t = blockIdx.x * blockDim.x + threadIdx.x;
+  const size_t i = (t / 32) * 256 + (t % 32);
+  const size_t total = size_t(total_primes) * degree;
+  if (i >= total) return;
+  const int prime_index = static_cast<int>(i / degree);
+  const word q = basic::StreamingLoadConst(primes + prime_index);
+  const auto qi = basic::StreamingLoadConst(inv_primes + prime_index);
+  word rb[8] = {};
+  word ra[8] = {};
+#pragma unroll
+  for (int j = 0; j < 5; ++j) {
+    if (j >= num_accum) break;
+    const auto &in = inputs.v[j];
+    const size_t key_i = i + (prime_index >= num_q_primes ? in.bx_extra : 0);
+    const size_t mod_i = i + (prime_index >= num_q_primes ? in.modup_extra : 0);
+    const size_t absolute = key_i + static_cast<size_t>(front_offset);
+    uint32_t random[8];
+    seeded::Random8(random, in.seed,
+                    static_cast<uint32_t>((absolute / 256) * 32 + absolute % 32),
+                    static_cast<uint32_t>(in.digit), q);
+    const bool use_orig = use_original_slices && original_ptr != nullptr &&
+                          prime_index >= in.orig_start &&
+                          prime_index < in.orig_end;
+    const word *digit_ptr = use_orig ? original_ptr : in.modup;
+    const size_t digit_base = use_orig ? i : mod_i;
+#pragma unroll
+    for (int v = 0; v < 8; ++v) {
+      const size_t offset = v * 32;
+      const word m = basic::StreamingLoad(digit_ptr + digit_base + offset);
+      const word b = basic::StreamingLoad(in.bx + key_i + offset);
+      rb[v] = basic::Add(rb[v], basic::MultMontgomery(m, b, q, qi), q);
+      ra[v] = basic::Add(ra[v], basic::MultMontgomery(m, static_cast<word>(random[v]), q, qi), q);
+    }
+  }
+#pragma unroll
+  for (int v = 0; v < 8; ++v) {
+    dst_b[i + v * 32] = rb[v];
+    dst_a[i + v * 32] = ra[v];
+  }
+}
 
 template <typename word>
 __global__ void CPAccumSeededKernel(word *dst_b, word *dst_a,
@@ -68,16 +117,12 @@ __global__ void CPAccumSeededKernel(word *dst_b, word *dst_a,
     word bx = basic::StreamingLoad(in.bx + src_index);
     int evk_index = front_offset + (aux ? src_index : i);
     word ax;
-    uint32_t block_words[16];
-    chacha::Block(in.seed,
-                  static_cast<uint64_t>(in.digit) * evk_total_count +
-                      (evk_index & ~15),
-                  block_words);
-    uint32_t rnd = block_words[evk_index & 15];
-    if constexpr (std::is_same_v<word, uint32_t>)
-      ax = static_cast<word>((static_cast<uint64_t>(rnd) * prime) >> 32);
-    else
-      ax = static_cast<word>(rnd % prime);
+    if constexpr (std::is_same_v<word, uint32_t>) {
+      ax = seeded::SampleAt(in.seed, static_cast<uint32_t>(evk_index),
+                            static_cast<uint32_t>(in.digit), prime);
+    } else {
+      ax = 0;
+    }
     result_b = basic::Add(result_b, basic::MultMontgomery(m, bx, prime, inv_prime), prime);
     result_a = basic::Add(result_a, basic::MultMontgomery(m, ax, prime, inv_prime), prime);
   }
@@ -86,26 +131,26 @@ __global__ void CPAccumSeededKernel(word *dst_b, word *dst_a,
 }
 
 template <typename word>
-__global__ void FillChaCha12UniformKernel(word *dst, const word *primes,
-                                          int num_total, int degree,
-                                          SeedWords seed, int digit) {
-  int index = blockIdx.x * blockDim.x + threadIdx.x;
-  int count = num_total * degree;
-  if (index >= count) return;
-  const int first = index * 16;
-  uint32_t random[16];
-  chacha::Block(seed.w, static_cast<uint64_t>(digit) * count + first,
-               random);
+__global__ void FillSeededUniformKernel(word *dst, const word *primes,
+                                        int count, int degree,
+                                        const uint32_t *seed, int digit) {
+  const int thread = blockIdx.x * blockDim.x + threadIdx.x;
+  const int tile = thread / 32;
+  const int lane = thread & 31;
+  const int first = tile * 256 + lane;
+  if (first >= count) return;
+  uint32_t local_seed[8];
 #pragma unroll
-  for (int lane = 0; lane < 16 && first + lane < count; ++lane) {
-    int element = first + lane;
-    int prime_index = element / degree;
-    word prime = basic::StreamingLoadConst(primes + prime_index);
-    if constexpr (std::is_same_v<word, uint32_t>) {
-      dst[element] = static_cast<word>((static_cast<uint64_t>(random[lane]) * prime) >> 32);
-    } else {
-      dst[element] = static_cast<word>(random[lane]) % prime;
-    }
+  for (int i = 0; i < 8; ++i) local_seed[i] = seed[i];
+#pragma unroll
+  for (int v = 0; v < 8; ++v) {
+    const int element = first + v * 32;
+    if (element >= count) break;
+    const int prime_index = element / degree;
+    const word prime = basic::StreamingLoadConst(primes + prime_index);
+    if constexpr (std::is_same_v<word, uint32_t>)
+      dst[element] = seeded::SampleAt(local_seed, element,
+                                      static_cast<uint32_t>(digit), prime);
   }
 }
 
@@ -353,7 +398,13 @@ __global__ void CPAccum(OutputPtrList<word, num_poly> dst, const word *primes,
           common_temp =
               basic::StreamingLoadConst(srcs.common_ptr_ + common_index);
         } else {
-          common_temp = basic::StreamingLoad(srcs.common_ptr_ + common_index);
+          const word *common_ptr = srcs.common_ptr_;
+          if (srcs.orig_ptr_ != nullptr &&
+              prime_index >= srcs.orig_start_ && prime_index < srcs.orig_end_) {
+            common_ptr = srcs.orig_ptr_;
+            common_index = i;
+          }
+          common_temp = basic::StreamingLoad(common_ptr + common_index);
         }
 
 #pragma unroll
@@ -432,7 +483,13 @@ __global__ void CPAccumAdd(OutputPtrList<word, num_poly> dst,
           common_temp =
               basic::StreamingLoadConst(srcs.common_ptr_ + common_index);
         } else {
-          common_temp = basic::StreamingLoad(srcs.common_ptr_ + common_index);
+          const word *common_ptr = srcs.common_ptr_;
+          if (srcs.orig_ptr_ != nullptr &&
+              prime_index >= srcs.orig_start_ && prime_index < srcs.orig_end_) {
+            common_ptr = srcs.orig_ptr_;
+            common_index = i;
+          }
+          common_temp = basic::StreamingLoad(common_ptr + common_index);
         }
 
 #pragma unroll
@@ -1558,12 +1615,12 @@ void ElementWiseHandler<word>::FillSeededAx(DeviceVector<word> &dst,
   const int count = np.GetNumTotal() * degree;
   AssertTrue(static_cast<int>(dst.size()) == count,
              "FillSeededAx: destination size mismatch");
-  kernel::SeedWords words{};
-  for (int i = 0; i < 8; ++i) words.w[i] = seed[i];
-  const int blocks = (count + 16 * kernel_block_dim_ - 1) /
-                     (16 * kernel_block_dim_);
-  kernel::FillChaCha12UniformKernel<word><<<blocks, kernel_block_dim_>>>(
-      dst.data(), param_.GetPrimesPtr(np), np.GetNumTotal(), degree, words,
+  const int threads = (count + 255) / 256 * 32;
+  const int blocks = (threads + kernel_block_dim_ - 1) / kernel_block_dim_;
+  DeviceVector<uint32_t> seed_device(8);
+  CopyHostToDevice(seed_device, HostVector<uint32_t>(seed, seed + 8));
+  kernel::FillSeededUniformKernel<word><<<blocks, kernel_block_dim_>>>(
+      dst.data(), param_.GetPrimesPtr(np), count, degree, seed_device.data(),
       digit);
 }
 
@@ -1571,9 +1628,12 @@ template <typename word>
 void ElementWiseHandler<word>::PAccum(
     std::vector<DvView<word>> &dst, const NPInfo &np,
     const std::vector<std::vector<DvConstView<word>>> &ct_srcs,
-    const std::vector<DvConstView<word>> &common_srcs) const {
+    const std::vector<DvConstView<word>> &common_srcs,
+    const ModUpOriginalSlices<word> *original_slices,
+    const std::vector<int> *original_digits) const {
   if (kMergePMult) {
-    CPAccumWorker<false>(dst, np, ct_srcs, common_srcs);
+    CPAccumWorker<false>(dst, np, ct_srcs, common_srcs, original_slices,
+                         original_digits);
     return;
   }
 
@@ -1615,11 +1675,12 @@ void ElementWiseHandler<word>::PAccumSeeded(
     const std::vector<std::array<uint32_t, 8>> &seeds,
     const std::vector<int> &digits,
     const std::vector<DvConstView<word>> &modup_srcs,
-    int front_offset, int evk_total_count) const {
+    int front_offset, int evk_total_count,
+    const ModUpOriginalSlices<word> *original_slices) const {
   AssertTrue(dst.size() == 2, "PAccumSeeded requires two destination polynomials");
   const int num_accum = static_cast<int>(bx_srcs.size());
-  AssertTrue(num_accum > 0 && num_accum <= 8,
-             "PAccumSeeded supports one through eight accumulations");
+  AssertTrue(num_accum > 0 && num_accum <= 5,
+             "PAccumSeeded supports one through five accumulations");
   AssertTrue(seeds.size() == bx_srcs.size() && digits.size() == bx_srcs.size() &&
                  modup_srcs.size() == bx_srcs.size(),
              "PAccumSeeded input size mismatch");
@@ -1631,14 +1692,28 @@ void ElementWiseHandler<word>::PAccumSeeded(
     inputs.v[i].digit = digits[i];
     inputs.v[i].bx_extra = bx_srcs[i].QSize() - q_size;
     inputs.v[i].modup_extra = modup_srcs[i].QSize() - q_size;
+    if (original_slices != nullptr && digits[i] >= 0 &&
+        digits[i] < original_slices->beta) {
+      inputs.v[i].orig_start = original_slices->start[digits[i]];
+      inputs.v[i].orig_end = original_slices->end[digits[i]];
+    }
     for (int j = 0; j < 8; ++j) inputs.v[i].seed[j] = seeds[i][j];
   }
   const int total_count = np.GetNumTotal() * param_.degree_;
-  const int blocks = (total_count + kernel_block_dim_ - 1) / kernel_block_dim_;
-  kernel::CPAccumSeededKernel<word><<<blocks, kernel_block_dim_>>>(
-      dst[0].data(), dst[1].data(), param_.GetPrimesPtr(np),
-      param_.GetInvPrimesPtr(np), np.GetNumQ(), param_.degree_, front_offset,
-      evk_total_count, total_count, num_accum, inputs);
+  AssertTrue(std::is_same_v<word, uint32_t> && param_.degree_ % 1024 == 0,
+             "PAccumSeeded requires coalesced uint32 input");
+  const int blocks = (total_count + 128 * 8 - 1) / (128 * 8);
+  if (original_slices != nullptr && original_slices->original != nullptr) {
+    kernel::PAccumSeededKernel<word, true><<<blocks, 128>>>(
+        dst[0].data(), dst[1].data(), param_.GetPrimesPtr(np),
+        param_.GetInvPrimesPtr(np), np.GetNumQ(), param_.degree_, num_accum,
+        np.GetNumTotal(), front_offset, inputs, original_slices->original);
+  } else {
+    kernel::PAccumSeededKernel<word, false><<<blocks, 128>>>(
+        dst[0].data(), dst[1].data(), param_.GetPrimesPtr(np),
+        param_.GetInvPrimesPtr(np), np.GetNumQ(), param_.degree_, num_accum,
+        np.GetNumTotal(), front_offset, inputs, nullptr);
+  }
 }
 
 template <typename word>
@@ -1646,7 +1721,9 @@ template <bool const_accum>
 void ElementWiseHandler<word>::CPAccumWorker(
     std::vector<DvView<word>> &dst, const NPInfo &np,
     const std::vector<std::vector<DvConstView<word>>> &ct_srcs,
-    const std::vector<DvConstView<word>> &common_srcs) const {
+    const std::vector<DvConstView<word>> &common_srcs,
+    const ModUpOriginalSlices<word> *original_slices,
+    const std::vector<int> *original_digits) const {
   // Check the size of the vectors
   int num_poly = dst.size();
   AssertTrue(num_poly > 0 && num_poly <= max_num_poly_,
@@ -1680,9 +1757,23 @@ void ElementWiseHandler<word>::CPAccumWorker(
     std::vector<DvConstView<word>> common_srcs_back(
         common_srcs.begin() + max_num_accum_, common_srcs.end());
 
+    std::vector<int> digits_front, digits_back;
+    const std::vector<int> *digits_front_ptr = nullptr;
+    const std::vector<int> *digits_back_ptr = nullptr;
+    if (original_digits != nullptr) {
+      digits_front.assign(original_digits->begin(),
+                          original_digits->begin() + max_num_accum_);
+      digits_back.assign(original_digits->begin() + max_num_accum_,
+                         original_digits->end());
+      digits_front_ptr = &digits_front;
+      digits_back_ptr = &digits_back;
+    }
+
     // Recursive call to accumulate the front and back
-    CPAccumWorker<const_accum>(temp_view, np, ct_srcs_back, common_srcs_back);
-    CPAccumWorker<const_accum>(dst, np, ct_srcs_front, common_srcs_front);
+    CPAccumWorker<const_accum>(temp_view, np, ct_srcs_back, common_srcs_back,
+                               original_slices, digits_back_ptr);
+    CPAccumWorker<const_accum>(dst, np, ct_srcs_front, common_srcs_front,
+                               original_slices, digits_front_ptr);
     return;
   }
 
@@ -1717,6 +1808,16 @@ void ElementWiseHandler<word>::CPAccumWorker(
         src_ptr_list.back().common_extra_ -= num_q_primes;
       } else {  // PAccum
         src_ptr_list.back().common_extra_ -= q_size;
+        if (original_slices != nullptr && original_digits != nullptr &&
+            original_slices->original != nullptr) {
+          const int digit = original_digits->at(i);
+          if (digit >= 0 && digit < original_slices->beta &&
+              original_slices->end[digit] > original_slices->start[digit]) {
+            src_ptr_list.back().orig_ptr_ = original_slices->original;
+            src_ptr_list.back().orig_start_ = original_slices->start[digit];
+            src_ptr_list.back().orig_end_ = original_slices->end[digit];
+          }
+        }
       }
     }
 

@@ -419,7 +419,8 @@ class Context {
 
   // Special-purpose functions for bootstrapping/hoisting
   void MultKeyNoModDown(Ct &accum, const std::vector<Dv> &a_modup,
-                        const Ct &a_orig, const Evk &key) const;
+                        const Ct &a_orig, const Evk &key,
+                        const ModUpOriginalSlices<word> *original_slices = nullptr) const;
   void MultKeyNoModDown(Ct &accum, const Ct &a, const Evk &key) const;
 };
 

@@ -32,12 +32,16 @@ struct GiantTailPack {
 struct GiantStoredTailPack {
   const uint32_t *modup[5]{};
   const uint32_t *key_b[5]{}, *key_a[5]{};
-  int key_extra = 0, prime_offset = 0, num_q = 0, count = 0;
+  int key_extra = 0, prime_offset = 0, num_q = 0, num_total = 0, count = 0;
   uint32_t galois = 1;
+  ModUpOriginalSlices<uint32_t> original_slices{};
+  int digit_offset = 0;
+  bool use_original_slices = false;
 };
-static_assert(sizeof(GiantStoredTailPack) < 4096,
+static_assert(sizeof(GiantStoredTailPack) + 4 * sizeof(void*) < 4096,
               "giant tail launch pack must fit CUDA inline arguments");
 
+template <bool accumulate = true>
 __global__ void GiantStoredPermuteAddKernel(
     uint32_t *dst_b, uint32_t *dst_a, const uint32_t *primes,
     const int32_t *inv_primes, GiantStoredTailPack pack) {
@@ -45,7 +49,7 @@ __global__ void GiantStoredPermuteAddKernel(
   const int log_degree = cm_log_degree();
   const size_t i = (t / 32) * 256 + t % 32;
   const int limb = static_cast<int>(i >> log_degree);
-  if (limb >= pack.num_q + pack.prime_offset) return;
+  if (limb >= pack.num_total) return;
   const uint32_t q = primes[limb];
   const int32_t qi = inv_primes[limb];
   const size_t key_i = i + (limb >= pack.num_q ? pack.key_extra : 0);
@@ -53,9 +57,13 @@ __global__ void GiantStoredPermuteAddKernel(
 #pragma unroll
   for (int digit = 0; digit < 5; ++digit) {
     if (digit >= pack.count) break;
+    const uint32_t *digit_ptr = pack.modup[digit];
+    if (pack.use_original_slices)
+      digit_ptr = pack.original_slices.Select(pack.digit_offset + digit, limb,
+                                              digit_ptr);
 #pragma unroll
     for (int v = 0; v < 8; ++v) {
-      const uint32_t m = basic::StreamingLoad(pack.modup[digit] + i + v * 32);
+      const uint32_t m = __ldg(digit_ptr + i + v * 32);
       const uint32_t kb = basic::StreamingLoad(pack.key_b[digit] + key_i + v * 32);
       const uint32_t ka = basic::StreamingLoad(pack.key_a[digit] + key_i + v * 32);
       rb[v] = basic::Add(rb[v], basic::MultMontgomery(m, kb, q, qi), q);
@@ -69,8 +77,13 @@ __global__ void GiantStoredPermuteAddKernel(
         (basic::BitReverse(x, log_degree + 1) + 1) * pack.galois - 1,
         log_degree + 1);
     const size_t dst = (size_t(limb) << log_degree) + rotated;
-    dst_b[dst] = basic::Add(dst_b[dst], rb[v], q);
-    dst_a[dst] = basic::Add(dst_a[dst], ra[v], q);
+    if constexpr (accumulate) {
+      dst_b[dst] = basic::Add(dst_b[dst], rb[v], q);
+      dst_a[dst] = basic::Add(dst_a[dst], ra[v], q);
+    } else {
+      dst_b[dst] = rb[v];
+      dst_a[dst] = ra[v];
+    }
   }
 }
 

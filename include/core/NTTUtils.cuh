@@ -2,6 +2,7 @@
 
 #include "common/Basic.cuh"
 #include "core/NTT.h"
+#include "core/NTTLaunchConfig.h"
 
 namespace cheddar {
 namespace kernel {
@@ -391,49 +392,5 @@ __device__ __inline__ void MultConstNormalize(
 }
 
 }  // namespace kernel
-
-template <int log_degree, NTTType type, Phase phase>
-struct NTTLaunchConfig {
-  static constexpr int degree_ = 1 << log_degree;
-
-  __host__ __device__ static constexpr int RadixStages() {
-    if ((type == NTTType::NTT && phase == Phase::Phase1) ||
-        (type == NTTType::INTT && phase == Phase::Phase2)) {
-      if (log_degree == 16)
-        return 7;
-      else
-        return log_degree - 9;
-    }
-    // else
-    return 9;
-  }
-  __host__ __device__ static constexpr int StageMerging() {
-    if ((type == NTTType::NTT && phase == Phase::Phase1) ||
-        (type == NTTType::INTT && phase == Phase::Phase2)) {
-      if (log_degree == 16) return 4;
-    }
-    // else
-    return 3;
-  }
-  __host__ __device__ static constexpr int LogWarpBatching() {
-    if ((type == NTTType::NTT && phase == Phase::Phase1) ||
-        (type == NTTType::INTT && phase == Phase::Phase2)) {
-      if (log_degree == 16) return 4;
-    }
-    // else
-    return 0;
-  }
-  __host__ __device__ static constexpr int LsbSize() {
-    if constexpr (log_degree == 16) {
-      return 32;
-    }
-    // else
-    return 32;
-  }
-  __host__ __device__ static constexpr bool OFTwiddle() { return true; }
-  __host__ static constexpr int BlockDim() {
-    return 1 << (RadixStages() - StageMerging() + LogWarpBatching());
-  }
-};
 
 }  // namespace cheddar

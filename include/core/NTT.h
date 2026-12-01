@@ -1,9 +1,13 @@
 #pragma once
 
 #include "core/DeviceVector.h"
+#include "core/NTTLaunchConfig.h"
 #include "core/Parameter.h"
 
 namespace cheddar {
+
+template <typename word>
+struct ModUpDigitBatch;
 
 namespace kernel {
 
@@ -13,9 +17,6 @@ using elem_func_t = void (*)(make_signed_t<word> &, const make_signed_t<word>,
                              const word, const word, const make_signed_t<word>);
 
 }  // namespace kernel
-
-enum class NTTType { NTT, INTT };
-enum class Phase { Phase1, Phase2 };
 
 template <typename word>
 class NTTHandler {
@@ -70,6 +71,9 @@ class NTTHandler {
 
   void NTTForModUp(DvView<word> &dst, const NPInfo &np, int skip_start,
                    int skip_end, const DvConstView<word> &src) const;
+  void NTTForModUpDigits(const ModUpDigitBatch<word> &batch,
+                         const NPInfo &np,
+                         cudaStream_t stream = cudaStreamLegacy) const;
   void NTTForModDown(DvView<word> &dst, const NPInfo &np_src1,
                      const NPInfo &np_src2, const DvConstView<word> &src1,
                      const DvConstView<word> &src2,
@@ -77,20 +81,20 @@ class NTTHandler {
                      const DvConstView<word> &src2_padding =
                          DvConstView<word>(nullptr, 0)) const;
   void NTTForModDownBatch(
-      word *const *dst_ptrs, int batch_size, const NPInfo &np_src1,
-      const NPInfo &np_src2, const word *const *src1_ptrs,
-      const word *const *src2_ptrs, const DvConstView<word> &inv_p_prod,
-      const DvConstView<word> &src2_padding =
-          DvConstView<word>(nullptr, 0),
+      const DvView<word>* dst_views, word* const* dst_ptrs, int batch_size,
+      const NPInfo& np_src1, const NPInfo& np_src2,
+      word* const* src1_ptrs, const word* const* src2_ptrs,
+      const DvConstView<word>& inv_p_prod,
+      const DvConstView<word>& src2_padding = DvConstView<word>(nullptr, 0),
       cudaStream_t stream = cudaStreamLegacy) const;
   void INTTForModDown(DvView<word> &dst, const NPInfo &np_src,
                       const NPInfo &np_non_intt, const DvConstView<word> &src,
                       const DvConstView<word> &src_const) const;
-  void INTTForModDownBatch(word *const *dst_ptrs, const word *const *src_ptrs,
-                           int batch_size, const NPInfo &np_src,
-                           const NPInfo &np_non_intt,
-                           const DvConstView<word> &src_const,
-                           cudaStream_t stream = cudaStreamLegacy) const;
+  void INTTForModDownBatch(
+      const DvView<word>* dst_views, word* const* dst_ptrs,
+      const word* const* src_ptrs, int batch_size, const NPInfo& np_src,
+      const NPInfo& np_non_intt, const DvConstView<word>& src_const,
+      cudaStream_t stream = cudaStreamLegacy) const;
 
   DvConstView<word> ImaginaryUnitConstView(const NPInfo &np) const;
 

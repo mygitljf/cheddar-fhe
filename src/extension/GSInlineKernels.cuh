@@ -11,6 +11,7 @@ static_assert(CHEDDAR_GS_LOOKAHEAD >= 0 && CHEDDAR_GS_LOOKAHEAD <= 2);
 static_assert(CHEDDAR_GS_OUTPUT_TILE == 1 || CHEDDAR_GS_OUTPUT_TILE == 2);
 
 #include "common/Basic.cuh"
+#include "common/ModUpSlices.h"
 
 // Include after __cm_log_degree has been defined by ConstantMemory.cuh in
 // production, or by the standalone comparator. Avoid another CUDA symbol
@@ -26,6 +27,9 @@ struct BSInlinePointers {
   const word *key_a[16][5]{};
   word *dst_bx[16]{}, *dst_ax[16]{};
   word key_extra[16]{}, galois[16]{};
+  ModUpOriginalSlices<word> original_slices{};
+  int digit_offset = 0;
+  bool use_original_slices = false;
 };
 static_assert(sizeof(BSInlinePointers<uint32_t>) < 4096,
               "baby-step inline launch arguments must fit in 4 KiB");
@@ -43,8 +47,13 @@ __global__ void BSFusedInlineKernel(
   word modup[num_accum_padded] = {};
 #pragma unroll
   for (int digit = 0; digit < num_accum_padded; ++digit)
-    if (digit < num_accum)
-      modup[digit] = basic::StreamingLoad(ptrs.modup[digit] + i);
+    if (digit < num_accum) {
+      const word *digit_ptr = ptrs.modup[digit];
+      if (ptrs.use_original_slices)
+        digit_ptr = ptrs.original_slices.Select(ptrs.digit_offset + digit, limb,
+                                                digit_ptr);
+      modup[digit] = basic::StreamingLoad(digit_ptr + i);
+    }
   for (int rotation = 0; rotation < num_rotations; ++rotation) {
     word rb = 0, ra = 0;
     const size_t key_i = i + (limb >= num_q_primes ? ptrs.key_extra[rotation] : 0);

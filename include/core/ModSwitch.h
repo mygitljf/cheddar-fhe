@@ -6,8 +6,22 @@
 #include "core/ElementWise.h"
 #include "core/NTT.h"
 #include "core/Parameter.h"
+#include "common/ModUpSlices.h"
 
 namespace cheddar {
+
+template <typename word>
+struct ModUpDigitBatch {
+  word *dst[8]{};
+  const make_signed_t<word> *src[8]{};
+  const make_signed_t<word> *bconv[8]{};
+  int skip_start[8]{};
+  int skip_end[8]{};
+  int src_len[8]{};
+  int dst_len[8]{};
+  int num_total_primes[8]{};
+  int count = 0;
+};
 
 template <typename word>
 class ModSwitchHandler {
@@ -39,18 +53,33 @@ class ModSwitchHandler {
                    const DvConstView<word> &p_prod) const;
   void ModUp(std::vector<DvView<word>> &dst,
              const DvConstView<word> &src) const;
+  ModUpOriginalSlices<word> ModUpForHoist(
+      std::vector<DvView<word>> &dst, const DvConstView<word> &src,
+      cudaStream_t stream = cudaStreamLegacy) const;
+  ModUpOriginalSlices<word> ModUpWithOriginalSlices(
+      std::vector<DvView<word>> &dst, const DvConstView<word> &src) const;
   void ModDown(DvView<word> &dst, const DvConstView<word> &src) const;
+  // Apply ModDown to several independent coefficient buffers. Pointer-table
+  // arguments keep the API compatible with a future fused implementation.
+  void ModDownBatch(const DvView<word>* dst_views, word* const* dst_ptrs,
+                    const word* const* src_ptrs, int batch_size,
+                    const NPInfo& np_src,
+                    cudaStream_t stream = cudaStreamLegacy) const;
+  void ModDownBatch(word* const* dst_ptrs, const word* const* src_ptrs,
+                    int batch_size,
+                    cudaStream_t stream = cudaStreamLegacy) const;
+  void RescaleBatch(const DvView<word>* dst_views, word* const* dst_ptrs,
+                    const word* const* src_ptrs, int batch_size,
+                    const NPInfo& np_src,
+                    cudaStream_t stream = cudaStreamLegacy) const;
   void Rescale(DvView<word> &dst, const DvConstView<word> &src) const;
   void ModDownAndRescale(DvView<word> &dst, const DvConstView<word> &src) const;
-  void ModDownBatch(word *const *dst_ptrs, const word *const *src_ptrs,
-                    int batch_size,
-                    cudaStream_t stream = cudaStreamLegacy) const;
-  void RescaleBatch(word *const *dst_ptrs, const word *const *src_ptrs,
-                    int batch_size,
-                    cudaStream_t stream = cudaStreamLegacy) const;
-  void ModDownAndRescaleBatch(word *const *dst_ptrs,
-                              const word *const *src_ptrs, int batch_size,
-                              cudaStream_t stream = cudaStreamLegacy) const;
+
+  void ModDownAndRescaleBatch(
+      const DvView<word>* dst_views, word* const* dst_ptrs,
+      const word* const* src_ptrs, const word* const* src2_ptrs,
+      word* const* scratch_ptrs, int batch_size, const NPInfo& np_src,
+      cudaStream_t stream = cudaStreamLegacy) const;
 
  private:
   // ModUp constants
@@ -103,13 +132,17 @@ class ModSwitchHandler {
                                         const std::vector<word> &src_primes,
                                         const std::vector<word> &dst_primes,
                                         int restore_start, int restore_end);
+  void ModUpWorker(std::vector<DvView<word>> &dst,
+                   const DvConstView<word> &src, cudaStream_t stream,
+                   ModUpOriginalSlices<word> *original_slices) const;
 
   enum class ModDownType { ModDown, Rescale, ModDownAndRescale };
   void ModDownWorker(DvView<word> &dst, const DvConstView<word> &src,
                      ModDownType type) const;
-  void ModDownBatchWorker(word *const *dst_ptrs, const word *const *src_ptrs,
-                          int batch_size, ModDownType type,
-                          cudaStream_t stream) const;
+  void ModDownBatchWorker(const DvView<word>* dst_views,
+                          word* const* dst_ptrs,
+                          const word* const* src_ptrs, int batch_size,
+                          ModDownType type, cudaStream_t stream) const;
 };
 
 }  // namespace cheddar

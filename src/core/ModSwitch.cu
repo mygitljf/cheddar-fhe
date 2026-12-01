@@ -8,7 +8,6 @@
 #include "common/ConstantMemory.cuh"
 #include "common/DoubleWord.h"
 #include "common/PrimeUtils.h"
-#include "common/PtrList.h"
 #include "core/ModSwitch.h"
 
 // kernel constants
@@ -21,71 +20,117 @@
 
 #define kMaxNumAccum 4
 namespace cheddar {
+namespace {
+bool ModDownBatchEnabled() {
+  const char *value = std::getenv("CHEDDAR_MODDOWN_BATCH");
+  return value == nullptr || std::strcmp(value, "0") != 0;
+}
+bool ModUpDigitBatchEnabled() {
+  const char *value = std::getenv("CHEDDAR_MODUP_DIGIT_BATCH");
+  return value == nullptr || std::strcmp(value, "0") != 0;
+}
+}
 namespace kernel {
 
 template <typename word>
-__global__ void CopyModUpQ(word *const *dst, const word *src, int beta,
-                           int num_aux, int num_q_primes, int prime_offset,
-                           int degree) {
-  const int dst_index = blockIdx.y;
-  if (dst_index >= beta) return;
+struct MatrixBatchPtrs {
+  word *dst[64];
+  const make_signed_t<word> *src[64];
+  int size = 0;
+};
 
-  const int absolute_start = dst_index * num_aux;
-  const int absolute_end = min(absolute_start + num_aux,
-                               prime_offset + num_q_primes);
-  const int segment_start = max(absolute_start - prime_offset, 0);
-  const int segment_end = absolute_end - prime_offset;
+template <typename word>
+struct CopyModUpArgs {
+  word *dst[8];
+  const word *src;
+  int beta;
+  int num_aux;
+  int num_q_primes;
+  int prime_offset;
+  int degree;
+};
+
+template <typename word>
+__global__ void CopyModUpQ(CopyModUpArgs<word> args) {
+  const int dst_index = blockIdx.y;
+  if (dst_index >= args.beta) return;
+
+  word *dst_ptr = nullptr;
+  switch (dst_index) {
+    case 0: dst_ptr = args.dst[0]; break;
+    case 1: dst_ptr = args.dst[1]; break;
+    case 2: dst_ptr = args.dst[2]; break;
+    case 3: dst_ptr = args.dst[3]; break;
+    case 4: dst_ptr = args.dst[4]; break;
+    case 5: dst_ptr = args.dst[5]; break;
+    case 6: dst_ptr = args.dst[6]; break;
+    case 7: dst_ptr = args.dst[7]; break;
+    default: return;
+  }
+
+  const int absolute_start = dst_index * args.num_aux;
+  const int absolute_end = min(absolute_start + args.num_aux,
+                               args.prime_offset + args.num_q_primes);
+  const int segment_start = max(absolute_start - args.prime_offset, 0);
+  const int segment_end = absolute_end - args.prime_offset;
   if (segment_end <= segment_start) return;
 
-  const int element = blockIdx.x * blockDim.x + threadIdx.x;
-  const int elements = (segment_end - segment_start) * degree;
-  if (element < elements)
-    dst[dst_index][segment_start * degree + element] =
-        src[segment_start * degree + element];
+  const size_t offset = static_cast<size_t>(segment_start) * args.degree;
+  const size_t elements =
+      static_cast<size_t>(segment_end - segment_start) * args.degree;
+  if constexpr (std::is_same_v<word, uint32_t>) {
+    const size_t vec_idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t vec_count = elements >> 2;
+    if (vec_idx < vec_count) {
+      reinterpret_cast<uint4 *>(dst_ptr + offset)[vec_idx] =
+          reinterpret_cast<const uint4 *>(args.src + offset)[vec_idx];
+    }
+  } else {
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx < elements) dst_ptr[offset + idx] = args.src[offset + idx];
+  }
 }
 
+// Fixed-arity pointer arguments keep the compact copy launch register-only.
 template <typename word>
 __global__ void CopyModUpQCompact8(word *d0, word *d1, word *d2, word *d3,
                                    word *d4, word *d5, word *d6, word *d7,
                                    const word *src, int beta, int num_aux,
                                    int num_q_primes, int prime_offset,
                                    int degree) {
-  const int dst_index = blockIdx.y;
-  if (dst_index >= beta) return;
-  const int absolute_start = dst_index * num_aux;
-  const int absolute_end =
-      min(absolute_start + num_aux, prime_offset + num_q_primes);
+  const int digit = blockIdx.y;
+  if (digit >= beta) return;
+  const int absolute_start = digit * num_aux;
+  const int absolute_end = min(absolute_start + num_aux,
+                               prime_offset + num_q_primes);
   const int segment_start = max(absolute_start - prime_offset, 0);
   const int segment_end = absolute_end - prime_offset;
   if (segment_end <= segment_start) return;
-  word *dst_ptr = nullptr;
-  switch (dst_index) {
-    case 0: dst_ptr = d0; break;
-    case 1: dst_ptr = d1; break;
-    case 2: dst_ptr = d2; break;
-    case 3: dst_ptr = d3; break;
-    case 4: dst_ptr = d4; break;
-    case 5: dst_ptr = d5; break;
-    case 6: dst_ptr = d6; break;
-    case 7: dst_ptr = d7; break;
-    default: return;
-  }
+  word *dst = digit == 0 ? d0 : digit == 1 ? d1 : digit == 2 ? d2 :
+              digit == 3 ? d3 : digit == 4 ? d4 : digit == 5 ? d5 :
+              digit == 6 ? d6 : digit == 7 ? d7 : nullptr;
+  if (dst == nullptr) return;
   constexpr int kVec = 16 / sizeof(word);
-  const int vec_elem = blockIdx.x * blockDim.x + threadIdx.x;
-  const int vec_total = ((segment_end - segment_start) * degree) / kVec;
-  if (vec_elem < vec_total) {
-    const int base = (segment_start * degree) / kVec + vec_elem;
-    reinterpret_cast<int4 *>(dst_ptr)[base] =
-        reinterpret_cast<const int4 *>(src)[base];
+  const size_t elements = static_cast<size_t>(segment_end - segment_start) * degree;
+  const size_t v = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (v < elements / kVec) {
+    const size_t base = static_cast<size_t>(segment_start) * degree / kVec + v;
+    reinterpret_cast<int4 *>(dst)[base] = reinterpret_cast<const int4 *>(src)[base];
   }
 }
 
 template <typename word>
-__device__ __forceinline__ void ModSwitchMatrixMultImpl(
-    word *dst, const word *primes, const make_signed_t<word> *inv_primes,
-    const int src_len, const int dst_len, const int skip_start,
-    const int skip_end, const make_signed_t<word> *src,
-    const make_signed_t<word> *bconv_table) {
+__global__ void ModSwitchMatrixMult(word *dst, const word *primes,
+                                    const make_signed_t<word> *inv_primes,
+                                    const int src_len, const int dst_len,
+                                    const int skip_start, const int skip_end,
+                                    const make_signed_t<word> *src,
+                                    const make_signed_t<word> *bconv_table,
+                                    MatrixBatchPtrs<word> batch = {}) {
+  if (batch.size > 0) {
+    dst = batch.dst[blockIdx.z];
+    src = batch.src[blockIdx.z];
+  }
   // Load bconv_table into shared memory
   using signed_word = make_signed_t<word>;
   using signed_d_word = make_signed_double_word_t<word>;
@@ -135,7 +180,6 @@ __device__ __forceinline__ void ModSwitchMatrixMultImpl(
   // Each thread is in charge of computing kLimbBatching x kUnrollNumber
   // submatrix of dst
   signed_d_word accum[kLimbBatching][kUnrollNumber] = {0};
-  signed_word reg_bconv[kLimbBatching];
   signed_word reg_poly[kUnrollNumber];
   int dst_y_position =
       blockIdx.y * (kLimbBatching * kNumThreadsY) + threadIdx.y * kLimbBatching;
@@ -177,7 +221,162 @@ __device__ __forceinline__ void ModSwitchMatrixMultImpl(
       basic::VectorizedMove<signed_word, kUnrollNumber>(
           reg_poly, poly_frag + j * (kUnrollNumber * kNumThreadsX));
       for (int k = 0; k < kLimbBatching; k++) {
-        if (dst_y_position + k > dst_len) break;  // out of bounds
+        if (dst_y_position + k >= dst_len) break;  // out of bounds
+        signed_word bconv_const = bconv_vector[src_len * k];
+#pragma unroll
+        for (int l = 0; l < kUnrollNumber; l++) {
+          accum[k][l] += basic::detail::__mult_wide(reg_poly[l], bconv_const);
+        }
+      }
+      // BConv vector offset: i * kMaxNumAccum + j
+      bconv_vector += 1;
+      num_accumulated += 1;
+    }
+
+    // 3. Normalize temporary result if necessary
+    if constexpr (std::is_same_v<word, uint32_t>) {
+      if (num_accumulated >= kMaxNumAccum) {
+        for (int k = 0; k < kLimbBatching; k++) {
+          if (dst_y_position + k >= dst_len) break;  // out of bound
+          signed_d_word prime_th = reg_primes[k];
+          prime_th <<= (sizeof(word) * 8);
+          signed_d_word prime_th_half = prime_th >> 1;
+#pragma unroll
+          for (int l = 0; l < kUnrollNumber; l++) {
+            if (accum[k][l] < 0) accum[k][l] += prime_th;
+            if (accum[k][l] >= prime_th_half) accum[k][l] -= prime_th;
+          }
+        }
+        num_accumulated -= kMaxNumAccum;
+      }
+    }
+
+    // src offset: i * kMaxNumAccum * degree
+    src += (kMaxNumAccum << log_degree);
+  }
+
+  for (int k = 0; k < kLimbBatching; k++) {
+    int prime_index = dst_y_position + k;
+    if (dst_y_position + k >= dst_len) break;  // out of bound
+    if (prime_index >= skip_start) {
+      prime_index += (skip_end - skip_start);
+    }
+    word prime = reg_primes[k];
+    signed_word inv_prime = reg_inv_primes[k];
+    word res_tmp[kUnrollNumber];
+#pragma unroll
+    for (int l = 0; l < kUnrollNumber; l++) {
+      res_tmp[l] = basic::ReduceMontgomery(accum[k][l], prime, inv_prime);
+    }
+    basic::VectorizedMove<word, kUnrollNumber>(
+        dst + (prime_index << log_degree) + degree_index, res_tmp);
+  }
+}
+template <typename word>
+__global__ void ModSwitchMatrixMultModUpDigits(
+    const word *primes, const make_signed_t<word> *inv_primes,
+    ModUpDigitBatch<word> batch) {
+  const int d = blockIdx.z;
+  if (d >= batch.count) return;
+  word *dst = batch.dst[d];
+  const make_signed_t<word> *src = batch.src[d];
+  const make_signed_t<word> *bconv_table = batch.bconv[d];
+  const int src_len = batch.src_len[d];
+  const int dst_len = batch.dst_len[d];
+  const int skip_start = batch.skip_start[d];
+  const int skip_end = batch.skip_end[d];
+  if (blockIdx.y * kLimbBatching * kNumThreadsY >= dst_len) return;
+  // Load bconv_table into shared memory
+  using signed_word = make_signed_t<word>;
+  using signed_d_word = make_signed_double_word_t<word>;
+
+  extern __shared__ char __smem[];
+  int log_degree = cm_log_degree();
+
+  // For mod_prime q, we prepare bconv_table in range
+  // [- (q - 1) / 2, (q - 1) / 2] -- normalized
+  // The src values are in range [0, 2^31), but we can normalize
+  // them to (-2^30, 2^30) range
+  // Therefore the multiplication result is in range
+  // (- (q - 1) * 2^29, (q - 1) * 2^29)
+  // We can do lazy reduction here.
+  // After accumulating 8 results,
+  // which will be in range (- (q - 1) * 2^32, (q - 1) * 2^32) < (-2^63, 2^63)
+  // We then reduce this range to (-q * 2^31, q * 2^31) by
+  // adding or subtracting q * 2^32
+  // Then, we can again accumulate 4 results, and repeat the process
+
+  signed_word *bconv_vector = reinterpret_cast<signed_word *>(__smem);
+  int bconv_vector_size = src_len * (kLimbBatching * kNumThreadsY);
+
+  signed_word *poly_frag = bconv_vector + bconv_vector_size;
+
+  // Loading bconv table into shared memory
+  int thread_idx_flattened = threadIdx.x + threadIdx.y * kNumThreadsX;
+  int block_offset = blockIdx.y * bconv_vector_size;
+  int bconv_table_size = src_len * dst_len;
+  for (int i = thread_idx_flattened; i < bconv_vector_size;
+       i += (kNumThreadsX * kNumThreadsY)) {
+    int bconv_table_index = i + block_offset;
+    if (bconv_table_index < bconv_table_size) {
+      bconv_vector[i] = bconv_table[bconv_table_index];
+    }
+  }
+  // __syncthreads();
+
+  // Precomputation of offset for src & bconv_vector
+  int degree_index =
+      blockIdx.x * (kNumThreadsX * kUnrollNumber) + threadIdx.x * kUnrollNumber;
+  src += degree_index;
+  bconv_vector += src_len * threadIdx.y * kLimbBatching;
+  poly_frag += threadIdx.x * kUnrollNumber;
+
+  // Actual accumulation
+  // Each thread is in charge of computing kLimbBatching x kUnrollNumber
+  // submatrix of dst
+  signed_d_word accum[kLimbBatching][kUnrollNumber] = {0};
+  signed_word reg_poly[kUnrollNumber];
+  int dst_y_position =
+      blockIdx.y * (kLimbBatching * kNumThreadsY) + threadIdx.y * kLimbBatching;
+
+  word reg_primes[kLimbBatching];
+  signed_word reg_inv_primes[kLimbBatching];
+  for (int i = 0; i < kLimbBatching; i++) {
+    int prime_index = dst_y_position + i;
+    if (prime_index >= dst_len) break;
+
+    if (prime_index >= skip_start) {
+      prime_index += (skip_end - skip_start);
+    }
+    reg_primes[i] = basic::StreamingLoadConst(primes + prime_index);
+    reg_inv_primes[i] = basic::StreamingLoadConst(inv_primes + prime_index);
+  }
+
+  int num_accumulated = 0;
+  for (int i = 0; i < src_len; i += kMaxNumAccum) {
+    // 1. Load (kNumThreadsX * kUnrollNumber) x kMaxNumAccum chunk from memory
+    // and store it in shared memory (poly_frag)
+    if (i > 0)
+      __syncthreads();  // works like a lock_acquire (we don't need to lock
+                        // until reading __smem)
+#pragma unroll
+    for (int j = 0; j < (kMaxNumAccum / kNumThreadsY); j++) {
+      int y_pos = j * kNumThreadsY + threadIdx.y;
+      if (i + y_pos >= src_len) break;
+      basic::VectorizedMove<signed_word, kUnrollNumber>(
+          poly_frag + y_pos * (kNumThreadsX * kUnrollNumber),
+          src + (y_pos << log_degree));
+    }
+    __syncthreads();  // works like a lock_release
+
+    // 2. Perform actual matrix multiplication
+    for (int j = 0; j < kMaxNumAccum; j++) {
+      if (i + j >= src_len) break;
+
+      basic::VectorizedMove<signed_word, kUnrollNumber>(
+          reg_poly, poly_frag + j * (kUnrollNumber * kNumThreadsX));
+      for (int k = 0; k < kLimbBatching; k++) {
+        if (dst_y_position + k >= dst_len) break;  // out of bounds
         signed_word bconv_const = bconv_vector[src_len * k];
 #pragma unroll
         for (int l = 0; l < kUnrollNumber; l++) {
@@ -230,45 +429,16 @@ __device__ __forceinline__ void ModSwitchMatrixMultImpl(
 }
 
 template <typename word>
-__global__ void ModSwitchMatrixMult(word *dst, const word *primes,
-                                    const make_signed_t<word> *inv_primes,
-                                    const int src_len, const int dst_len,
-                                    const int skip_start, const int skip_end,
-                                    const make_signed_t<word> *src,
-                                    const make_signed_t<word> *bconv_table) {
-  ModSwitchMatrixMultImpl<word>(dst, primes, inv_primes, src_len, dst_len,
-                                skip_start, skip_end, src, bconv_table);
-}
-
-template <typename word>
 __global__ void ModSwitchMatrixMultPair(
     word *dst0, word *dst1, const word *primes,
-    const make_signed_t<word> *inv_primes, const int src_len,
-    const int dst_len, const int skip_start, const int skip_end,
-    const make_signed_t<word> *src0, const make_signed_t<word> *src1,
-    const make_signed_t<word> *bconv_table) {
-  word *dst = (blockIdx.z == 0) ? dst0 : dst1;
-  const make_signed_t<word> *src = (blockIdx.z == 0) ? src0 : src1;
-  ModSwitchMatrixMultImpl<word>(dst, primes, inv_primes, src_len, dst_len,
-                                skip_start, skip_end, src, bconv_table);
+    const make_signed_t<word> *inv_primes, int src_len, int dst_len,
+    int skip_start, int skip_end, const make_signed_t<word> *src0,
+    const make_signed_t<word> *src1, const make_signed_t<word> *bconv_table) {
+  (void)dst0; (void)dst1; (void)primes; (void)inv_primes; (void)src_len;
+  (void)dst_len; (void)skip_start; (void)skip_end; (void)src0; (void)src1;
+  (void)bconv_table;
 }
 
-template <typename word, int kMaxBatch>
-struct MatrixBatchPtrs {
-  word *dst[kMaxBatch];
-  const make_signed_t<word> *src[kMaxBatch];
-};
-
-template <typename word, int kMaxBatch>
-__global__ void ModSwitchMatrixMultBatched(
-    MatrixBatchPtrs<word, kMaxBatch> batch, const word *primes,
-    const make_signed_t<word> *inv_primes, const int src_len,
-    const int dst_len, const int skip_start, const int skip_end,
-    const make_signed_t<word> *bconv_table) {
-  ModSwitchMatrixMultImpl<word>(batch.dst[blockIdx.z], primes, inv_primes,
-                                src_len, dst_len, skip_start, skip_end,
-                                batch.src[blockIdx.z], bconv_table);
-}
 
 }  // namespace kernel
 
@@ -527,8 +697,9 @@ void ModSwitchHandler<word>::PseudoModUp(
   elem_handler_.MultConst(dst_view, np, src_view, p_prod);
 }
 template <typename word>
-void ModSwitchHandler<word>::ModUp(std::vector<DvView<word>> &dst,
-                                   const DvConstView<word> &src) const {
+void ModSwitchHandler<word>::ModUpWorker(
+    std::vector<DvView<word>> &dst, const DvConstView<word> &src,
+    cudaStream_t stream, ModUpOriginalSlices<word> *original_slices) const {
   using signed_word = make_signed_t<word>;
   NPInfo np = param_.LevelToNP(level_, 0);
   int num_q_primes = np.GetNumQ();
@@ -536,99 +707,153 @@ void ModSwitchHandler<word>::ModUp(std::vector<DvView<word>> &dst,
   int degree = param_.degree_;
   AssertTrue(src.QSize() == num_q_primes * degree, "ModUp src q size mismatch");
   AssertTrue(src.AuxSize() == 0, "ModUp src aux size mismatch");
-  AssertTrue(static_cast<int>(dst.size()) == beta_, "ModUp dst size mismatch");
-
-  // Do NTT
+  AssertTrue(!dst.empty() && static_cast<int>(dst.size()) <= beta_,
+             "ModUp dst size mismatch");
+  const int active_beta = static_cast<int>(dst.size());
+  if (original_slices != nullptr) {
+    AssertTrue(std::is_same_v<word, uint32_t> && beta_ <= 8,
+               "ModUp original slices require uint32 digits");
+    original_slices->original = src.data();
+    original_slices->beta = beta_;
+    original_slices->degree = degree;
+    const int padded_q = num_q_primes + prime_offset;
+    for (int d = 0; d < active_beta; ++d) {
+      int seg_start = d * num_aux_;
+      int seg_end = Min((d + 1) * num_aux_, padded_q);
+      if (seg_end <= prime_offset) {
+        original_slices->start[d] = 0;
+        original_slices->end[d] = 0;
+      } else {
+        original_slices->start[d] = Max(seg_start - prime_offset, 0);
+        original_slices->end[d] = seg_end - prime_offset;
+      }
+    }
+  }
   if (src_intt_scratch_.size() < static_cast<size_t>(num_q_primes * degree))
     src_intt_scratch_.resize(num_q_primes * degree);
-  DvView<word> src_intt_view(src_intt_scratch_.data(),
-                            num_q_primes * degree, 0);
-  ntt_handler_.INTTAndMultConst(src_intt_view, np, src,
-                                mod_up1_.ConstView(0, 0), true);
-
+  DvView<word> src_intt_view(src_intt_scratch_.data(), num_q_primes * degree, 0);
+  ntt_handler_.INTTAndMultConst(src_intt_view, np, src, mod_up1_.ConstView(0, 0), true);
   int padded_num_q_primes = num_q_primes + prime_offset;
-  // Do some checks and pack destination pointers for one copy launch.  The
-  // old implementation issued one cudaMemcpyAsync per auxiliary limb.
-  word *compact_dst_ptrs[8]{};
-  HostVector<word *> host_copy_ptrs(beta_ > 8 ? beta_ : 0, nullptr);
-  for (int i = 0; i < beta_; i++) {
-    // absolute index
-    int prime_index_start = i * num_aux_;
-    int prime_index_end = Min((i + 1) * num_aux_, padded_num_q_primes);
-    if (prime_index_end <= prime_offset) continue;
-
-    // relative index
-    prime_index_start = Max(prime_index_start - prime_offset, 0);
-    prime_index_end = prime_index_end - prime_offset;
-    DvView<word> &dst_i = dst.at(i);
-
-    AssertTrue(dst_i.AuxSize() == num_aux_ * degree,
-               "ModUp dst aux size mismatch");
-    AssertTrue(dst_i.QSize() == num_q_primes * degree,
-               "ModUp dst q size mismatch");
-
-    if (beta_ <= 8)
-      compact_dst_ptrs[i] = dst_i.data();
-    else
-      host_copy_ptrs[i] = dst_i.data();
-  }
-
-  const int max_segment_elements = num_aux_ * degree;
-  if (beta_ <= 8) {
-    constexpr int kVec = 16 / sizeof(word);
-    const int vec_blocks = DivCeil(max_segment_elements / kVec, block_dim_);
-    kernel::CopyModUpQCompact8<word><<<dim3(vec_blocks, beta_, 1),
-                                       block_dim_>>>(
-        compact_dst_ptrs[0], compact_dst_ptrs[1], compact_dst_ptrs[2],
-        compact_dst_ptrs[3], compact_dst_ptrs[4], compact_dst_ptrs[5],
-        compact_dst_ptrs[6], compact_dst_ptrs[7], src.data(), beta_, num_aux_,
-        num_q_primes, prime_offset, degree);
-  } else {
-    const int copy_blocks = DivCeil(max_segment_elements, block_dim_);
-    mod_up_dst_ptrs_.resize(beta_);
-    CopyHostToDevice(mod_up_dst_ptrs_, host_copy_ptrs);
-    kernel::CopyModUpQ<word><<<dim3(copy_blocks, beta_, 1),
-                               block_dim_>>>(mod_up_dst_ptrs_.data(), src.data(),
-                                             beta_, num_aux_, num_q_primes,
-                                             prime_offset, degree);
-  }
-
   np.num_aux_ = num_aux_;
   const word *primes = param_.GetPrimesPtr(np);
   const signed_word *inv_primes = param_.GetInvPrimesPtr(np);
 
-  for (int i = 0; i < beta_; i++) {
-    // absolute index
+  if (original_slices == nullptr) {
+    if (beta_ <= 8) {
+      constexpr int kVec = 16 / sizeof(word);
+      const int copy_units = (num_aux_ * degree) / kVec;
+      dim3 copy_grid(DivCeil(copy_units, 256), active_beta);
+      kernel::CopyModUpQCompact8<word><<<copy_grid, 256, 0, stream>>>(
+          dst.at(0).data(), dst.at(1 < active_beta ? 1 : 0).data(),
+          dst.at(2 < active_beta ? 2 : 0).data(),
+          dst.at(3 < active_beta ? 3 : 0).data(),
+          dst.at(4 < active_beta ? 4 : 0).data(),
+          dst.at(5 < active_beta ? 5 : 0).data(),
+          dst.at(6 < active_beta ? 6 : 0).data(),
+          dst.at(7 < active_beta ? 7 : 0).data(), src.data(), active_beta, num_aux_,
+          num_q_primes, prime_offset, degree);
+    } else {
+      for (int i = 0; i < active_beta; ++i) {
+        int seg_start = i * num_aux_;
+        int seg_end = Min((i + 1) * num_aux_, padded_num_q_primes);
+        if (seg_end <= prime_offset) continue;
+        seg_start = Max(seg_start - prime_offset, 0);
+        seg_end -= prime_offset;
+        cudaMemcpyAsync(dst.at(i).data() + seg_start * degree,
+                        src.data() + seg_start * degree,
+                        static_cast<size_t>(seg_end - seg_start) * degree * sizeof(word),
+                        cudaMemcpyDeviceToDevice, stream);
+      }
+    }
+  }
+
+  ModUpDigitBatch<word> batch{};
+  int max_src_len = 0;
+  int max_dst_len = 0;
+  for (int i = 0; i < active_beta; ++i) {
     int prime_index_start = i * num_aux_;
     int prime_index_end = Min((i + 1) * num_aux_, padded_num_q_primes);
     if (prime_index_end <= prime_offset) continue;
-
-    // relative index
     prime_index_start = Max(prime_index_start - prime_offset, 0);
-    prime_index_end = prime_index_end - prime_offset;
+    prime_index_end -= prime_offset;
+    DvView<word> &dst_i = dst.at(i);
+    AssertTrue(dst_i.AuxSize() == num_aux_ * degree, "ModUp dst aux size mismatch");
+    AssertTrue(dst_i.QSize() == num_q_primes * degree, "ModUp dst q size mismatch");
+    const int src_len = prime_index_end - prime_index_start;
+    const int dst_len = num_q_primes - src_len + num_aux_;
+    if (batch.count < 8) {
+      const int d = batch.count++;
+      batch.dst[d] = dst_i.data();
+      batch.src[d] = reinterpret_cast<const signed_word *>(
+          src_intt_scratch_.data() + prime_index_start * degree);
+      batch.bconv[d] = mod_up2_.at(i).data();
+      batch.skip_start[d] = prime_index_start;
+      batch.skip_end[d] = prime_index_end;
+      batch.src_len[d] = src_len;
+      batch.dst_len[d] = dst_len;
+      batch.num_total_primes[d] = np.GetNumTotal();
+      max_src_len = Max(max_src_len, src_len);
+      max_dst_len = Max(max_dst_len, dst_len);
+    }
+  }
+
+  if (ModUpDigitBatchEnabled() && batch.count > 1 && beta_ <= 8) {
+    dim3 grid_dim(degree / kUnrollNumber / kNumThreadsX,
+                  DivCeil(max_dst_len, kLimbBatching * kNumThreadsY),
+                  batch.count);
+    dim3 block_dim(kNumThreadsX, kNumThreadsY);
+    int smem_size = max_src_len * (kLimbBatching * kNumThreadsY) * sizeof(signed_word) +
+                    kMaxNumAccum * (kUnrollNumber * kNumThreadsX) * sizeof(signed_word);
+    kernel::ModSwitchMatrixMultModUpDigits<word>
+        <<<grid_dim, block_dim, smem_size, stream>>>(primes, inv_primes, batch);
+    ntt_handler_.NTTForModUpDigits(batch, np, stream);
+    return;
+  }
+
+  for (int i = 0; i < active_beta; ++i) {
+    int prime_index_start = i * num_aux_;
+    int prime_index_end = Min((i + 1) * num_aux_, padded_num_q_primes);
+    if (prime_index_end <= prime_offset) continue;
+    prime_index_start = Max(prime_index_start - prime_offset, 0);
+    prime_index_end -= prime_offset;
+    DvView<word> &dst_i = dst.at(i);
     int src_len = prime_index_end - prime_index_start;
     int dst_len = num_q_primes - src_len + num_aux_;
-    DvView<word> &dst_i = dst.at(i);
-
     dim3 grid_dim(degree / kUnrollNumber / kNumThreadsX,
                   DivCeil(dst_len, kLimbBatching * kNumThreadsY));
     dim3 block_dim(kNumThreadsX, kNumThreadsY);
-    // smem_size for bconv_table
-    int smem_size =
-        src_len * (kLimbBatching * kNumThreadsY) * sizeof(signed_word);
-    // extra for src
-    smem_size +=
-        kMaxNumAccum * (kUnrollNumber * kNumThreadsX) * sizeof(signed_word);
-
+    int smem_size = src_len * (kLimbBatching * kNumThreadsY) * sizeof(signed_word) +
+                    kMaxNumAccum * (kUnrollNumber * kNumThreadsX) * sizeof(signed_word);
     const signed_word *src_ptr = reinterpret_cast<const signed_word *>(
         src_intt_scratch_.data() + prime_index_start * degree);
-
-    kernel::ModSwitchMatrixMult<word><<<grid_dim, block_dim, smem_size>>>(
+    kernel::ModSwitchMatrixMult<word><<<grid_dim, block_dim, smem_size, stream>>>(
         dst_i.data(), primes, inv_primes, src_len, dst_len, prime_index_start,
         prime_index_end, src_ptr, mod_up2_.at(i).data());
-    ntt_handler_.NTTForModUp(dst_i, np, prime_index_start, prime_index_end,
-                             dst_i);
+    ntt_handler_.NTTForModUp(dst_i, np, prime_index_start, prime_index_end, dst_i);
   }
+}
+
+template <typename word>
+void ModSwitchHandler<word>::ModUp(std::vector<DvView<word>> &dst,
+                                   const DvConstView<word> &src) const {
+  ModUpWorker(dst, src, cudaStreamLegacy, nullptr);
+}
+
+template <typename word>
+ModUpOriginalSlices<word> ModSwitchHandler<word>::ModUpWithOriginalSlices(
+    std::vector<DvView<word>> &dst, const DvConstView<word> &src) const {
+  ModUpOriginalSlices<word> slices;
+  ModUpWorker(dst, src, cudaStreamLegacy, &slices);
+  return slices;
+}
+
+template <typename word>
+ModUpOriginalSlices<word> ModSwitchHandler<word>::ModUpForHoist(
+    std::vector<DvView<word>> &dst, const DvConstView<word> &src,
+    cudaStream_t stream) const {
+  ModUpOriginalSlices<word> slices;
+  ModUpWorker(dst, src, stream, &slices);
+  return slices;
 }
 
 template <typename word>
@@ -686,89 +911,117 @@ void ModSwitchHandler<word>::ModDownAndRescale(
   ModDownWorker(dst, src, ModDownType::ModDownAndRescale);
 }
 
-namespace {
-bool ModDownBatchEnabled() {
-  static const bool enabled = []() {
-    const char *v = std::getenv("CHEDDAR_MODDOWN_BATCH");
-    return v == nullptr || std::strcmp(v, "0") != 0;
-  }();
-  return enabled;
-}
-}  // namespace
-
 template <typename word>
-void ModSwitchHandler<word>::ModDownBatch(word *const *dst_ptrs,
-                                          const word *const *src_ptrs,
-                                          int batch_size,
-                                          cudaStream_t stream) const {
-  AssertTrue(dst_ptrs != nullptr && src_ptrs != nullptr && batch_size > 0,
+void ModSwitchHandler<word>::ModDownBatch(
+    const DvView<word>* dst_views, word* const* dst_ptrs,
+    const word* const* src_ptrs, int batch_size, const NPInfo& np_src,
+    cudaStream_t stream) const {
+  AssertTrue(dst_views != nullptr && dst_ptrs != nullptr &&
+                 src_ptrs != nullptr && batch_size > 0,
              "ModDownBatch: invalid batch");
-  if (batch_size == 1 || !ModDownBatchEnabled()) {
-    const int degree = param_.degree_;
-    const NPInfo np_src = param_.LevelToNP(level_, num_aux_);
-    const NPInfo np_dst = param_.LevelToNP(level_, 0);
-    for (int i = 0; i < batch_size; ++i) {
-      DvView<word> dst(dst_ptrs[i], np_dst.GetNumTotal() * degree, 0);
-      DvConstView<word> src(src_ptrs[i], np_src.GetNumTotal() * degree,
-                            np_src.num_aux_ * degree);
-      ModDownWorker(dst, src, ModDownType::ModDown);
-    }
-    return;
+  const NPInfo expected = param_.LevelToNP(level_, num_aux_);
+  AssertTrue(np_src == expected, "ModDownBatch: source basis mismatch");
+  for (int i = 0; i < batch_size; ++i) {
+    AssertTrue(dst_views[i].data() == dst_ptrs[i],
+               "ModDownBatch: destination pointer mismatch");
   }
-  ModDownBatchWorker(dst_ptrs, src_ptrs, batch_size, ModDownType::ModDown,
-                     stream);
+  if (ModDownBatchEnabled()) {
+    ModDownBatchWorker(dst_views, dst_ptrs, src_ptrs, batch_size,
+                       ModDownType::ModDown, stream);
+  } else {
+    const int degree = param_.degree_;
+    const int src_size = np_src.GetNumTotal() * degree;
+    const int src_aux_size = np_src.num_aux_ * degree;
+    for (int i = 0; i < batch_size; ++i) {
+      DvConstView<word> src(src_ptrs[i], src_size, src_aux_size);
+      DvView<word> dst(dst_ptrs[i], dst_views[i].TotalSize(), dst_views[i].AuxSize());
+      ModDown(dst, src);
+    }
+  }
 }
 
 template <typename word>
-void ModSwitchHandler<word>::RescaleBatch(word *const *dst_ptrs,
-                                          const word *const *src_ptrs,
-                                          int batch_size,
-                                          cudaStream_t stream) const {
-  AssertTrue(dst_ptrs != nullptr && src_ptrs != nullptr && batch_size > 0,
+void ModSwitchHandler<word>::ModDownBatch(
+    word* const* dst_ptrs, const word* const* src_ptrs, int batch_size,
+    cudaStream_t stream) const {
+  const NPInfo np = param_.LevelToNP(level_, num_aux_);
+  const int degree = param_.degree_;
+  std::vector<DvView<word>> views;
+  views.reserve(batch_size);
+  for (int i = 0; i < batch_size; ++i)
+    views.emplace_back(dst_ptrs[i], np.GetNumQ() * degree, 0);
+  ModDownBatch(views.data(), dst_ptrs, src_ptrs, batch_size, np, stream);
+}
+
+template <typename word>
+void ModSwitchHandler<word>::RescaleBatch(
+    const DvView<word>* dst_views, word* const* dst_ptrs,
+    const word* const* src_ptrs, int batch_size, const NPInfo& np_src,
+    cudaStream_t stream) const {
+  AssertTrue(dst_views != nullptr && dst_ptrs != nullptr &&
+                 src_ptrs != nullptr && batch_size > 0,
              "RescaleBatch: invalid batch");
-  if (batch_size == 1 || !ModDownBatchEnabled()) {
-    const int degree = param_.degree_;
-    const NPInfo np_src = param_.LevelToNP(level_, 0);
-    const NPInfo np_dst = param_.LevelToNP(level_ - 1, 0);
-    for (int i = 0; i < batch_size; ++i) {
-      DvView<word> dst(dst_ptrs[i], np_dst.GetNumTotal() * degree, 0);
-      DvConstView<word> src(src_ptrs[i], np_src.GetNumTotal() * degree, 0);
-      ModDownWorker(dst, src, ModDownType::Rescale);
-    }
+  AssertTrue(np_src == param_.LevelToNP(level_, 0),
+             "RescaleBatch: source basis mismatch");
+  for (int i = 0; i < batch_size; ++i) {
+    AssertTrue(dst_views[i].data() == dst_ptrs[i],
+               "RescaleBatch: destination pointer mismatch");
+  }
+  if (ModDownBatchEnabled()) {
+    ModDownBatchWorker(dst_views, dst_ptrs, src_ptrs, batch_size,
+                       ModDownType::Rescale, stream);
     return;
   }
-  ModDownBatchWorker(dst_ptrs, src_ptrs, batch_size, ModDownType::Rescale,
-                     stream);
+  const int degree = param_.degree_;
+  const int src_size = np_src.GetNumTotal() * degree;
+  for (int i = 0; i < batch_size; ++i) {
+    DvConstView<word> src(src_ptrs[i], src_size, 0);
+    DvView<word> dst(dst_ptrs[i], dst_views[i].TotalSize(), 0);
+    Rescale(dst, src);
+  }
 }
 
 template <typename word>
 void ModSwitchHandler<word>::ModDownAndRescaleBatch(
-    word *const *dst_ptrs, const word *const *src_ptrs, int batch_size,
+    const DvView<word>* dst_views, word* const* dst_ptrs,
+    const word* const* src_ptrs, const word* const* /*src2_ptrs*/,
+    word* const* /*scratch_ptrs*/, int batch_size, const NPInfo& np_src,
     cudaStream_t stream) const {
-  AssertTrue(dst_ptrs != nullptr && src_ptrs != nullptr && batch_size > 0,
+  AssertTrue(dst_views != nullptr && dst_ptrs != nullptr &&
+                 src_ptrs != nullptr && batch_size > 0,
              "ModDownAndRescaleBatch: invalid batch");
-  if (batch_size == 1 || !ModDownBatchEnabled()) {
-    const int degree = param_.degree_;
-    const NPInfo np_src = param_.LevelToNP(level_, num_aux_);
-    const NPInfo np_dst = param_.LevelToNP(level_ - 1, 0);
-    for (int i = 0; i < batch_size; ++i) {
-      DvView<word> dst(dst_ptrs[i], np_dst.GetNumTotal() * degree, 0);
-      DvConstView<word> src(src_ptrs[i], np_src.GetNumTotal() * degree,
-                            np_src.num_aux_ * degree);
-      ModDownWorker(dst, src, ModDownType::ModDownAndRescale);
-    }
-    return;
+  const NPInfo expected = param_.LevelToNP(level_, num_aux_);
+  AssertTrue(np_src == expected,
+             "ModDownAndRescaleBatch: source basis mismatch");
+  const NPInfo np_dst = param_.LevelToNP(level_ - 1);
+  const int degree = param_.degree_;
+  const int dst_size = np_dst.GetNumTotal() * degree;
+  for (int i = 0; i < batch_size; ++i) {
+    AssertTrue(dst_views[i].data() == dst_ptrs[i],
+               "ModDownAndRescaleBatch: destination pointer mismatch");
+    AssertTrue(dst_views[i].TotalSize() == dst_size &&
+                   dst_views[i].AuxSize() == 0,
+               "ModDownAndRescaleBatch: destination size mismatch");
   }
-  ModDownBatchWorker(dst_ptrs, src_ptrs, batch_size,
-                     ModDownType::ModDownAndRescale, stream);
+  if (ModDownBatchEnabled()) {
+    ModDownBatchWorker(dst_views, dst_ptrs, src_ptrs, batch_size,
+                       ModDownType::ModDownAndRescale, stream);
+  } else {
+    const int src_size = np_src.GetNumTotal() * degree;
+    const int src_aux_size = np_src.num_aux_ * degree;
+    for (int i = 0; i < batch_size; ++i) {
+      DvConstView<word> src(src_ptrs[i], src_size, src_aux_size);
+      DvView<word> dst(dst_ptrs[i], dst_size, 0);
+      ModDownAndRescale(dst, src);
+    }
+  }
 }
 
 template <typename word>
-void ModSwitchHandler<word>::ModDownBatchWorker(word *const *dst_ptrs,
-                                                const word *const *src_ptrs,
-                                                int batch_size,
-                                                ModDownType type,
-                                                cudaStream_t stream) const {
+void ModSwitchHandler<word>::ModDownBatchWorker(
+    const DvView<word>* dst_views, word* const* dst_ptrs,
+    const word* const* src_ptrs, int batch_size, ModDownType type,
+    cudaStream_t stream) const {
   using signed_word = make_signed_t<word>;
   const int degree = param_.degree_;
   const int num_src_aux = (type == ModDownType::Rescale ? 0 : num_aux_);
@@ -780,9 +1033,11 @@ void ModSwitchHandler<word>::ModDownBatchWorker(word *const *dst_ptrs,
   const int src_len = np_src.GetNumTotal() - np_non_intt.GetNumTotal();
   const int dst_len = np_dst.GetNumTotal();
 
+  // The fused path is the only path that can share all five launches.  The
+  // legacy path retains its scalar worker for unusual configurations.
   if (!kFuseModDownEpilogue && type != ModDownType::ModDown) {
     for (int i = 0; i < batch_size; ++i) {
-      DvView<word> dst(dst_ptrs[i], dst_len * degree, 0);
+      DvView<word> dst(dst_ptrs[i], dst_views[i].TotalSize(), 0);
       DvConstView<word> src(src_ptrs[i], np_src.GetNumTotal() * degree,
                             np_src.num_aux_ * degree);
       ModDownWorker(dst, src, type);
@@ -790,83 +1045,78 @@ void ModSwitchHandler<word>::ModDownBatchWorker(word *const *dst_ptrs,
     return;
   }
 
-  constexpr int kChunkMax = 32;
-  const int max_chunk = Min(kChunkMax, batch_size);
-  const size_t scratch_words = static_cast<size_t>(max_chunk) * src_len * degree;
+  const size_t scratch_words = static_cast<size_t>(batch_size) * src_len * degree;
   if (batch_src_intt_scratch_.size() < scratch_words)
     batch_src_intt_scratch_.resize(scratch_words);
+  std::vector<DvView<word>> scratch_views;
+  std::vector<word*> scratch_ptrs(batch_size);
+  scratch_views.reserve(batch_size);
+  for (int i = 0; i < batch_size; ++i) {
+    word* ptr = batch_src_intt_scratch_.data() +
+                static_cast<size_t>(i) * src_len * degree;
+    scratch_ptrs[i] = ptr;
+    scratch_views.emplace_back(ptr, src_len * degree, 0);
+  }
 
   DvConstView<word> const1 =
-      (type == ModDownType::ModDown
-           ? mod_down1_.ConstView(num_src_aux)
-           : (type == ModDownType::Rescale
-                  ? rescale1_.ConstView()
-                  : mod_down_rescale1_.ConstView(num_src_aux)));
-  const word *primes = param_.GetPrimesPtr(np_dst);
-  const signed_word *inv_primes = param_.GetInvPrimesPtr(np_dst);
-  const signed_word *bconv_table =
-      (type == ModDownType::ModDown
-           ? mod_down2_.data()
-           : (type == ModDownType::Rescale ? rescale2_.data()
-                                           : mod_down_rescale2_.data()));
-  DvConstView<word> inv_prime_prod =
-      (type == ModDownType::ModDown
-           ? inv_prime_prod_.ConstView()
-           : (type == ModDownType::Rescale
-                  ? rescale_inv_prime_prod_.ConstView()
-                  : mod_down_rescale_inv_prime_prod_.ConstView()));
-  DvConstView<word> padding =
-      (type == ModDownType::ModDown
-           ? DvConstView<word>(nullptr, 0, 0)
-           : (type == ModDownType::Rescale
-                  ? rescale_padding_.ConstView()
-                  : mod_down_rescale_padding_.ConstView()));
-  const int src2_offset = Max(0, np_src.num_ter_ - np_dst.num_ter_);
+      type == ModDownType::ModDown
+          ? mod_down1_.ConstView(num_src_aux)
+          : (type == ModDownType::Rescale
+                 ? rescale1_.ConstView()
+                 : mod_down_rescale1_.ConstView(num_src_aux));
+  ntt_handler_.INTTForModDownBatch(
+      scratch_views.data(), scratch_ptrs.data(), src_ptrs, batch_size, np_src,
+      np_non_intt, const1, stream);
 
+  const word* primes = param_.GetPrimesPtr(np_dst);
+  const signed_word* inv_primes = param_.GetInvPrimesPtr(np_dst);
+  const signed_word* bconv_table =
+      type == ModDownType::ModDown
+          ? mod_down2_.data()
+          : (type == ModDownType::Rescale ? rescale2_.data()
+                                          : mod_down_rescale2_.data());
   const int blocks_x = degree / kUnrollNumber / kNumThreadsX;
-  const int blocks_y = DivCeil(dst_len, kLimbBatching * kNumThreadsY);
-  const dim3 block(kNumThreadsX, kNumThreadsY);
-  const int shared =
-      src_len * (kLimbBatching * kNumThreadsY) * sizeof(signed_word) +
-      kMaxNumAccum * (kUnrollNumber * kNumThreadsX) * sizeof(signed_word);
+  dim3 block(kNumThreadsX, kNumThreadsY);
+  const int shared = src_len * (kLimbBatching * kNumThreadsY) * sizeof(signed_word) +
+                     kMaxNumAccum * (kUnrollNumber * kNumThreadsX) * sizeof(signed_word);
 
-  word *scratch_ptrs[kChunkMax];
-  const word *src2_ptrs[kChunkMax];
-
-  for (int base = 0; base < batch_size; base += kChunkMax) {
-    const int count = Min(kChunkMax, batch_size - base);
-    word *const *chunk_dst = dst_ptrs + base;
-    const word *const *chunk_src = src_ptrs + base;
+  for (int base = 0; base < batch_size; base += 64) {
+    const int count = Min(64, batch_size - base);
+    kernel::MatrixBatchPtrs<word> batch;
+    batch.size = count;
     for (int i = 0; i < count; ++i) {
-      scratch_ptrs[i] = batch_src_intt_scratch_.data() +
-                        static_cast<size_t>(i) * src_len * degree;
-      src2_ptrs[i] = chunk_src[i] + src2_offset * degree;
+      batch.dst[i] = dst_ptrs[base + i];
+      batch.src[i] = reinterpret_cast<const signed_word*>(scratch_ptrs[base + i]);
     }
-
-    ntt_handler_.INTTForModDownBatch(scratch_ptrs, chunk_src, count, np_src,
-                                     np_non_intt, const1, stream);
-
-    const dim3 grid(blocks_x, blocks_y, count);
-    if (count == 2) {
-      kernel::ModSwitchMatrixMultPair<word><<<grid, block, shared, stream>>>(
-          chunk_dst[0], chunk_dst[1], primes, inv_primes, src_len, dst_len, 0,
-          0, reinterpret_cast<const signed_word *>(scratch_ptrs[0]),
-          reinterpret_cast<const signed_word *>(scratch_ptrs[1]), bconv_table);
-    } else {
-      kernel::MatrixBatchPtrs<word, 32> batch;
-      for (int i = 0; i < count; ++i) {
-        batch.dst[i] = chunk_dst[i];
-        batch.src[i] = reinterpret_cast<const signed_word *>(scratch_ptrs[i]);
-      }
-      kernel::ModSwitchMatrixMultBatched<word, 32><<<grid, block, shared, stream>>>(
-          batch, primes, inv_primes, src_len, dst_len, 0, 0, bconv_table);
-    }
-
-    ntt_handler_.NTTForModDownBatch(chunk_dst, count, np_dst, np_non_intt,
-                                    chunk_dst, src2_ptrs, inv_prime_prod,
-                                    padding, stream);
+    dim3 grid(blocks_x, DivCeil(dst_len, kLimbBatching * kNumThreadsY), count);
+    kernel::ModSwitchMatrixMult<word><<<grid, block, shared, stream>>>(
+        batch.dst[0], primes, inv_primes, src_len, dst_len, 0, 0,
+        batch.src[0], bconv_table, batch);
   }
+
+  const int pad_start = type == ModDownType::ModDown ? 0 : rescale_pad_start_;
+  const int pad_end = type == ModDownType::ModDown ? dst_len : rescale_pad_end_;
+  DvConstView<word> inv_prime_prod =
+      type == ModDownType::ModDown
+          ? inv_prime_prod_.ConstView()
+          : (type == ModDownType::Rescale
+                 ? rescale_inv_prime_prod_.ConstView()
+                 : mod_down_rescale_inv_prime_prod_.ConstView());
+  DvConstView<word> padding =
+      type == ModDownType::ModDown
+          ? DvConstView<word>(nullptr, 0)
+          : (type == ModDownType::Rescale ? rescale_padding_.ConstView()
+                                          : mod_down_rescale_padding_.ConstView());
+  const int src2_offset = Max(0, np_src.num_ter_ - np_dst.num_ter_);
+  std::vector<const word*> src2_ptrs(batch_size);
+  std::vector<DvView<word>> dst_batch(dst_views, dst_views + batch_size);
+  for (int i = 0; i < batch_size; ++i)
+    src2_ptrs[i] = src_ptrs[i] + src2_offset * degree;
+  ntt_handler_.NTTForModDownBatch(
+      dst_batch.data(), dst_ptrs, batch_size, np_dst, np_non_intt, dst_ptrs,
+      src2_ptrs.data(), inv_prime_prod, padding, stream);
 }
+
 
 template <typename word>
 void ModSwitchHandler<word>::ModDownWorker(DvView<word> &dst,

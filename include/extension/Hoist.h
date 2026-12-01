@@ -10,6 +10,7 @@
 #include "core/Context.h"
 #include "core/EvkMap.h"
 #include "core/EvkRequest.h"
+#include "common/ModUpSlices.h"
 
 namespace cheddar {
 
@@ -73,7 +74,9 @@ class HoistHandler {
   mutable DeviceVector<const word *> gs_mx_ptrs_;
   mutable DeviceVector<word *> gs_dst_b_ptrs_;
   mutable DeviceVector<word *> gs_dst_a_ptrs_;
-  mutable std::vector<Dv> bs_seeded_ax_cache_;
+  mutable DeviceVector<uint32_t> bs_seeded_seeds_;
+  mutable DeviceVector<uint32_t> bs_seeded_flags_;
+  mutable DeviceVector<uint32_t> bs_seeded_digits_;
 
   // initialization-related methods
   void ExtractBSIndices(const PlainHoistMap &hoist_map);
@@ -88,7 +91,14 @@ class HoistHandler {
   void BSFusedKeyMult(ConstContextPtr<word> context, std::map<int, Ct> &res,
                       std::vector<Dv> &a_modup, const Ct &a_orig,
                       const EvkMap<word> &keys, std::vector<int> &rotations,
-                      const Dv &input_bx_pseudo_modup) const;
+                      const Dv &input_bx_pseudo_modup,
+                      const ModUpOriginalSlices<word> *original_slices = nullptr) const;
+  void FusedBSGSPAccum(ConstContextPtr<word> context, std::map<int, Ct> &accum,
+                       const Ct &input, const EvkMap<word> &keys) const;
+  void FinishGiantStep(ConstContextPtr<word> context, Ct &res,
+                       std::map<int, Ct> &accum, const EvkMap<word> &evk_map,
+                       int input_num_slots, double input_scale,
+                       bool gs_idx_0_exists) const;
 
   // evaluation-related methods
   void EvaluateSingleAccum(ConstContextPtr<word> context, Ct &res,

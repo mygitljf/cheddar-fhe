@@ -29,6 +29,7 @@ class EvalSpecialFFT {
   const double cts_const_;
   const double stc_const_;
   const bool full_slot_;
+  const bool bs16_plan_;
   std::vector<BootFFTPhasePlan> cts_plan_;
   std::vector<BootFFTPhasePlan> stc_plan_;
 

@@ -46,9 +46,9 @@ struct FusedBSGSStoredPack {
   int plaintext_shift[4][16]{};
   uint32_t *dst_b[4]{}, *dst_a[4]{};
   const uint32_t *baby0_b=nullptr, *baby0_a=nullptr, *pseudo_b=nullptr;
-  int num_bs=0, num_accum=0, num_q=0, prime_offset=0, polynomial_offset=0;
+  int num_bs=0, num_accum=0, num_q=0, num_total=0, prime_offset=0, polynomial_offset=0, zero_index=0;
 };
-static_assert(sizeof(FusedBSGSStoredPack) < 4096,
+static_assert(sizeof(FusedBSGSStoredPack) + 2 * sizeof(void*) < 4096,
               "stored fused BSGS launch pack must fit CUDA inline arguments");
 
 template <int num_giants>
@@ -63,13 +63,13 @@ __global__ void FusedBSGSStoredKernel(FusedBSGSStoredPack pack,
   const int log_degree = cm_log_degree();
   const size_t first = (size_t(blockIdx.x) * 4 + warp) * 256;
   const int limb = static_cast<int>(first >> log_degree);
-  if (limb >= pack.num_q + pack.prime_offset) return;
+  if (limb >= pack.num_total) return;
   const uint32_t q = primes[limb];
   const int32_t qi = inv_primes[limb];
   const uint32_t output_x = first & ((1u << log_degree) - 1);
   uint32_t accum_b[num_giants][8] = {}, accum_a[num_giants][8] = {};
   for (int baby = 0; baby < pack.num_bs; ++baby) {
-    if (baby == 0) {
+    if (baby == pack.zero_index) {
 #pragma unroll
       for (int v = 0; v < 8; ++v) {
         tiles[warp][0][v * 32 + lane] =
@@ -89,7 +89,7 @@ __global__ void FusedBSGSStoredKernel(FusedBSGSStoredPack pack,
         const uint32_t *m = pack.modup[digit];
 #pragma unroll
         for (int v = 0; v < 8; ++v) {
-          const uint32_t mv = basic::StreamingLoad(m + i + v * 32);
+          const uint32_t mv = __ldg(m + i + v * 32);
           const uint32_t kb = basic::StreamingLoad(
               pack.key_b[baby][digit] + key_i + v * 32);
           const uint32_t ka = basic::StreamingLoad(
@@ -110,7 +110,7 @@ __global__ void FusedBSGSStoredKernel(FusedBSGSStoredPack pack,
     __syncwarp();
 #pragma unroll
     for (int v = 0; v < 8; ++v) {
-      const uint32_t source = baby == 0
+      const uint32_t source = baby == pack.zero_index
           ? static_cast<uint32_t>(v * 32 + lane)
           : hoist_fused::SourceWithinTile(output_x + v * 32 + lane,
                                           pack.galois[baby], log_degree);

@@ -1,6 +1,8 @@
 #include "extension/EvalSpecialFFT.h"
 
 #include <cmath>
+#include <cstdlib>
+#include <cstring>
 
 #include "common/Assert.h"
 #include "common/CommonUtils.h"
@@ -16,7 +18,11 @@ EvalSpecialFFT<word>::EvalSpecialFFT(ConstContextPtr<word> context,
       boot_param_{boot_param},
       cts_const_{cts_const},
       stc_const_{stc_const},
-      full_slot_{num_slots == context->param_.degree_ / 2} {
+      full_slot_{num_slots == context->param_.degree_ / 2},
+      bs16_plan_{([](int degree) {
+        const char *v = std::getenv("CHEDDAR_BOOT_BS16_PLAN");
+        return v ? std::atoi(v) != 0 : degree == 65536;
+      })(context->param_.degree_)} {
   AssertTrue(num_slots >= 256,
              "Currently only high number of slots are supported");
   AssertTrue(IsPowOfTwo(num_slots), "Number of slots must be a power of 2");
@@ -34,7 +40,11 @@ EvalSpecialFFT<word>::EvalSpecialFFT(ConstContextPtr<word> context,
                                      const BootExecutionPlan &execution_plan)
     : num_slots_{num_slots}, boot_param_{boot_param},
       cts_const_{cts_const}, stc_const_{stc_const},
-      full_slot_{num_slots == context->param_.degree_ / 2} {
+      full_slot_{num_slots == context->param_.degree_ / 2},
+      bs16_plan_{([](int degree) {
+        const char *v = std::getenv("CHEDDAR_BOOT_BS16_PLAN");
+        return v ? std::atoi(v) != 0 : degree == 65536;
+      })(context->param_.degree_)} {
   AssertTrue(num_slots >= 256, "Currently only high number of slots are supported");
   AssertTrue(IsPowOfTwo(num_slots), "Number of slots must be a power of 2");
   AssertTrue(num_slots <= context->param_.degree_ / 2,
@@ -53,6 +63,16 @@ std::pair<int, int> EvalSpecialFFT<word>::BSGSSplit(int num_diag) const {
              "Invalid number of diagonals for EvalSpecialFFT");
   // this is somewhat heuristic
   int bs, gs;
+  if (bs16_plan_) {
+    const char *variant = std::getenv("CHEDDAR_BOOT_BS16_VARIANT");
+    const bool all_bs16 = variant && std::strcmp(variant, "all") == 0;
+    if (num_diag == 63 || num_diag == 64) return {16, 4};
+    if (num_diag == 31 || num_diag == 32)
+      return all_bs16 ? std::pair<int, int>{16, 2}
+                      : std::pair<int, int>{8, 4};
+    if (num_diag == 15) return all_bs16 ? std::pair<int, int>{8, 2}
+                                       : std::pair<int, int>{4, 4};
+  }
   if (num_diag <= 4) {
     return {num_diag, 1};
   }

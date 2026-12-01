@@ -429,7 +429,8 @@ void UserInterface<word>::PrepareEvk(int key_idx, const NPInfo &np,
   // PERSEUS-T2: seeded EVKs keep only bx.  A stable per-key/digit seed makes
   // ax reproducible in every consumer while removing its persistent VRAM.
   const char *seeded_env = std::getenv("CHEDDAR_SEEDED_EVK");
-  const bool seeded = (seeded_env != nullptr && std::atoi(seeded_env) != 0) &&
+  const bool seeded = std::is_same_v<word, uint32_t> &&
+                      (seeded_env != nullptr && std::atoi(seeded_env) != 0) &&
                       key_idx != EvkMap<word>::kSparseToDenseKeyIndex;
   uint32_t seed[8]{};
   if (seeded) {
