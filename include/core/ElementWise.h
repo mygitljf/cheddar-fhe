@@ -87,6 +87,16 @@ class ElementWiseHandler {
                  const std::vector<DvConstView<word>> &src1,
                  const DvConstView<word> &src_const) const;
 
+  // Compute (a * x * y + b) directly in the three ciphertext components.
+  // This is used by AXYPBZ for Q-only ciphertexts and preserves the exact
+  // Montgomery/Karatsuba arithmetic of Tensor followed by AddConst.
+  void TensorConstAdd(std::vector<DvView<word>> &dst, const NPInfo &np,
+                      const std::vector<DvConstView<word>> &x,
+                      const std::vector<DvConstView<word>> &y,
+                      const DvConstView<word> &a,
+                      const DvConstView<word> &b,
+                      cudaStream_t stream = cudaStreamLegacy) const;
+
   void Tensor(std::vector<DvView<word>> &dst, const NPInfo &np,
               const std::vector<DvConstView<word>> &src1,
               const std::vector<DvConstView<word>> &src2) const;

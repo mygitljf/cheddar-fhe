@@ -41,6 +41,8 @@ class AXYPBZ {
 
   void AssertSameLevelAndScale(ConstContextPtr<word> context, const Ct &ct,
                                int level, double scale) const;
+  void PrepareConstant(ConstContextPtr<word> context, Ct &tmp, const Ct &x,
+                       const Ct &y) const;
 
  public:
   int x_level_;

@@ -190,6 +190,44 @@ AXYPBZ<word>::AXYPBZ(ConstContextPtr<word> context, int a, double b,
 }
 
 template <typename word>
+void AXYPBZ<word>::PrepareConstant(ConstContextPtr<word> context, Ct &tmp,
+                                   const Ct &x, const Ct &y) const {
+  const int level = final_level_ + 1;
+  const NPInfo np = context->param_.LevelToNP(level, 0);
+  if constexpr (std::is_same_v<word, uint32_t>) {
+    // TensorConstAdd covers the common Q-only CKKS path. Terminal primes are
+    // part of Q in PrismMoE and are intentionally retained here.
+    if (has_a_ && has_b_ && np.num_aux_ == 0 && x.GetNP().num_aux_ == 0 &&
+        y.GetNP().num_aux_ == 0) {
+      AssertTrue(np.IsSubsetOf(x.GetNP()) && np.IsSubsetOf(y.GetNP()),
+                 "AXYPBZ: incompatible fused preparation levels");
+      tmp.ModifyNP(np);
+      tmp.PrepareRx();
+      tmp.SetNumSlots(Max(x.GetNumSlots(), y.GetNumSlots()));
+      tmp.SetScale((x.GetScale() * a_.GetScale()) * y.GetScale());
+      AssertSameNP(tmp, b_);
+      context->AssertSameScale(tmp, b_);
+      const int x_front = x.GetNP().num_ter_ - np.num_ter_;
+      const int y_front = y.GetNP().num_ter_ - np.num_ter_;
+      AssertTrue(x_front >= 0 && y_front >= 0,
+                 "AXYPBZ: incompatible terminal-prime levels");
+      auto dst = tmp.ViewVector();
+      context->elem_handler_.TensorConstAdd(
+          dst, np, x.ConstViewVector(x_front, true),
+          y.ConstViewVector(y_front, true), a_.ConstView(), b_.ConstView());
+      return;
+    }
+  }
+  if (has_a_) {
+    context->MultUnsafe(tmp, x, a_, level);
+    context->MultUnsafe(tmp, tmp, y, level);
+  } else {
+    context->MultUnsafe(tmp, x, y, level);
+  }
+  if (has_b_) context->Add(tmp, tmp, b_);
+}
+
+template <typename word>
 void AXYPBZ<word>::Evaluate(ConstContextPtr<word> context, Ct &res, const Ct &x,
                             const Ct &y, const Ct &z,
                             const Evk &mult_key) const {
@@ -235,16 +273,7 @@ void AXYPBZ<word>::Evaluate(ConstContextPtr<word> context, Ct &res, const Ct &x,
   AssertSameLevelAndScale(context, y, y_level_, y_scale_);
 
   Ct tmp1;
-  if (has_a_) {  // a != 1
-    context->MultUnsafe(tmp1, x, a_, final_level_ + 1);
-    context->MultUnsafe(tmp1, tmp1, y, final_level_ + 1);
-  } else {  // a == 0
-    context->MultUnsafe(tmp1, x, y, final_level_ + 1);
-  }
-
-  if (has_b_) {  // b != 0.0
-    context->Add(tmp1, tmp1, b_);
-  }  // else, b == 0.0
+  PrepareConstant(context, tmp1, x, y);
   context->RelinearizeRescale(res, tmp1, mult_key);
 
   res.SetScale(final_scale_);
@@ -503,8 +532,8 @@ void EvalPolyNode<word>::Compile(ConstContextPtr<word> context,
     auto [_, split_scale] = basis_eval.GetBaseLevelAndScale(split_degree_);
     double high_scale = working_scale / split_scale;
     if (is_high_constant_) {
-      context->encoder_.EncodeConstant(high_constant_, high_scale,
-                                       working_level,
+      context->encoder_.EncodeConstant(high_constant_, working_level,
+                                       high_scale,
                                        coefficients_[split_degree_]);
     } else {
       high_->Compile(context, basis_eval, working_level, high_scale, true);

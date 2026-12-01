@@ -146,7 +146,11 @@ template <typename word>
 void Context<word>::Add(Ct &res, const Ct &a, const Ct &b) const {
   AssertSameNP(a, b);
   AssertSameScale(a, b);
-  bool rx_add = a.HasRx() && b.HasRx();
+  // MatchResultWith may allocate Rx on an aliased result. Capture ownership
+  // before that mutation so the copy below uses the original operands.
+  const bool a_has_rx = a.HasRx();
+  const bool b_has_rx = b.HasRx();
+  const bool rx_add = a_has_rx && b_has_rx;
   MatchResultWith(res, a, b);
   res.SetNumSlots(Max(a.GetNumSlots(), b.GetNumSlots()));
   res.SetScale(a.GetScale());
@@ -159,9 +163,9 @@ void Context<word>::Add(Ct &res, const Ct &a, const Ct &b) const {
     auto res_temp = res.ViewVector(0, true);
     elem_handler_.Add(res_temp, np, a.ConstViewVector(0, true),
                       b.ConstViewVector(0, true));
-    if (a.HasRx()) {
+    if (a_has_rx) {
       CopyDeviceToDevice(res.rx_, a.rx_);
-    } else if (b.HasRx()) {
+    } else if (b_has_rx) {
       CopyDeviceToDevice(res.rx_, b.rx_);
     }
   }

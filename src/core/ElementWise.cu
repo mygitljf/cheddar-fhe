@@ -633,6 +633,48 @@ __global__ void Tensor(OutputPtrList<word, 3> dst, const word *primes,
   dst.ptrs_[2][i] = a1_times_a2;
 }
 
+// (dst_bx, dst_ax, dst_rx) = a * (x * y) + b.  The operands are represented
+// as (b, a) pairs and all values are loaded before writing, allowing dst to
+// alias either input.  Q includes terminal primes in PrismMoE, so this kernel
+// intentionally iterates over every Q limb and only excludes auxiliary limbs
+// at the host entry point.
+template <typename word>
+__global__ void TensorConstAdd(OutputPtrList<word, 3> dst, const word *primes,
+                               const make_signed_t<word> *inv_primes,
+                               InputPtrList<word, 2> x,
+                               InputPtrList<word, 2> y, const word *a,
+                               const word *b) {
+  using signed_word = make_signed_t<word>;
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  const int limb = i >> cm_log_degree();
+  const word prime = basic::StreamingLoadConst(primes + limb);
+  const signed_word inv_prime =
+      basic::StreamingLoadConst(inv_primes + limb);
+  const word factor = basic::StreamingLoadConst(a + limb);
+  const word addend = basic::StreamingLoadConst(b + limb);
+
+  const word xb = basic::StreamingLoad(x.ptrs_[0] + i);
+  const word xa = basic::StreamingLoad(x.ptrs_[1] + i);
+  const signed_word yb = basic::StreamingLoad(y.ptrs_[0] + i);
+  const signed_word ya = basic::StreamingLoad(y.ptrs_[1] + i);
+  const signed_word b1 = basic::Add(
+      word{0}, basic::MultMontgomery(factor, xb, prime, inv_prime), prime);
+  const signed_word a1 = basic::Add(
+      word{0}, basic::MultMontgomery(factor, xa, prime, inv_prime), prime);
+  const signed_word b1_plus_a1 = (b1 - prime) + a1;
+  const signed_word yb_plus_ya = (yb - prime) + ya;
+  auto wide = basic::detail::__mult_wide<signed_word>(b1_plus_a1,
+                                                       yb_plus_ya);
+  word ax = basic::ReduceMontgomery(wide, prime, inv_prime);
+  const word bx = basic::MultMontgomery<word>(b1, yb, prime, inv_prime);
+  const word rx = basic::MultMontgomery<word>(a1, ya, prime, inv_prime);
+  ax = basic::Sub(ax, bx, prime);
+  ax = basic::Sub(ax, rx, prime);
+  dst.ptrs_[0][i] = basic::Add(bx, addend, prime);
+  dst.ptrs_[1][i] = ax;
+  dst.ptrs_[2][i] = rx;
+}
+
 // dst = src_1 - src_2;
 template <typename word /*, int num_poly = 2*/>
 __global__ void TensorSquare(OutputPtrList<word, 3> dst, const word *primes,
@@ -1004,6 +1046,32 @@ void ElementWiseHandler<word>::MultConst(
     const std::vector<DvConstView<word>> &src1,
     const DvConstView<word> &src_const) const {
   CPAccumWorker<true>(dst, np, {src1}, {src_const});
+}
+
+template <typename word>
+void ElementWiseHandler<word>::TensorConstAdd(
+    std::vector<DvView<word>> &dst, const NPInfo &np,
+    const std::vector<DvConstView<word>> &x,
+    const std::vector<DvConstView<word>> &y,
+    const DvConstView<word> &a, const DvConstView<word> &b,
+    cudaStream_t stream) const {
+  AssertTrue(np.num_aux_ == 0,
+             "TensorConstAdd: auxiliary-prime limbs are unsupported");
+  AssertTrue(dst.size() == 3 && x.size() == 2 && y.size() == 2,
+             "TensorConstAdd: invalid component count");
+  AssertNPMatch(dst, np);
+  const int words = np.GetNumQ() * param_.degree_;
+  for (const auto &input : x)
+    AssertTrue(input.QSize() >= words, "TensorConstAdd: short x");
+  for (const auto &input : y)
+    AssertTrue(input.QSize() >= words, "TensorConstAdd: short y");
+  AssertTrue(a.QSize() == np.GetNumQ() && b.QSize() == np.GetNumQ(),
+             "TensorConstAdd: constant size mismatch");
+  const int grid_dim = (words + kernel_block_dim_ - 1) / kernel_block_dim_;
+  kernel::TensorConstAdd<word><<<grid_dim, kernel_block_dim_, 0, stream>>>(
+      OutputPtrList<word, 3>(dst), param_.GetPrimesPtr(np),
+      param_.GetInvPrimesPtr(np), InputPtrList<word, 2>(x),
+      InputPtrList<word, 2>(y), a.data(), b.data());
 }
 
 template <typename word>
