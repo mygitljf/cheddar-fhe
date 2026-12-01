@@ -21,6 +21,111 @@ constexpr void constexpr_for(Func &&func) {
 
 namespace cheddar {
 namespace kernel {
+
+template <typename word, int log_degree>
+__device__ __forceinline__ void INTTPhase1Impl(
+    make_signed_t<word> *dst, const word *primes,
+    const make_signed_t<word> *inv_primes, const word *twiddle_factors,
+    const word *twiddle_factors_msb, int tw_y_extra, int num_q_primes,
+    const make_signed_t<word> *src_ptr, int src_extra) {
+  // Shared memory initialization
+  extern __shared__ char shared_mem[];
+  using signed_word = make_signed_t<word>;
+  signed_word *temp = reinterpret_cast<signed_word *>(shared_mem);
+
+  // Parameters
+  using Config = NTTLaunchConfig<log_degree, NTTType::INTT, Phase::Phase1>;
+  constexpr int kNumStages = Config::RadixStages();
+  constexpr int kStageMerging = Config::StageMerging();
+  constexpr int kPerThreadElems = 1 << kStageMerging;
+  constexpr int kTailStages = (kNumStages - 1) % kStageMerging + 1;
+  constexpr int kLsbSize = Config::LsbSize();
+  constexpr int kMsbSize = (1 << log_degree) / kLsbSize;
+  constexpr int kOFTwiddle = Config::OFTwiddle();
+  constexpr int kLogWarpBatching = Config::LogWarpBatching();
+  int row_idx = threadIdx.x >> (kNumStages - kStageMerging);
+  int batch_idx = threadIdx.x & ((1 << (kNumStages - kStageMerging)) - 1);
+  temp += row_idx << kNumStages;
+
+  // Indexing preparation
+  int y_idx = blockIdx.y;
+  word prime = basic::StreamingLoadConst(primes + y_idx);
+  signed_word inv_prime = basic::StreamingLoadConst(inv_primes + y_idx);
+  int tw_y_idx = y_idx;
+  const signed_word *src_limb = src_ptr + (y_idx << log_degree);
+  if (y_idx >= num_q_primes) {
+    tw_y_idx += tw_y_extra;
+    src_limb += src_extra;
+  }
+  signed_word *dst_limb = dst + (y_idx << log_degree);
+
+  const word *w = twiddle_factors + (tw_y_idx << log_degree);
+  const word *w_msb = twiddle_factors_msb + (tw_y_idx * kMsbSize);
+
+  // Load first input
+  signed_word local[kPerThreadElems];
+  int x_idx = blockIdx.x * blockDim.x + threadIdx.x;
+  const signed_word *load_ptr = src_limb + (x_idx << kStageMerging);
+  basic::VectorizedMove<signed_word, kPerThreadElems>(local, load_ptr);
+
+  // INTT main
+  int tw_idx = (1 << (log_degree - kStageMerging)) + x_idx;
+  int sm_log_stride = 0;
+  int sm_idx = batch_idx << kStageMerging;
+
+  constexpr int num_main_iters = (kNumStages - kTailStages) / kStageMerging;
+#pragma unroll
+  for (int i = 0; i < num_main_iters; i++) {
+    if (i == 0) {
+      if constexpr (kOFTwiddle) {
+        MultiRadixINTT_OT<word, kPerThreadElems, kStageMerging, kLsbSize>(
+            local, tw_idx, w, w_msb, prime, inv_prime);
+      } else {
+        MultiRadixINTT<word, kPerThreadElems, kStageMerging>(local, tw_idx, w,
+                                                             prime, inv_prime);
+      }
+    } else {
+      if constexpr (kOFTwiddle & !kExtendedOT) {
+        MultiRadixINTT_OT<word, kPerThreadElems, kStageMerging, kLsbSize>(
+            local, tw_idx, w, w_msb, prime, inv_prime);
+      } else {
+        MultiRadixINTT<word, kPerThreadElems, kStageMerging>(local, tw_idx, w,
+                                                             prime, inv_prime);
+      }
+    }
+
+    // Store the results in shared memory and synchronize
+    for (int j = 0; j < kPerThreadElems; j++) {
+      temp[sm_idx + (j << sm_log_stride)] = local[j];
+    }
+    __syncthreads();
+
+    // Adjust indices and strides for the next iteration
+    if (i == num_main_iters - 1) {
+      tw_idx >>= kTailStages;
+      sm_log_stride += kTailStages;
+    } else {
+      tw_idx >>= kStageMerging;
+      sm_log_stride += kStageMerging;
+    }
+
+    // Reload the data from shared memory
+    sm_idx = (batch_idx & ((1 << sm_log_stride) - 1)) +
+             ((batch_idx >> sm_log_stride) << (sm_log_stride + kStageMerging));
+    for (int j = 0; j < kPerThreadElems; j++) {
+      local[j] = temp[sm_idx + (j << sm_log_stride)];
+    }
+  }
+  MultiRadixINTTLast<word, kPerThreadElems, kTailStages>(local, tw_idx, w,
+                                                         prime, inv_prime);
+
+  int dst_idx = batch_idx + (blockIdx.x << (kNumStages + kLogWarpBatching)) +
+                (row_idx << kNumStages);
+  for (int j = 0; j < kPerThreadElems; j++) {
+    dst_limb[dst_idx + (j << (kNumStages - kStageMerging))] = local[j];
+  }
+}
+
 template <typename word, int log_degree>
 __global__ void INTTPhase1(make_signed_t<word> *dst, const word *primes,
                            const make_signed_t<word> *inv_primes,
@@ -139,9 +244,113 @@ __global__ void INTTPhase1Pair(
     const word *twiddle_factors_msb, int tw_y_extra, int num_q_primes,
     const make_signed_t<word> *src0, const make_signed_t<word> *src1,
     int src_extra) {
-  (void)dst0; (void)dst1; (void)primes; (void)inv_primes;
-  (void)twiddle_factors; (void)twiddle_factors_msb; (void)tw_y_extra;
-  (void)num_q_primes; (void)src0; (void)src1; (void)src_extra;
+  make_signed_t<word> *dst = blockIdx.z == 0 ? dst0 : dst1;
+  const make_signed_t<word> *src = blockIdx.z == 0 ? src0 : src1;
+  INTTPhase1Impl<word, log_degree>(
+      dst, primes, inv_primes, twiddle_factors, twiddle_factors_msb,
+      tw_y_extra, num_q_primes, src, src_extra);
+}
+
+template <typename word, int log_degree, elem_func_t<word> elem_func>
+__device__ __forceinline__ void INTTPhase2Impl(
+    make_signed_t<word> *dst, const word *primes,
+    const make_signed_t<word> *inv_primes, const word *twiddle_factors,
+    int tw_y_extra, int num_q_primes,
+    const make_signed_t<word> *src_ptr, int src_extra,
+    const InputPtrList<word, 1> src_const = InputPtrList<word, 1>()) {
+  // Shared memory initialization
+  extern __shared__ char shared_mem[];
+  using signed_word = make_signed_t<word>;
+  signed_word *temp = reinterpret_cast<signed_word *>(shared_mem);
+
+  // Parameters
+  using Config = NTTLaunchConfig<log_degree, NTTType::INTT, Phase::Phase2>;
+  constexpr int kNumStages = Config::RadixStages();
+  constexpr int kStageMerging = Config::StageMerging();
+  constexpr int kPerThreadElems = 1 << kStageMerging;
+  constexpr int kTailStages = (kNumStages - 1) % kStageMerging + 1;
+  constexpr int kLsbSize = Config::LsbSize();
+  // constexpr int kMsbSize = (1 << log_degree) / kLsbSize;
+  // We do not use OF-Twiddle in this phase
+  // constexpr int kOFTwiddle = false;
+  // We use batching
+  constexpr int kLogWarpBatching = Config::LogWarpBatching();
+
+  // Indexing preparation
+  // int x_idx = blockIdx.x * blockDim.x + threadIdx.x;
+  int y_idx = blockIdx.y;
+  word prime = basic::StreamingLoadConst(primes + y_idx);
+  signed_word inv_prime = basic::StreamingLoadConst(inv_primes + y_idx);
+  int tw_y_idx = y_idx;
+  int src_const_idx = y_idx;
+  const signed_word *src_limb = src_ptr + (y_idx << log_degree);
+  if (y_idx >= num_q_primes) {
+    tw_y_idx += tw_y_extra;
+    src_limb += src_extra;
+    src_const_idx += src_const.extra_;
+  }
+  word src_const_value =
+      basic::StreamingLoadConst(src_const.ptrs_[0] + src_const_idx);
+  signed_word *dst_limb = dst + (y_idx << log_degree);
+  const word *w = twiddle_factors + (tw_y_idx << log_degree);
+
+  // Load first input
+  signed_word local[kPerThreadElems];
+  constexpr int initial_log_stride = (log_degree - kNumStages);
+  int stage_group_idx = threadIdx.x >> kLogWarpBatching;
+  int batch_idx = threadIdx.x & ((1 << kLogWarpBatching) - 1);
+  const signed_word *load_ptr =
+      src_limb + (stage_group_idx << (initial_log_stride + kStageMerging)) +
+      batch_idx + (blockIdx.x << kLogWarpBatching);
+  for (int i = 0; i < kPerThreadElems; i++) {
+    local[i] = basic::StreamingLoad(load_ptr + (i << initial_log_stride));
+  }
+
+  int tw_idx = (1 << (kNumStages - kStageMerging)) + stage_group_idx;
+  int sm_log_stride = kLogWarpBatching;
+  int sm_idx =
+      (threadIdx.x & ((1 << sm_log_stride) - 1)) +
+      ((threadIdx.x >> sm_log_stride) << (sm_log_stride + kStageMerging));
+
+  constexpr int num_main_iters = (kNumStages - kTailStages) / kStageMerging;
+#pragma unroll
+  for (int i = 0; i < num_main_iters; i++) {
+    MultiRadixINTT<word, kPerThreadElems, kStageMerging>(local, tw_idx, w,
+                                                         prime, inv_prime);
+
+    // Store the results in shared memory and synchronize
+    for (int j = 0; j < kPerThreadElems; j++) {
+      temp[sm_idx + (j << sm_log_stride)] = local[j];
+    }
+    __syncthreads();
+
+    // Adjust indices and strides for the next iteration
+    if (i == num_main_iters - 1) {
+      tw_idx >>= kTailStages;
+      sm_log_stride += kTailStages;
+    } else {
+      tw_idx >>= kStageMerging;
+      sm_log_stride += kStageMerging;
+    }
+
+    // Reload the data from shared memory
+    sm_idx =
+        (threadIdx.x & ((1 << sm_log_stride) - 1)) +
+        ((threadIdx.x >> sm_log_stride) << (sm_log_stride + kStageMerging));
+    for (int j = 0; j < kPerThreadElems; j++) {
+      local[j] = temp[sm_idx + (j << sm_log_stride)];
+    }
+  }
+  MultiRadixINTTLast<word, kPerThreadElems, kTailStages>(local, tw_idx, w,
+                                                         prime, inv_prime);
+
+  int dst_idx = batch_idx + (stage_group_idx << initial_log_stride) +
+                (blockIdx.x << kLogWarpBatching);
+
+  for (int j = 0; j < kPerThreadElems; j++) {
+    elem_func(local[j], local[j], src_const_value, prime, inv_prime);
+    dst_limb[dst_idx + (j << (log_degree - kStageMerging))] = local[j];
+  }
 }
 
 template <typename word, int log_degree,
@@ -373,8 +582,9 @@ __global__ void INTTPhase2Pair(
     int tw_y_extra, int num_q_primes,
     const InputPtrList<word, 1> src_const) {
   make_signed_t<word> *dst = blockIdx.z == 0 ? dst0 : dst1;
-  (void)dst; (void)primes; (void)inv_primes; (void)twiddle_factors;
-  (void)tw_y_extra; (void)num_q_primes; (void)src_const;
+  INTTPhase2Impl<word, log_degree, elem_func>(
+      dst, primes, inv_primes, twiddle_factors, tw_y_extra, num_q_primes,
+      dst, 0, src_const);
 }
 
 template <typename word, int log_degree>
@@ -533,9 +743,11 @@ __global__ void NTTPhase1Pair(
     int tw_y_extra, int num_q_primes, int skip_start, int skip_end,
     const make_signed_t<word> *src0, const make_signed_t<word> *src1,
     const InputPtrList<word, 1> src_const = InputPtrList<word, 1>()) {
-  (void)dst0; (void)dst1; (void)primes; (void)inv_primes;
-  (void)twiddle_factors; (void)tw_y_extra; (void)num_q_primes;
-  (void)skip_start; (void)skip_end; (void)src0; (void)src1; (void)src_const;
+  make_signed_t<word> *dst = blockIdx.z == 0 ? dst0 : dst1;
+  const make_signed_t<word> *src = blockIdx.z == 0 ? src0 : src1;
+  NTTPhase1Body<word, log_degree>(
+      dst, primes, inv_primes, twiddle_factors, tw_y_extra, num_q_primes,
+      skip_start, skip_end, src, 0, src_const);
 }
 
 template <typename word, int log_degree>
@@ -573,16 +785,164 @@ __global__ void NTTPhase2ModUpDigits(
 
 // We can safely assume that skip_start = 0, skip_end = 0, and all extra = 0
 template <typename word, int log_degree>
+__device__ __forceinline__ void NTTPhase2ForModDownImpl(
+    make_signed_t<word> *dst, const word *primes,
+    const make_signed_t<word> *inv_primes, const word *twiddle_factors,
+    const word *twiddle_factors_msb, int src2_start, int src2_end,
+    const make_signed_t<word> *src, const make_signed_t<word> *src2,
+    const word *inv_p_prod, const word *src2_padding = nullptr) {
+  // Shared memory initialization
+  extern __shared__ char shared_mem[];
+  using signed_word = make_signed_t<word>;
+  signed_word *temp = reinterpret_cast<signed_word *>(shared_mem);
+  signed_word *temp_orig = temp;
+
+  // Parameters
+  using Config = NTTLaunchConfig<log_degree, NTTType::NTT, Phase::Phase2>;
+  constexpr int kNumStages = Config::RadixStages();
+  constexpr int kStageMerging = Config::StageMerging();
+  constexpr int kPerThreadElems = 1 << kStageMerging;
+  constexpr int kTailStages = (kNumStages - 1) % kStageMerging + 1;
+  constexpr int kLsbSize = Config::LsbSize();
+  constexpr int kMsbSize = (1 << log_degree) / kLsbSize;
+  constexpr int kOFTwiddle = Config::OFTwiddle();
+  constexpr int kLogWarpBatching = Config::LogWarpBatching();
+  int row_idx = threadIdx.x >> (kNumStages - kStageMerging);
+  int batch_idx = threadIdx.x & ((1 << (kNumStages - kStageMerging)) - 1);
+  temp += row_idx << kNumStages;
+
+  // Indexing preparation
+  int y_idx = blockIdx.y;
+  word prime = basic::StreamingLoadConst(primes + y_idx);
+  signed_word inv_prime = basic::StreamingLoadConst(inv_primes + y_idx);
+  int tw_y_idx = y_idx;
+  const signed_word *src_limb = src + (y_idx << log_degree);
+  signed_word *dst_limb = dst + (y_idx << log_degree);
+  const word *w = twiddle_factors + (tw_y_idx << log_degree);
+  const word *w_msb = twiddle_factors_msb + (tw_y_idx * kMsbSize);
+
+  // Load first input
+  signed_word local[kPerThreadElems];
+  int log_stride = kNumStages - kStageMerging;
+  const signed_word *load_ptr =
+      src_limb + batch_idx + (blockIdx.x << (kNumStages + kLogWarpBatching)) +
+      (row_idx << kNumStages);
+  for (int i = 0; i < kPerThreadElems; i++) {
+    local[i] = basic::StreamingLoad(load_ptr + (i << log_stride));
+  }
+
+  int x_idx = blockIdx.x * blockDim.x + threadIdx.x;
+  int final_tw_idx = (1 << (log_degree - kStageMerging)) + x_idx;
+  int tw_idx = final_tw_idx >> (kNumStages - kStageMerging);
+  int sm_log_stride = log_stride;
+
+  // First stage
+  MultiRadixNTTFirst<word, kPerThreadElems, kTailStages>(local, tw_idx, w,
+                                                         prime, inv_prime);
+  for (int j = 0; j < kPerThreadElems; j++) {
+    temp[batch_idx + (j << sm_log_stride)] = local[j];
+  }
+  __syncthreads();
+  sm_log_stride -= kTailStages;
+
+  // Subsequent stages
+  constexpr int num_main_iters = (kNumStages - kTailStages) / kStageMerging;
+#pragma unroll
+  for (int i = num_main_iters - 1; i >= 0; i--) {
+    int sm_idx =
+        ((batch_idx >> sm_log_stride) << (sm_log_stride + kStageMerging)) +
+        (batch_idx & ((1 << sm_log_stride) - 1));
+    for (int j = 0; j < kPerThreadElems; j++) {
+      local[j] = temp[sm_idx + (j << sm_log_stride)];
+    }
+
+    int tw_idx = final_tw_idx >> (kStageMerging * i);
+    if (i == 0) {
+      if constexpr (kOFTwiddle) {
+        MultiRadixNTT_OT<word, kPerThreadElems, kStageMerging, kLsbSize>(
+            local, tw_idx, w, w_msb, prime, inv_prime);
+      } else {
+        MultiRadixNTT<word, kPerThreadElems, kStageMerging>(local, tw_idx, w,
+                                                            prime, inv_prime);
+      }
+    } else {
+      if constexpr (kOFTwiddle && !kExtendedOT) {
+        MultiRadixNTT_OT<word, kPerThreadElems, kStageMerging, kLsbSize>(
+            local, tw_idx, w, w_msb, prime, inv_prime);
+      } else {
+        MultiRadixNTT<word, kPerThreadElems, kStageMerging>(local, tw_idx, w,
+                                                            prime, inv_prime);
+      }
+    }
+    if (i == 0) break;
+    for (int j = 0; j < kPerThreadElems; j++) {
+      temp[sm_idx + (j << sm_log_stride)] = local[j];
+    }
+    __syncthreads();
+    sm_log_stride -= kStageMerging;
+  }
+
+  // Lazy normalization
+  for (int i = 0; i < kPerThreadElems; i++) {
+    if (local[i] < 0) {
+      local[i] += prime;
+    }
+  }
+
+  // SSA steps
+  basic::VectorizedMove<signed_word, kPerThreadElems>(
+      temp + batch_idx * kPerThreadElems, local);
+  __syncthreads();
+
+  int src2_y_index = y_idx - src2_start;
+  int offset = (src2_y_index << log_degree) +
+               (blockIdx.x << (kNumStages + kLogWarpBatching));
+  const signed_word *src2_pos = src2 + offset;
+  signed_word inv_p_prod_val = basic::StreamingLoadConst(inv_p_prod + y_idx);
+  signed_word *dst_pos =
+      dst_limb + (blockIdx.x << (kNumStages + kLogWarpBatching));
+
+  signed_word src2_padding_val = 0;
+  bool src2_exists = (src2_y_index >= 0 && y_idx < src2_end);
+  if (src2_padding != nullptr && src2_exists) {
+    src2_padding_val = basic::StreamingLoadConst(src2_padding + src2_y_index);
+  }
+
+  for (int i = threadIdx.x; i < blockDim.x * kPerThreadElems; i += blockDim.x) {
+    signed_word res = 0;
+    if (src2_exists) {
+      res = src2_pos[i];
+      if (src2_padding != nullptr) {
+        res = basic::detail::__mult_montgomery_lazy<word>(res, src2_padding_val,
+                                                          prime, inv_prime);
+        if (res < 0) {
+          res += prime;
+        }
+      }
+    }
+    res -= temp_orig[i];
+    res = basic::detail::__mult_montgomery_lazy<word>(res, inv_p_prod_val,
+                                                      prime, inv_prime);
+    if (res < 0) {
+      res += prime;
+    }
+    dst_pos[i] = res;
+  }
+}
+
+
+template <typename word, int log_degree>
 __global__ void NTTPhase2ForModDownPair(
     make_signed_t<word> *dst0, make_signed_t<word> *dst1, const word *primes,
     const make_signed_t<word> *inv_primes, const word *twiddle_factors,
     const word *twiddle_factors_msb, int src2_start, int src2_end,
     const make_signed_t<word> *src2_0, const make_signed_t<word> *src2_1,
     const word *inv_p_prod, const word *src2_padding = nullptr) {
-  (void)dst0; (void)dst1; (void)primes; (void)inv_primes;
-  (void)twiddle_factors; (void)twiddle_factors_msb; (void)src2_start;
-  (void)src2_end; (void)src2_0; (void)src2_1; (void)inv_p_prod;
-  (void)src2_padding;
+  make_signed_t<word> *dst = blockIdx.z == 0 ? dst0 : dst1;
+  const make_signed_t<word> *src2 = blockIdx.z == 0 ? src2_0 : src2_1;
+  NTTPhase2ForModDownImpl<word, log_degree>(
+      dst, primes, inv_primes, twiddle_factors, twiddle_factors_msb,
+      src2_start, src2_end, dst, src2, inv_p_prod, src2_padding);
 }
 
 template <typename word, int log_degree>

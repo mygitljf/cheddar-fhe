@@ -3,8 +3,7 @@
 // Launch geometry for the radix-2 NTT kernels.  The degree-2^16 settings are
 // deliberately compile-time knobs so benchmark builds can sweep them without
 // changing the kernel implementation.
-#if defined(CHEDDAR_NTT_ARCH_SM89) || \
-    (defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890)
+#if defined(CHEDDAR_NTT_ARCH_SM89)
 #define CHEDDAR_NTT_DEFAULT_FWD_P1_MERGE 4
 #define CHEDDAR_NTT_DEFAULT_FWD_P2_MERGE 3
 #define CHEDDAR_NTT_DEFAULT_INV_P1_MERGE 3
