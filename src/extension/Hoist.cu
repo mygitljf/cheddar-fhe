@@ -269,6 +269,16 @@ void HoistHandler<word>::BuildCompactPlaintexts() {
   if (compact_degree_ < 4) return;
   const char *drop = std::getenv("CHEDDAR_COMPACT_PTXT_DROP_DENSE");
   compact_drop_dense_ = !(drop && std::atoi(drop) == 0);
+  // Only drop dense plaintexts for handlers guaranteed to execute through the
+  // inline compact GSFusedPAccum path; non-fused single-step sparse FFT phases
+  // (bs=={0} or gs=={0}) and >16-step handlers read pt.mx_ directly.
+  const bool uses_inline_compact =
+      kOptimizeAutomorphism && kFuseGSPAccum &&
+      !(bs_indices_.size() == 1 && *bs_indices_.begin() == 0) &&
+      !(gs_indices_.size() == 1 && gs_indices_.at(0) == 0) &&
+      bs_indices_.size() <= 16 && gs_indices_.size() <= 16 &&
+      bs_indices_.size() <= (1u << max_log_bs_);
+  if (!uses_inline_compact) return;
   for (auto &[gs, by_bs] : hoist_pt_map_) {
     for (auto &[bs, pt] : by_bs) {
       HostVector<word> host;
