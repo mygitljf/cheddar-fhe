@@ -41,6 +41,31 @@ __global__ void CopyModUpQ(word *const *dst, const word *src, int beta,
         src[segment_start * degree + element];
 }
 
+template <typename word, int kMaxBatch = 8>
+struct CopyModUpQDesc {
+  word *dst[kMaxBatch]{};
+};
+
+template <typename word, int kMaxBatch>
+__global__ void CopyModUpQCompact(CopyModUpQDesc<word, kMaxBatch> desc,
+                                  const word *src, int beta, int num_aux,
+                                  int num_q_primes, int prime_offset,
+                                  int degree) {
+  const int dst_index = blockIdx.y;
+  if (dst_index >= beta) return;
+  const int absolute_start = dst_index * num_aux;
+  const int absolute_end = min(absolute_start + num_aux,
+                               prime_offset + num_q_primes);
+  const int segment_start = max(absolute_start - prime_offset, 0);
+  const int segment_end = absolute_end - prime_offset;
+  if (segment_end <= segment_start) return;
+  const int element = blockIdx.x * blockDim.x + threadIdx.x;
+  const int elements = (segment_end - segment_start) * degree;
+  if (element < elements)
+    desc.dst[dst_index][segment_start * degree + element] =
+        src[segment_start * degree + element];
+}
+
 template <typename word>
 __global__ void ModSwitchMatrixMult(word *dst, const word *primes,
                                     const make_signed_t<word> *inv_primes,
@@ -470,7 +495,8 @@ void ModSwitchHandler<word>::ModUp(std::vector<DvView<word>> &dst,
   int padded_num_q_primes = num_q_primes + prime_offset;
   // Do some checks and pack destination pointers for one copy launch.  The
   // old implementation issued one cudaMemcpyAsync per auxiliary limb.
-  HostVector<word *> host_copy_ptrs(beta_, nullptr);
+  word *compact_dst_ptrs[8]{};
+  HostVector<word *> host_copy_ptrs(beta_ > 8 ? beta_ : 0, nullptr);
   for (int i = 0; i < beta_; i++) {
     // absolute index
     int prime_index_start = i * num_aux_;
@@ -487,17 +513,28 @@ void ModSwitchHandler<word>::ModUp(std::vector<DvView<word>> &dst,
     AssertTrue(dst_i.QSize() == num_q_primes * degree,
                "ModUp dst q size mismatch");
 
-    host_copy_ptrs[i] = dst_i.data();
+    if (beta_ <= 8)
+      compact_dst_ptrs[i] = dst_i.data();
+    else
+      host_copy_ptrs[i] = dst_i.data();
   }
 
-  mod_up_dst_ptrs_.resize(beta_);
-  CopyHostToDevice(mod_up_dst_ptrs_, host_copy_ptrs);
   const int max_segment_elements = num_aux_ * degree;
   const int copy_blocks = DivCeil(max_segment_elements, block_dim_);
-  kernel::CopyModUpQ<word><<<dim3(copy_blocks, beta_, 1),
-                             block_dim_>>>(mod_up_dst_ptrs_.data(), src.data(),
-                                           beta_, num_aux_, num_q_primes,
-                                           prime_offset, degree);
+  if (beta_ <= 8) {
+    kernel::CopyModUpQDesc<word, 8> desc;
+    for (int i = 0; i < beta_; ++i) desc.dst[i] = compact_dst_ptrs[i];
+    kernel::CopyModUpQCompact<word, 8><<<dim3(copy_blocks, beta_, 1),
+                                         block_dim_>>>(
+        desc, src.data(), beta_, num_aux_, num_q_primes, prime_offset, degree);
+  } else {
+    mod_up_dst_ptrs_.resize(beta_);
+    CopyHostToDevice(mod_up_dst_ptrs_, host_copy_ptrs);
+    kernel::CopyModUpQ<word><<<dim3(copy_blocks, beta_, 1),
+                               block_dim_>>>(mod_up_dst_ptrs_.data(), src.data(),
+                                             beta_, num_aux_, num_q_primes,
+                                             prime_offset, degree);
+  }
 
   np.num_aux_ = num_aux_;
   const word *primes = param_.GetPrimesPtr(np);
