@@ -332,16 +332,20 @@ void BootContext<word>::Boot(Ct &res, const Ct &input,
   // 3. Extract real/imag part and perform EvalMod
   main_ct.SetScale(eval_mod_->start_scale_);
   if (full_slot) {
+    const bool remove_imaginary =
+        boot_variant_.at(num_slots) == BootVariant::kImaginaryRemoving;
     Ct ct_conj;
     this->HConj(ct_conj, main_ct, evk_map.GetConjugationKey());
-    // Perform eval mod on real and imag part separately
     this->Add(res, main_ct, ct_conj);
-    this->Sub(ct_conj, ct_conj, main_ct);
-    this->MultImaginaryUnit(ct_conj, ct_conj);
     EvaluateMod(res, res, evk_map.GetMultiplicationKey());
-    EvaluateMod(ct_conj, ct_conj, evk_map.GetMultiplicationKey());
-    this->MultImaginaryUnit(ct_conj, ct_conj);
-    this->Add(res, res, ct_conj);
+    if (!remove_imaginary) {
+      // Preserve the complex boot path when both slot components are needed.
+      this->Sub(ct_conj, ct_conj, main_ct);
+      this->MultImaginaryUnit(ct_conj, ct_conj);
+      EvaluateMod(ct_conj, ct_conj, evk_map.GetMultiplicationKey());
+      this->MultImaginaryUnit(ct_conj, ct_conj);
+      this->Add(res, res, ct_conj);
+    }
   } else {
     // Can merge real and imag part using extra slots
     this->HConjAdd(res, main_ct, main_ct, evk_map.GetConjugationKey());
@@ -459,15 +463,19 @@ void BootContext<word>::BootFromCoeffDomain(
 
   main_ct.SetScale(eval_mod_->start_scale_);
   if (full_slot) {
+    const bool remove_imaginary =
+        boot_variant_.at(num_slots) == BootVariant::kImaginaryRemoving;
     Ct ct_conj;
     this->HConj(ct_conj, main_ct, evk_map.GetConjugationKey());
     this->Add(res, main_ct, ct_conj);
-    this->Sub(ct_conj, ct_conj, main_ct);
-    this->MultImaginaryUnit(ct_conj, ct_conj);
     EvaluateMod(res, res, evk_map.GetMultiplicationKey());
-    EvaluateMod(ct_conj, ct_conj, evk_map.GetMultiplicationKey());
-    this->MultImaginaryUnit(ct_conj, ct_conj);
-    this->Add(res, res, ct_conj);
+    if (!remove_imaginary) {
+      this->Sub(ct_conj, ct_conj, main_ct);
+      this->MultImaginaryUnit(ct_conj, ct_conj);
+      EvaluateMod(ct_conj, ct_conj, evk_map.GetMultiplicationKey());
+      this->MultImaginaryUnit(ct_conj, ct_conj);
+      this->Add(res, res, ct_conj);
+    }
   } else {
     this->HConjAdd(res, main_ct, main_ct, evk_map.GetConjugationKey());
     EvaluateMod(res, res, evk_map.GetMultiplicationKey());

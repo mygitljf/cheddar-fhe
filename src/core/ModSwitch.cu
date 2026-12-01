@@ -21,6 +21,27 @@ namespace cheddar {
 namespace kernel {
 
 template <typename word>
+__global__ void CopyModUpQ(word *const *dst, const word *src, int beta,
+                           int num_aux, int num_q_primes, int prime_offset,
+                           int degree) {
+  const int dst_index = blockIdx.y;
+  if (dst_index >= beta) return;
+
+  const int absolute_start = dst_index * num_aux;
+  const int absolute_end = min(absolute_start + num_aux,
+                               prime_offset + num_q_primes);
+  const int segment_start = max(absolute_start - prime_offset, 0);
+  const int segment_end = absolute_end - prime_offset;
+  if (segment_end <= segment_start) return;
+
+  const int element = blockIdx.x * blockDim.x + threadIdx.x;
+  const int elements = (segment_end - segment_start) * degree;
+  if (element < elements)
+    dst[dst_index][segment_start * degree + element] =
+        src[segment_start * degree + element];
+}
+
+template <typename word>
 __global__ void ModSwitchMatrixMult(word *dst, const word *primes,
                                     const make_signed_t<word> *inv_primes,
                                     const int src_len, const int dst_len,
@@ -447,7 +468,9 @@ void ModSwitchHandler<word>::ModUp(std::vector<DvView<word>> &dst,
                                 mod_up1_.ConstView(0, 0), true);
 
   int padded_num_q_primes = num_q_primes + prime_offset;
-  // Do some checks and copy some values from src to dst
+  // Do some checks and pack destination pointers for one copy launch.  The
+  // old implementation issued one cudaMemcpyAsync per auxiliary limb.
+  HostVector<word *> host_copy_ptrs(beta_, nullptr);
   for (int i = 0; i < beta_; i++) {
     // absolute index
     int prime_index_start = i * num_aux_;
@@ -457,7 +480,6 @@ void ModSwitchHandler<word>::ModUp(std::vector<DvView<word>> &dst,
     // relative index
     prime_index_start = Max(prime_index_start - prime_offset, 0);
     prime_index_end = prime_index_end - prime_offset;
-    int src_len = prime_index_end - prime_index_start;
     DvView<word> &dst_i = dst.at(i);
 
     AssertTrue(dst_i.AuxSize() == num_aux_ * degree,
@@ -465,12 +487,17 @@ void ModSwitchHandler<word>::ModUp(std::vector<DvView<word>> &dst,
     AssertTrue(dst_i.QSize() == num_q_primes * degree,
                "ModUp dst q size mismatch");
 
-    // Copy values from src to dst (asynchronously)
-    cudaMemcpyAsync(dst_i.data() + prime_index_start * degree,
-                    src.data() + prime_index_start * degree,
-                    src_len * degree * sizeof(word), cudaMemcpyDeviceToDevice,
-                    cudaStreamLegacy);
+    host_copy_ptrs[i] = dst_i.data();
   }
+
+  mod_up_dst_ptrs_.resize(beta_);
+  CopyHostToDevice(mod_up_dst_ptrs_, host_copy_ptrs);
+  const int max_segment_elements = num_aux_ * degree;
+  const int copy_blocks = DivCeil(max_segment_elements, block_dim_);
+  kernel::CopyModUpQ<word><<<dim3(copy_blocks, beta_, 1),
+                             block_dim_>>>(mod_up_dst_ptrs_.data(), src.data(),
+                                           beta_, num_aux_, num_q_primes,
+                                           prime_offset, degree);
 
   np.num_aux_ = num_aux_;
   const word *primes = param_.GetPrimesPtr(np);

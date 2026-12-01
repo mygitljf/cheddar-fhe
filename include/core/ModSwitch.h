@@ -76,6 +76,9 @@ class ModSwitchHandler {
   // context. Keep their transient buffers resident between calls.
   mutable Dv src_intt_scratch_;
   mutable Dv src_extend_scratch_;
+  // Destination views are independent allocations.  Keep their device
+  // pointers resident so ModUp can copy all Q segments with one launch.
+  mutable DeviceVector<word *> mod_up_dst_ptrs_;
 
   // heuristic CUDA kernel block number;
   static constexpr int block_dim_ = 256;
