@@ -44,29 +44,40 @@ __global__ void CopyModUpQ(word *const *dst, const word *src, int beta,
         src[segment_start * degree + element];
 }
 
-template <typename word, int kMaxBatch = 8>
-struct CopyModUpQDesc {
-  word *dst[kMaxBatch]{};
-};
-
-template <typename word, int kMaxBatch>
-__global__ void CopyModUpQCompact(CopyModUpQDesc<word, kMaxBatch> desc,
-                                  const word *src, int beta, int num_aux,
-                                  int num_q_primes, int prime_offset,
-                                  int degree) {
+template <typename word>
+__global__ void CopyModUpQCompact8(word *d0, word *d1, word *d2, word *d3,
+                                   word *d4, word *d5, word *d6, word *d7,
+                                   const word *src, int beta, int num_aux,
+                                   int num_q_primes, int prime_offset,
+                                   int degree) {
   const int dst_index = blockIdx.y;
   if (dst_index >= beta) return;
   const int absolute_start = dst_index * num_aux;
-  const int absolute_end = min(absolute_start + num_aux,
-                               prime_offset + num_q_primes);
+  const int absolute_end =
+      min(absolute_start + num_aux, prime_offset + num_q_primes);
   const int segment_start = max(absolute_start - prime_offset, 0);
   const int segment_end = absolute_end - prime_offset;
   if (segment_end <= segment_start) return;
-  const int element = blockIdx.x * blockDim.x + threadIdx.x;
-  const int elements = (segment_end - segment_start) * degree;
-  if (element < elements)
-    desc.dst[dst_index][segment_start * degree + element] =
-        src[segment_start * degree + element];
+  word *dst_ptr = nullptr;
+  switch (dst_index) {
+    case 0: dst_ptr = d0; break;
+    case 1: dst_ptr = d1; break;
+    case 2: dst_ptr = d2; break;
+    case 3: dst_ptr = d3; break;
+    case 4: dst_ptr = d4; break;
+    case 5: dst_ptr = d5; break;
+    case 6: dst_ptr = d6; break;
+    case 7: dst_ptr = d7; break;
+    default: return;
+  }
+  constexpr int kVec = 16 / sizeof(word);
+  const int vec_elem = blockIdx.x * blockDim.x + threadIdx.x;
+  const int vec_total = ((segment_end - segment_start) * degree) / kVec;
+  if (vec_elem < vec_total) {
+    const int base = (segment_start * degree) / kVec + vec_elem;
+    reinterpret_cast<int4 *>(dst_ptr)[base] =
+        reinterpret_cast<const int4 *>(src)[base];
+  }
 }
 
 template <typename word>
@@ -225,6 +236,19 @@ __global__ void ModSwitchMatrixMult(word *dst, const word *primes,
                                     const int skip_start, const int skip_end,
                                     const make_signed_t<word> *src,
                                     const make_signed_t<word> *bconv_table) {
+  ModSwitchMatrixMultImpl<word>(dst, primes, inv_primes, src_len, dst_len,
+                                skip_start, skip_end, src, bconv_table);
+}
+
+template <typename word>
+__global__ void ModSwitchMatrixMultPair(
+    word *dst0, word *dst1, const word *primes,
+    const make_signed_t<word> *inv_primes, const int src_len,
+    const int dst_len, const int skip_start, const int skip_end,
+    const make_signed_t<word> *src0, const make_signed_t<word> *src1,
+    const make_signed_t<word> *bconv_table) {
+  word *dst = (blockIdx.z == 0) ? dst0 : dst1;
+  const make_signed_t<word> *src = (blockIdx.z == 0) ? src0 : src1;
   ModSwitchMatrixMultImpl<word>(dst, primes, inv_primes, src_len, dst_len,
                                 skip_start, skip_end, src, bconv_table);
 }
@@ -550,14 +574,17 @@ void ModSwitchHandler<word>::ModUp(std::vector<DvView<word>> &dst,
   }
 
   const int max_segment_elements = num_aux_ * degree;
-  const int copy_blocks = DivCeil(max_segment_elements, block_dim_);
   if (beta_ <= 8) {
-    kernel::CopyModUpQDesc<word, 8> desc;
-    for (int i = 0; i < beta_; ++i) desc.dst[i] = compact_dst_ptrs[i];
-    kernel::CopyModUpQCompact<word, 8><<<dim3(copy_blocks, beta_, 1),
-                                         block_dim_>>>(
-        desc, src.data(), beta_, num_aux_, num_q_primes, prime_offset, degree);
+    constexpr int kVec = 16 / sizeof(word);
+    const int vec_blocks = DivCeil(max_segment_elements / kVec, block_dim_);
+    kernel::CopyModUpQCompact8<word><<<dim3(vec_blocks, beta_, 1),
+                                       block_dim_>>>(
+        compact_dst_ptrs[0], compact_dst_ptrs[1], compact_dst_ptrs[2],
+        compact_dst_ptrs[3], compact_dst_ptrs[4], compact_dst_ptrs[5],
+        compact_dst_ptrs[6], compact_dst_ptrs[7], src.data(), beta_, num_aux_,
+        num_q_primes, prime_offset, degree);
   } else {
+    const int copy_blocks = DivCeil(max_segment_elements, block_dim_);
     mod_up_dst_ptrs_.resize(beta_);
     CopyHostToDevice(mod_up_dst_ptrs_, host_copy_ptrs);
     kernel::CopyModUpQ<word><<<dim3(copy_blocks, beta_, 1),
@@ -820,14 +847,11 @@ void ModSwitchHandler<word>::ModDownBatchWorker(word *const *dst_ptrs,
                                      np_non_intt, const1, stream);
 
     const dim3 grid(blocks_x, blocks_y, count);
-    if (count <= 8) {
-      kernel::MatrixBatchPtrs<word, 8> batch;
-      for (int i = 0; i < count; ++i) {
-        batch.dst[i] = chunk_dst[i];
-        batch.src[i] = reinterpret_cast<const signed_word *>(scratch_ptrs[i]);
-      }
-      kernel::ModSwitchMatrixMultBatched<word, 8><<<grid, block, shared, stream>>>(
-          batch, primes, inv_primes, src_len, dst_len, 0, 0, bconv_table);
+    if (count == 2) {
+      kernel::ModSwitchMatrixMultPair<word><<<grid, block, shared, stream>>>(
+          chunk_dst[0], chunk_dst[1], primes, inv_primes, src_len, dst_len, 0,
+          0, reinterpret_cast<const signed_word *>(scratch_ptrs[0]),
+          reinterpret_cast<const signed_word *>(scratch_ptrs[1]), bconv_table);
     } else {
       kernel::MatrixBatchPtrs<word, 32> batch;
       for (int i = 0; i < count; ++i) {
