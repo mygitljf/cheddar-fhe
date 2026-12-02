@@ -12,14 +12,18 @@ namespace cheddar {
 
 template <typename word>
 struct ModUpDigitBatch {
-  word *dst[8]{};
-  const make_signed_t<word> *src[8]{};
-  const make_signed_t<word> *bconv[8]{};
-  int skip_start[8]{};
-  int skip_end[8]{};
-  int src_len[8]{};
-  int dst_len[8]{};
-  int num_total_primes[8]{};
+  // A batch contains up to four ciphertexts, each with up to eight digits.
+  // Keep this descriptor by value so the matrix and NTT phases can consume
+  // one launch without a host-side pointer-table allocation.
+  static constexpr int kMaxDigits = 32;
+  word *dst[kMaxDigits]{};
+  const make_signed_t<word> *src[kMaxDigits]{};
+  const make_signed_t<word> *bconv[kMaxDigits]{};
+  int skip_start[kMaxDigits]{};
+  int skip_end[kMaxDigits]{};
+  int src_len[kMaxDigits]{};
+  int dst_len[kMaxDigits]{};
+  int num_total_primes[kMaxDigits]{};
   int count = 0;
 };
 

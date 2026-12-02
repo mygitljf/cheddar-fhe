@@ -793,7 +793,7 @@ void ModSwitchHandler<word>::ModUpWorker(
     AssertTrue(dst_i.QSize() == num_q_primes * degree, "ModUp dst q size mismatch");
     const int src_len = prime_index_end - prime_index_start;
     const int dst_len = num_q_primes - src_len + num_aux_;
-    if (batch.count < 8) {
+    if (batch.count < ModUpDigitBatch<word>::kMaxDigits) {
       const int d = batch.count++;
       batch.dst[d] = dst_i.data();
       batch.src[d] = reinterpret_cast<const signed_word *>(

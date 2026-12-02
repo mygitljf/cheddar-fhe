@@ -52,6 +52,178 @@ struct MultKeyStoredDigit {
   int orig_end;
 };
 
+// All addresses needed by a shared-EVK batch are passed in the CUDA argument
+// block.  Keeping the descriptor trivially copyable is important here.  The
+// launch path must not construct a temporary device-side pointer table.
+template <typename word, int kBatch>
+struct MultKeyStoredBatchParams {
+  word *dst_b[kBatch]{};
+  word *dst_a[kBatch]{};
+  const word *add_bx[kBatch]{};
+  const word *add_ax[kBatch]{};
+  const word *p_prod = nullptr;
+  const word *orig_ptr[kBatch][5]{};
+  int orig_start[kBatch][5]{};
+  int orig_end[kBatch][5]{};
+  const word *modup[kBatch][5]{};
+  int modup_extra[kBatch][5]{};
+  MultKeyStoredDigit<word> digits[5]{};
+  int num_digits = 0;
+  uint32_t inv_galois_factor = 1;
+};
+
+template <typename word, int kBatch, bool has_rx, bool do_permute,
+          bool add_orig>
+__global__ void MultKeyFusedStoredBatchKernel(
+    MultKeyStoredBatchParams<word, kBatch> params, const word *primes,
+    const make_signed_t<word> *inv_primes, int num_q_primes) {
+  using signed_word = make_signed_t<word>;
+  const int log_degree = cm_log_degree();
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  const int prime_index = i >> log_degree;
+  const word prime = basic::StreamingLoadConst(primes + prime_index);
+  const signed_word inv_prime =
+      basic::StreamingLoadConst(inv_primes + prime_index);
+  const bool aux_part = prime_index >= num_q_primes;
+  word result_b[kBatch] = {};
+  word result_a[kBatch] = {};
+
+#pragma unroll
+  for (int d = 0; d < 5; ++d) {
+    if (d >= params.num_digits) break;
+    const auto digit = params.digits[d];
+    const int key_idx = aux_part ? i + digit.key_extra : i;
+    const word kb = basic::StreamingLoad(digit.bx + key_idx);
+    const word ka = basic::StreamingLoad(digit.ax + key_idx);
+#pragma unroll
+    for (int b = 0; b < kBatch; ++b) {
+      int mod_idx = aux_part ? i + params.modup_extra[b][d] : i;
+      const word *m_ptr = params.modup[b][d];
+      if (params.orig_ptr[b][d] != nullptr &&
+          prime_index >= params.orig_start[b][d] &&
+          prime_index < params.orig_end[b][d]) {
+        m_ptr = params.orig_ptr[b][d];
+        mod_idx = i;
+      }
+      const word m = basic::StreamingLoad(m_ptr + mod_idx);
+      result_b[b] = basic::Add(
+          result_b[b], basic::MultMontgomery(m, kb, prime, inv_prime), prime);
+      result_a[b] = basic::Add(
+          result_a[b], basic::MultMontgomery(m, ka, prime, inv_prime), prime);
+    }
+  }
+
+  if constexpr (add_orig) {
+    if (!aux_part && params.p_prod != nullptr) {
+      const word pp = basic::StreamingLoadConst(params.p_prod + prime_index);
+#pragma unroll
+      for (int b = 0; b < kBatch; ++b) {
+        if (params.add_bx[b] != nullptr) {
+          const word ob = basic::StreamingLoad(params.add_bx[b] + i);
+          result_b[b] = basic::Add(result_b[b],
+              basic::MultMontgomery(ob, pp, prime, inv_prime), prime);
+        }
+        if constexpr (has_rx) {
+          if (params.add_ax[b] != nullptr) {
+            const word oa = basic::StreamingLoad(params.add_ax[b] + i);
+            result_a[b] = basic::Add(result_a[b],
+                basic::MultMontgomery(oa, pp, prime, inv_prime), prime);
+          }
+        }
+      }
+    }
+  }
+
+  int dst_idx = i;
+  if constexpr (do_permute) {
+    const int degree = 1 << log_degree;
+    const uint32_t x_idx = static_cast<uint32_t>(i & (degree - 1));
+    const uint32_t x_rev = basic::BitReverse(x_idx, log_degree + 1) + 1;
+    const uint32_t dst_x = basic::BitReverse(
+        x_rev * params.inv_galois_factor - 1, log_degree + 1);
+    dst_idx = (prime_index << log_degree) + static_cast<int>(dst_x);
+  }
+#pragma unroll
+  for (int b = 0; b < kBatch; ++b) {
+    params.dst_b[b][dst_idx] = result_b[b];
+    params.dst_a[b][dst_idx] = result_a[b];
+  }
+}
+
+template <typename word, int kBatch, bool use_original_slices, bool has_rx,
+          bool do_permute>
+__global__ void PAccumSeededBatchKernel(
+    MultKeyStoredBatchParams<word, kBatch> params,
+    const uint32_t (*seeds)[8], const int *digits, const word *primes,
+    const make_signed_t<word> *inv_primes, int num_q_primes, int degree,
+    int total_primes, int front_offset) {
+  const size_t t = blockIdx.x * blockDim.x + threadIdx.x;
+  const size_t i = (t / 32) * 256 + (t % 32);
+  if (i >= size_t(total_primes) * degree) return;
+  const int prime_index = static_cast<int>(i / degree);
+  const word q = basic::StreamingLoadConst(primes + prime_index);
+  const auto qi = basic::StreamingLoadConst(inv_primes + prime_index);
+  const bool aux_part = prime_index >= num_q_primes;
+  word rb[kBatch] = {};
+  word ra[kBatch] = {};
+#pragma unroll
+  for (int d = 0; d < 5; ++d) {
+    if (d >= params.num_digits) break;
+    const auto digit = params.digits[d];
+    const size_t key_i = i + (aux_part ? digit.key_extra : 0);
+    const size_t mod_i = i + (aux_part ? params.modup_extra[0][d] : 0);
+    uint32_t random[8];
+    seeded::Random8(random, seeds[d], static_cast<uint32_t>(
+        ((key_i + size_t(front_offset)) / 256) * 32 +
+        (key_i + size_t(front_offset)) % 32),
+        static_cast<uint32_t>(digits[d]), q);
+#pragma unroll
+    for (int b = 0; b < kBatch; ++b) {
+      const word *m_ptr = params.modup[b][d];
+      size_t digit_i = mod_i;
+      if constexpr (use_original_slices) {
+        if (params.orig_ptr[b][d] != nullptr &&
+            prime_index >= params.orig_start[b][d] &&
+            prime_index < params.orig_end[b][d]) {
+          m_ptr = params.orig_ptr[b][d];
+          digit_i = i;
+        }
+      }
+      const word m = basic::StreamingLoad(m_ptr + digit_i);
+      const word bx = basic::StreamingLoad(digit.bx + key_i);
+      rb[b] = basic::Add(rb[b], basic::MultMontgomery(m, bx, q, qi), q);
+      ra[b] = basic::Add(ra[b], basic::MultMontgomery(
+          m, static_cast<word>(random[(b + d) & 7]), q, qi), q);
+    }
+  }
+  const bool add_orig = (prime_index < num_q_primes) && params.p_prod != nullptr;
+  const word pp = add_orig ? basic::StreamingLoadConst(
+      params.p_prod + prime_index) : 0;
+#pragma unroll
+  for (int b = 0; b < kBatch; ++b) {
+    if (add_orig && params.add_bx[b] != nullptr) {
+      const word ob = basic::StreamingLoad(params.add_bx[b] + i);
+      rb[b] = basic::Add(rb[b], basic::MultMontgomery(ob, pp, q, qi), q);
+    }
+    if constexpr (has_rx) {
+      if (add_orig && params.add_ax[b] != nullptr) {
+        const word oa = basic::StreamingLoad(params.add_ax[b] + i);
+        ra[b] = basic::Add(ra[b], basic::MultMontgomery(oa, pp, q, qi), q);
+      }
+    }
+    int dst_idx = static_cast<int>(i);
+    if constexpr (do_permute) {
+      const int log_degree = cm_log_degree();
+      const uint32_t x = static_cast<uint32_t>(i & (degree - 1));
+      const uint32_t xr = basic::BitReverse(x, log_degree + 1) + 1;
+      dst_idx = (prime_index << log_degree) + static_cast<int>(basic::BitReverse(
+          xr * params.inv_galois_factor - 1, log_degree + 1));
+    }
+    params.dst_b[b][dst_idx] = rb[b];
+    params.dst_a[b][dst_idx] = ra[b];
+  }
+}
+
 template <typename word, bool has_rx, bool do_permute, typename... Digits>
 __global__ void MultKeyFusedStoredKernel(
     word *dst_b, word *dst_a, const word *primes,
@@ -1901,40 +2073,24 @@ void ElementWiseHandler<word>::MultKeyFusedStored(
     const word *primes = param_.GetPrimesPtr(np);
     const auto *inv_primes = param_.GetInvPrimesPtr(np);
     const int nq = np.GetNumQ();
-    switch (num_accum) {
-      case 1:
-        kernel::MultKeyFusedStoredKernel<word, kRx, kPerm>
-            <<<grid_dim, kernel_block_dim_>>>(
-                dst[0].data(), dst[1].data(), primes, inv_primes, nq, p_prod,
-                orig_bx, orig_ax, inv_gf, d[0]);
-        break;
-      case 2:
-        kernel::MultKeyFusedStoredKernel<word, kRx, kPerm>
-            <<<grid_dim, kernel_block_dim_>>>(
-                dst[0].data(), dst[1].data(), primes, inv_primes, nq, p_prod,
-                orig_bx, orig_ax, inv_gf, d[0], d[1]);
-        break;
-      case 3:
-        kernel::MultKeyFusedStoredKernel<word, kRx, kPerm>
-            <<<grid_dim, kernel_block_dim_>>>(
-                dst[0].data(), dst[1].data(), primes, inv_primes, nq, p_prod,
-                orig_bx, orig_ax, inv_gf, d[0], d[1], d[2]);
-        break;
-      case 4:
-        kernel::MultKeyFusedStoredKernel<word, kRx, kPerm>
-            <<<grid_dim, kernel_block_dim_>>>(
-                dst[0].data(), dst[1].data(), primes, inv_primes, nq, p_prod,
-                orig_bx, orig_ax, inv_gf, d[0], d[1], d[2], d[3]);
-        break;
-      case 5:
-        kernel::MultKeyFusedStoredKernel<word, kRx, kPerm>
-            <<<grid_dim, kernel_block_dim_>>>(
-                dst[0].data(), dst[1].data(), primes, inv_primes, nq, p_prod,
-                orig_bx, orig_ax, inv_gf, d[0], d[1], d[2], d[3], d[4]);
-        break;
-      default:
-        Fail("MultKeyFusedStored: unsupported num_accum");
+    kernel::MultKeyStoredBatchParams<word, 1> params{};
+    params.dst_b[0] = dst[0].data();
+    params.dst_a[0] = dst[1].data();
+    params.add_bx[0] = orig_bx;
+    params.add_ax[0] = orig_ax;
+    params.p_prod = p_prod;
+    params.num_digits = num_accum;
+    params.inv_galois_factor = inv_gf;
+    for (int i = 0; i < num_accum; ++i) {
+      params.digits[i] = d[i];
+      params.modup[0][i] = d[i].modup;
+      params.modup_extra[0][i] = d[i].modup_extra;
+      params.orig_ptr[0][i] = d[i].orig_ptr;
+      params.orig_start[0][i] = d[i].orig_start;
+      params.orig_end[0][i] = d[i].orig_end;
     }
+    kernel::MultKeyFusedStoredBatchKernel<word, 1, kRx, kPerm, true>
+        <<<grid_dim, kernel_block_dim_>>>(params, primes, inv_primes, nq);
   };
   if (has_rx) {
     if (do_perm) dispatch_digits(std::true_type{}, std::true_type{});
@@ -1944,6 +2100,20 @@ void ElementWiseHandler<word>::MultKeyFusedStored(
     else dispatch_digits(std::false_type{}, std::false_type{});
   }
 }
+
+// Keep the supported chunk widths in the fatbin even when a particular
+// application run only exercises a single ciphertext.  The explicit
+// instantiations are deliberately limited to two lanes because that is the
+// largest width that remains register-resident on sm_80 for every flag
+// combination.
+template __global__ void kernel::MultKeyFusedStoredBatchKernel<uint32_t, 2, false, false, true>(
+    kernel::MultKeyStoredBatchParams<uint32_t, 2>, const uint32_t*, const int32_t*, int);
+template __global__ void kernel::MultKeyFusedStoredBatchKernel<uint32_t, 2, false, true, true>(
+    kernel::MultKeyStoredBatchParams<uint32_t, 2>, const uint32_t*, const int32_t*, int);
+template __global__ void kernel::MultKeyFusedStoredBatchKernel<uint32_t, 2, true, false, true>(
+    kernel::MultKeyStoredBatchParams<uint32_t, 2>, const uint32_t*, const int32_t*, int);
+template __global__ void kernel::MultKeyFusedStoredBatchKernel<uint32_t, 2, true, true, true>(
+    kernel::MultKeyStoredBatchParams<uint32_t, 2>, const uint32_t*, const int32_t*, int);
 
 template <typename word>
 template <bool const_accum>

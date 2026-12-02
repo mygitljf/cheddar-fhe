@@ -464,10 +464,11 @@ __global__ void INTTPhase2(
 
 template <typename signed_word>
 struct ModUpNTTBatch {
-  signed_word *dst[8];
-  int skip_start[8];
-  int skip_end[8];
-  int dst_len[8];
+  static constexpr int kMaxDigits = 32;
+  signed_word *dst[kMaxDigits];
+  int skip_start[kMaxDigits];
+  int skip_end[kMaxDigits];
+  int dst_len[kMaxDigits];
   int count = 0;
 };
 
@@ -1388,7 +1389,8 @@ void NTTHandler<word>::NTTForModUpDigits(const ModUpDigitBatch<word> &batch,
                                          const NPInfo &np,
                                          cudaStream_t stream) const {
   if (batch.count <= 0) return;
-  AssertTrue(batch.count <= 8, "NTTForModUpDigits: batch count > 8");
+  AssertTrue(batch.count <= ModUpDigitBatch<word>::kMaxDigits,
+             "NTTForModUpDigits: batch count exceeds descriptor capacity");
   using signed_word = make_signed_t<word>;
   const int log_degree = param_.log_degree_;
   const int num_q_primes = np.GetNumQ();
