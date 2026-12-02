@@ -6,6 +6,26 @@
 
 namespace cheddar {
 
+namespace {
+
+template <typename word>
+bool BatchCompatible(const Ciphertext<word> &first,
+                     const Ciphertext<word> &candidate) {
+  return first.GetNP() == candidate.GetNP() &&
+         first.GetNumSlots() == candidate.GetNumSlots() &&
+         first.HasRx() == candidate.HasRx() &&
+         first.GetScale() == candidate.GetScale();
+}
+
+template <typename word>
+bool BatchCompatible(const Ciphertext<word> &first,
+                     const Ciphertext<word> &lhs,
+                     const Ciphertext<word> &rhs) {
+  return BatchCompatible(first, lhs) && BatchCompatible(first, rhs);
+}
+
+}  // namespace
+
 template <typename word>
 void Context<word>::MatchResultWith(Ct &res, const Ct &a) const {
   // The ordering is important here.
@@ -620,11 +640,57 @@ void Context<word>::MultKeyBatch(std::vector<Ct *> &res,
                                  const Evk &key, int permute_amount) const {
   AssertTrue(res.size() == cts.size(),
              "MultKeyBatch: result/input size mismatch");
+  if (cts.empty()) return;
   for (size_t i = 0; i < cts.size(); ++i) {
     AssertTrue(res[i] != nullptr && cts[i] != nullptr,
                "MultKeyBatch: null ciphertext");
-    MultKey(*res[i], *cts[i], key, permute_amount);
   }
+  if (cts.size() == 1) {
+    MultKey(*res[0], *cts[0], key, permute_amount);
+    return;
+  }
+  for (size_t i = 1; i < cts.size(); ++i) {
+    if (!BatchCompatible(*cts[0], *cts[i])) {
+      for (size_t j = 0; j < cts.size(); ++j)
+        MultKey(*res[j], *cts[j], key, permute_amount);
+      return;
+    }
+  }
+
+  std::vector<Ct> accum;
+  accum.reserve(cts.size());
+  for (const Ct *ct : cts) {
+    accum.emplace_back();
+    MultKeyNoModDown(accum.back(), *ct, key, permute_amount);
+  }
+
+  const NPInfo np = cts[0]->GetNP();
+  int level = param_.NPToLevel(np);
+  AdjustLevelForMultKey(level, np.GetNumQ(), key.GetNP().num_aux_);
+  const auto &switcher = level == -1 ? GetDtSModSwitchHandler()
+                                     : mod_switch_handlers_.at(level);
+  std::vector<DvView<word>> views;
+  std::vector<word *> dst;
+  std::vector<const word *> src;
+  views.reserve(2 * cts.size());
+  dst.reserve(2 * cts.size());
+  src.reserve(2 * cts.size());
+  for (size_t i = 0; i < cts.size(); ++i) {
+    res[i]->RemoveRx();
+    res[i]->ModifyNP(np);
+    res[i]->SetScale(cts[i]->GetScale());
+    res[i]->SetNumSlots(cts[i]->GetNumSlots());
+    auto bx = res[i]->BxView();
+    auto ax = res[i]->AxView();
+    views.push_back(bx);
+    views.push_back(ax);
+    dst.push_back(bx.data());
+    dst.push_back(ax.data());
+    src.push_back(accum[i].BxConstView().data());
+    src.push_back(accum[i].AxConstView().data());
+  }
+  switcher.ModDownBatch(views.data(), dst.data(), src.data(),
+                        static_cast<int>(dst.size()), accum[0].GetNP());
 }
 
 template <typename word>
@@ -873,8 +939,51 @@ void Context<word>::RelinearizeRescaleBatch(
   for (size_t i = 0; i < cts.size(); ++i) {
     AssertTrue(res[i] != nullptr && cts[i] != nullptr,
                "RelinearizeRescaleBatch: null ciphertext");
-    RelinearizeRescale(*res[i], *cts[i], key);
   }
+  if (cts.size() == 1) {
+    RelinearizeRescale(*res[0], *cts[0], key);
+    return;
+  }
+  for (size_t i = 1; i < cts.size(); ++i) {
+    if (!BatchCompatible(*cts[0], *cts[i]) || !cts[i]->HasRx()) {
+      for (size_t j = 0; j < cts.size(); ++j)
+        RelinearizeRescale(*res[j], *cts[j], key);
+      return;
+    }
+  }
+  std::vector<Ct> accum;
+  accum.reserve(cts.size());
+  for (const Ct *ct : cts) {
+    accum.emplace_back();
+    MultKeyNoModDown(accum.back(), *ct, key);
+  }
+  const int level = param_.NPToLevel(cts[0]->GetNP());
+  const NPInfo dst_np = param_.LevelToNP(level - 1);
+  const auto &switcher = mod_switch_handlers_.at(level);
+  std::vector<DvView<word>> views;
+  std::vector<word *> dst;
+  std::vector<const word *> src;
+  views.reserve(2 * cts.size());
+  dst.reserve(2 * cts.size());
+  src.reserve(2 * cts.size());
+  for (size_t i = 0; i < cts.size(); ++i) {
+    res[i]->RemoveRx();
+    res[i]->ModifyNP(dst_np);
+    res[i]->SetScale(cts[i]->GetScale() /
+                     param_.GetRescalePrimeProd(level));
+    res[i]->SetNumSlots(cts[i]->GetNumSlots());
+    auto bx = res[i]->BxView();
+    auto ax = res[i]->AxView();
+    views.push_back(bx);
+    views.push_back(ax);
+    dst.push_back(bx.data());
+    dst.push_back(ax.data());
+    src.push_back(accum[i].BxConstView().data());
+    src.push_back(accum[i].AxConstView().data());
+  }
+  switcher.ModDownAndRescaleBatch(
+      views.data(), dst.data(), src.data(), nullptr, nullptr,
+      static_cast<int>(dst.size()), accum[0].GetNP());
 }
 
 template <typename word>
@@ -954,8 +1063,57 @@ void Context<word>::HRotBatch(std::vector<Ct *> &res,
   for (size_t i = 0; i < cts.size(); ++i) {
     AssertTrue(res[i] != nullptr && cts[i] != nullptr,
                "HRotBatch: null ciphertext");
-    HRot(*res[i], *cts[i], rot_key, rot_dist);
   }
+  if (cts.size() == 1) {
+    HRot(*res[0], *cts[0], rot_key, rot_dist);
+    return;
+  }
+  for (size_t i = 1; i < cts.size(); ++i) {
+    if (!BatchCompatible(*cts[0], *cts[i])) {
+      for (size_t j = 0; j < cts.size(); ++j)
+        HRot(*res[j], *cts[j], rot_key, rot_dist);
+      return;
+    }
+  }
+  int normalized = rot_dist % cts[0]->GetNumSlots();
+  if (normalized < 0) normalized += cts[0]->GetNumSlots();
+  if (normalized == 0) {
+    for (size_t i = 0; i < cts.size(); ++i) Copy(*res[i], *cts[i]);
+    return;
+  }
+  std::vector<Ct> accum;
+  accum.reserve(cts.size());
+  for (const Ct *ct : cts) {
+    accum.emplace_back();
+    MultKeyNoModDown(accum.back(), *ct, rot_key, normalized);
+  }
+  const NPInfo np = cts[0]->GetNP();
+  int level = param_.NPToLevel(np);
+  AdjustLevelForMultKey(level, np.GetNumQ(), rot_key.GetNP().num_aux_);
+  const auto &switcher = level == -1 ? GetDtSModSwitchHandler()
+                                     : mod_switch_handlers_.at(level);
+  std::vector<DvView<word>> views;
+  std::vector<word *> dst;
+  std::vector<const word *> src;
+  views.reserve(2 * cts.size());
+  dst.reserve(2 * cts.size());
+  src.reserve(2 * cts.size());
+  for (size_t i = 0; i < cts.size(); ++i) {
+    res[i]->RemoveRx();
+    res[i]->ModifyNP(np);
+    res[i]->SetScale(cts[i]->GetScale());
+    res[i]->SetNumSlots(cts[i]->GetNumSlots());
+    auto bx = res[i]->BxView();
+    auto ax = res[i]->AxView();
+    views.push_back(bx);
+    views.push_back(ax);
+    dst.push_back(bx.data());
+    dst.push_back(ax.data());
+    src.push_back(accum[i].BxConstView().data());
+    src.push_back(accum[i].AxConstView().data());
+  }
+  switcher.ModDownBatch(views.data(), dst.data(), src.data(),
+                        static_cast<int>(dst.size()), accum[0].GetNP());
 }
 
 template <typename word>
@@ -1042,11 +1200,35 @@ void Context<word>::HMultRescaleBatch(
     const std::vector<const Ct *> &rhs, const Evk &mult_key) const {
   AssertTrue(res.size() == lhs.size() && res.size() == rhs.size(),
              "HMultRescaleBatch: input/output size mismatch");
+  if (res.empty()) return;
   for (size_t i = 0; i < res.size(); ++i) {
     AssertTrue(res[i] != nullptr && lhs[i] != nullptr && rhs[i] != nullptr,
                "HMultRescaleBatch: null ciphertext");
-    HMult(*res[i], *lhs[i], *rhs[i], mult_key, true);
   }
+  if (res.size() == 1) {
+    HMult(*res[0], *lhs[0], *rhs[0], mult_key, true);
+    return;
+  }
+  for (size_t i = 1; i < res.size(); ++i) {
+    if (!BatchCompatible(*lhs[0], *lhs[i]) ||
+        !BatchCompatible(*rhs[0], *rhs[i]) ||
+        !(lhs[i]->GetNP() == rhs[i]->GetNP()) || lhs[i]->HasRx() ||
+        rhs[i]->HasRx()) {
+      for (size_t j = 0; j < res.size(); ++j)
+        HMult(*res[j], *lhs[j], *rhs[j], mult_key, true);
+      return;
+    }
+  }
+  std::vector<Ct> products;
+  products.reserve(res.size());
+  for (size_t i = 0; i < res.size(); ++i) {
+    products.emplace_back();
+    Mult(products.back(), *lhs[i], *rhs[i]);
+  }
+  std::vector<const Ct *> product_const_ptrs;
+  product_const_ptrs.reserve(products.size());
+  for (Ct &product : products) product_const_ptrs.push_back(&product);
+  RelinearizeRescaleBatch(res, product_const_ptrs, mult_key);
 }
 
 template <typename word>
@@ -1054,11 +1236,70 @@ void Context<word>::RescaleBatch(std::vector<Ct *> &res,
                                  const std::vector<const Ct *> &cts) const {
   AssertTrue(res.size() == cts.size(),
              "RescaleBatch: result/input size mismatch");
+  if (cts.empty()) return;
   for (size_t i = 0; i < cts.size(); ++i) {
     AssertTrue(res[i] != nullptr && cts[i] != nullptr,
                "RescaleBatch: null ciphertext");
-    Rescale(*res[i], *cts[i]);
   }
+  if (cts.size() == 1) {
+    Rescale(*res[0], *cts[0]);
+    return;
+  }
+  for (size_t i = 0; i < cts.size(); ++i) {
+    if (res[i] == cts[i]) {
+      for (size_t j = 0; j < cts.size(); ++j)
+        Rescale(*res[j], *cts[j]);
+      return;
+    }
+  }
+  for (size_t i = 1; i < cts.size(); ++i) {
+    if (!BatchCompatible(*cts[0], *cts[i])) {
+      for (size_t j = 0; j < cts.size(); ++j)
+        Rescale(*res[j], *cts[j]);
+      return;
+    }
+  }
+  AssertTrue(cts[0]->GetNP().num_aux_ == 0,
+             "Rescale is not supported for ciphertexts with p primes");
+  const int level = param_.NPToLevel(cts[0]->GetNP());
+  AssertTrue(level > 0, "Not enough q primes to rescale");
+  const NPInfo dst_np = param_.LevelToNP(level - 1);
+  const auto &switcher = mod_switch_handlers_.at(level);
+  std::vector<DvView<word>> views;
+  std::vector<word *> dst;
+  std::vector<const word *> src;
+  const int poly_count = cts[0]->HasRx() ? 3 : 2;
+  views.reserve(poly_count * cts.size());
+  dst.reserve(poly_count * cts.size());
+  src.reserve(poly_count * cts.size());
+  for (size_t i = 0; i < cts.size(); ++i) {
+    if (cts[i]->HasRx()) {
+      res[i]->ModifyNP(dst_np);
+      res[i]->PrepareRx();
+    } else {
+      res[i]->RemoveRx();
+      res[i]->ModifyNP(dst_np);
+    }
+    res[i]->SetNumSlots(cts[i]->GetNumSlots());
+    res[i]->SetScale(cts[i]->GetScale() /
+                     param_.GetRescalePrimeProd(level));
+    auto bx = res[i]->BxView();
+    auto ax = res[i]->AxView();
+    views.push_back(bx);
+    views.push_back(ax);
+    dst.push_back(bx.data());
+    dst.push_back(ax.data());
+    src.push_back(cts[i]->BxConstView().data());
+    src.push_back(cts[i]->AxConstView().data());
+    if (cts[i]->HasRx()) {
+      auto rx = res[i]->RxView();
+      views.push_back(rx);
+      dst.push_back(rx.data());
+      src.push_back(cts[i]->RxConstView().data());
+    }
+  }
+  switcher.RescaleBatch(views.data(), dst.data(), src.data(),
+                        static_cast<int>(dst.size()), cts[0]->GetNP());
 }
 template <typename word>
 void Context<word>::MadUnsafe(Ct &res, const Ct &a, const Const &b) const {
