@@ -228,9 +228,8 @@ void AXYPBZ<word>::PrepareConstant(ConstContextPtr<word> context, Ct &tmp,
 }
 
 template <typename word>
-void AXYPBZ<word>::Evaluate(ConstContextPtr<word> context, Ct &res, const Ct &x,
-                            const Ct &y, const Ct &z,
-                            const Evk &mult_key) const {
+void AXYPBZ<word>::PrepareWithZ(ConstContextPtr<word> context, Ct &tmp1,
+                                const Ct &x, const Ct &y, const Ct &z) const {
   AssertTrue(has_z_, "Z should be provided for AXYPBZ with Z");
   AssertTrue(!x.HasRx() && !y.HasRx() && !z.HasRx(),
              "AXYPBZ: Relinearization required");
@@ -238,7 +237,6 @@ void AXYPBZ<word>::Evaluate(ConstContextPtr<word> context, Ct &res, const Ct &x,
   AssertSameLevelAndScale(context, y, y_level_, y_scale_);
   AssertSameLevelAndScale(context, z, z_level_, z_scale_);
 
-  Ct tmp1;
   if (has_a_) {  // a != 1
     context->MultUnsafe(tmp1, x, a_, final_level_ + 1);
     context->MultUnsafe(tmp1, tmp1, y, final_level_ + 1);
@@ -259,6 +257,33 @@ void AXYPBZ<word>::Evaluate(ConstContextPtr<word> context, Ct &res, const Ct &x,
                                   {b_.ConstView()});
     tmp1.SetNumSlots(Max(tmp1.GetNumSlots(), z.GetNumSlots()));
   }  // else, b == 0.0
+}
+
+template <typename word>
+void AXYPBZ<word>::EvaluateBatch(ConstContextPtr<word> context, std::vector<Ct *> res,
+                                 const std::vector<const Ct *> &x,
+                                 const std::vector<const Ct *> &y,
+                                 const std::vector<const Ct *> &z, const Evk &mult_key) const {
+  std::vector<Ct> products(res.size());
+  std::vector<const Ct *> src;
+  for (size_t i = 0; i < res.size(); ++i) {
+    if (has_z_) {
+      PrepareWithZ(context, products[i], *x[i], *y[i], *z.at(i));
+    } else {
+      PrepareConstant(context, products[i], *x[i], *y[i]);
+    }
+    src.push_back(&products[i]);
+  }
+  context->RelinearizeRescaleBatch(res, src, mult_key);
+  for (auto *ct : res) ct->SetScale(final_scale_);
+}
+
+template <typename word>
+void AXYPBZ<word>::Evaluate(ConstContextPtr<word> context, Ct &res, const Ct &x,
+                            const Ct &y, const Ct &z,
+                            const Evk &mult_key) const {
+  Ct tmp1;
+  PrepareWithZ(context, tmp1, x, y, z);
   context->RelinearizeRescale(res, tmp1, mult_key);
 
   res.SetScale(final_scale_);
@@ -409,6 +434,60 @@ void BasisMap<word>::Evaluate(ConstContextPtr<word> context,
       eval.Evaluate(context, new_base, left, right, mult_key);
     }
     res.try_emplace(base_degree, std::move(new_base));
+  }
+}
+
+template <typename word>
+std::vector<const Ciphertext<word> *> BatchBasis<word>::AtLevel(
+    ConstContextPtr<word> context, int degree, int level) {
+  for (int i = lanes.front().at(degree).GetMinLevel(); i > level; --i) {
+    std::vector<Ct> products(lanes.size());
+    std::vector<const Ct *> src;
+    std::vector<Ct *> dst;
+    for (size_t k = 0; k < lanes.size(); ++k) {
+      auto &base = lanes[k].at(degree);
+      base.AllocateLevel(i - 1);
+      context->Mult(products[k], base.AtLevel(i), MLCt::GetLevelDownConst(i));
+      src.push_back(&products[k]);
+      dst.push_back(&base.AtLevel(i - 1));
+    }
+    context->RescaleBatch(dst, src);
+  }
+  std::vector<const Ct *> out;
+  for (auto &lane : lanes) out.push_back(&lane.at(degree).AtLevel(level));
+  return out;
+}
+
+template <typename word>
+void BatchBasis<word>::Release(int degree) {
+  if (--uses.at(degree) == 0)
+    for (auto &lane : lanes) lane.erase(degree);
+}
+
+template <typename word>
+void BasisMap<word>::EvaluateBatch(ConstContextPtr<word> context, BatchBasis<word> &basis,
+                                   const Evk &mult_key) const {
+  for (const auto &[degree, eval] : basis_eval_) {
+    int l = SplitBaseDegree(degree), r = degree - l;
+    ++basis.uses[l];
+    ++basis.uses[r];
+    if (chebyshev_ && l != r) ++basis.uses[l - r];
+  }
+  for (const auto &[degree, eval] : basis_eval_) {
+    int l = SplitBaseDegree(degree), r = degree - l;
+    auto left = basis.AtLevel(context, l, eval.x_level_);
+    auto right = basis.AtLevel(context, r, eval.y_level_);
+    std::vector<const Ct *> sub;
+    if (chebyshev_ && l != r) sub = basis.AtLevel(context, l - r, eval.z_level_);
+    std::vector<Ct> products(left.size());
+    std::vector<Ct *> dst;
+    for (auto &ct : products) dst.push_back(&ct);
+    eval.EvaluateBatch(context, dst, left, right, sub, mult_key);
+    basis.Release(l);
+    basis.Release(r);
+    if (!sub.empty()) basis.Release(l - r);
+    for (size_t k = 0; k < products.size(); ++k)
+      basis.lanes[k].try_emplace(degree, std::move(products[k]));
   }
 }
 
@@ -625,13 +704,17 @@ void EvalPolyNode<word>::EvaluateLeaf(ConstContextPtr<word> context, Ct &res,
              "This is not a leaf node or leaf constants are not available.");
 
   Ct tmp;
-  Ct *accum = &res;
-  int working_level = target_level_;
+  Ct *accum = do_rescale_ ? &tmp : &res;
+  AccumulateLeaf(context, *accum, basis, inplace);
   if (do_rescale_) {
-    accum = &tmp;
-    working_level += 1;
+    context->Rescale(res, *accum);
   }
+}
 
+template <typename word>
+void EvalPolyNode<word>::AccumulateLeaf(ConstContextPtr<word> context, Ct &accum,
+                                        std::map<int, MLCt> &basis, bool inplace) const {
+  int working_level = target_level_ + do_rescale_;
   NPInfo np = context->param_.LevelToNP(working_level);
   std::vector<std::vector<DvConstView<word>>> ct_srcs;
   std::vector<DvConstView<word>> const_srcs;
@@ -668,24 +751,97 @@ void EvalPolyNode<word>::EvaluateLeaf(ConstContextPtr<word> context, Ct &res,
   }
 
   if (inplace) {
-    AssertTrue(accum->GetNP() == np, "Leaf evaluation level mismatch");
-    context->AssertSameScale(scale, accum->GetScale());
-    accum->SetNumSlots(Max(num_slots, accum->GetNumSlots()));
-    ct_srcs.push_back(accum->ConstViewVector(0, true));
+    AssertTrue(accum.GetNP() == np, "Leaf evaluation level mismatch");
+    context->AssertSameScale(scale, accum.GetScale());
+    accum.SetNumSlots(Max(num_slots, accum.GetNumSlots()));
+    ct_srcs.push_back(accum.ConstViewVector(0, true));
   } else {
-    accum->RemoveRx();
-    accum->ModifyNP(np);
-    accum->SetScale(scale);
-    accum->SetNumSlots(num_slots);
+    accum.RemoveRx();
+    accum.ModifyNP(np);
+    accum.SetScale(scale);
+    accum.SetNumSlots(num_slots);
   }
-  std::vector<DvView<word>> dst = accum->ViewVector(0, true);
+  std::vector<DvView<word>> dst = accum.ViewVector(0, true);
   context->elem_handler_.CAccum(dst, np, ct_srcs, const_srcs);
   if (zero_const) {
-    context->Add(*accum, *accum, leaf_constants_.at(0));
+    context->Add(accum, accum, leaf_constants_.at(0));
   }
 
+}
+
+template <typename word>
+void EvalPolyNode<word>::CountBasisUses(std::map<int, int> &uses) const {
+  if (!IsLeaf()) ++uses[split_degree_];
+  for (const auto &[degree, constant] : leaf_constants_)
+    if (degree) ++uses[degree];
+  if (high_) high_->CountBasisUses(uses);
+  if (low_) low_->CountBasisUses(uses);
+}
+
+template <typename word>
+void EvalPolyNode<word>::EvaluateBatch(ConstContextPtr<word> context, std::vector<Ct *> res,
+                                       BatchBasis<word> &basis, const Evk &mult_key,
+                                       bool inplace) const {
+  const size_t count = res.size();
+  const int working_level = target_level_ + do_rescale_;
+  std::vector<Ct> tmp(do_rescale_ ? count : 0);
+  auto accum = res;
+  if (do_rescale_)
+    for (size_t i = 0; i < count; ++i) accum[i] = &tmp[i];
+
+  auto compatible_basis = [&](int degree) {
+    int level = basis.lanes.front().at(degree).GetMaxLevel();
+    while (!context->IsMultUnsafeCompatible(level, working_level)) --level;
+    return basis.AtLevel(context, degree, level);
+  };
+  if (IsLeaf()) {
+    for (const auto &[degree, constant] : leaf_constants_)
+      if (degree) compatible_basis(degree);
+    for (size_t i = 0; i < count; ++i)
+      AccumulateLeaf(context, *accum[i], basis.lanes[i], inplace);
+    for (const auto &[degree, constant] : leaf_constants_)
+      if (degree) basis.Release(degree);
+  } else {
+    if (high_) high_->EvaluateBatch(context, accum, basis, mult_key);
+    auto split = compatible_basis(split_degree_);
+    if (high_) {
+      const NPInfo np = context->param_.LevelToNP(working_level);
+      std::vector<Ct> products(count);
+      std::vector<std::vector<DvView<word>>> dst(count);
+      std::vector<std::vector<DvConstView<word>>> lhs(count), rhs(count);
+      for (size_t i = 0; i < count; ++i) {
+        auto &p = products[i];
+        p.ModifyNP(np);
+        p.PrepareRx();
+        p.SetNumSlots(Max(accum[i]->GetNumSlots(), split[i]->GetNumSlots()));
+        p.SetScale(accum[i]->GetScale() * split[i]->GetScale());
+        dst[i] = p.ViewVector();
+        lhs[i] = accum[i]->ConstViewVector(accum[i]->GetNP().num_ter_ - np.num_ter_, true);
+        rhs[i] = split[i]->ConstViewVector(split[i]->GetNP().num_ter_ - np.num_ter_, true);
+      }
+      context->elem_handler_.TensorBatch(dst, np, lhs, rhs);
+      for (size_t i = 0; i < count; ++i) *accum[i] = std::move(products[i]);
+    } else {
+      for (size_t i = 0; i < count; ++i)
+        context->MultUnsafe(*accum[i], *split[i], high_constant_, working_level);
+    }
+    basis.Release(split_degree_);
+    if (low_ && low_->IsLeaf()) {
+      low_->EvaluateBatch(context, accum, basis, mult_key, true);
+    } else if (low_) {
+      std::vector<Ct> low_values(count);
+      std::vector<Ct *> dst;
+      for (auto &ct : low_values) dst.push_back(&ct);
+      low_->EvaluateBatch(context, dst, basis, mult_key);
+      for (size_t i = 0; i < count; ++i) context->Add(*accum[i], *accum[i], low_values[i]);
+    } else if (!is_low_zero_) {
+      for (auto *ct : accum) context->Add(*ct, *ct, low_constant_);
+    }
+  }
   if (do_rescale_) {
-    context->Rescale(res, *accum);
+    std::vector<const Ct *> src(accum.begin(), accum.end());
+    if (src.front()->HasRx()) context->RelinearizeRescaleBatch(res, src, mult_key);
+    else context->RescaleBatch(res, src);
   }
 }
 
@@ -870,6 +1026,38 @@ void EvalPoly<word>::Evaluate(ConstContextPtr<word> context, Ct &res,
   // To avoid double calculation errors, manually set target scale
   context->AssertSameScale(res, target_scale_);
   res.SetScale(target_scale_);
+}
+
+template <typename word>
+void EvalPoly<word>::EvaluateBatch(ConstContextPtr<word> context,
+                                   const std::vector<Ct *> &res,
+                                   const std::vector<const Ct *> &inputs,
+                                   const Evk &mult_key) const {
+  AssertTrue(tree_root_ && inputs.size() == res.size() && !res.empty() && res.size() <= 8,
+             "EvalPoly: invalid batch or uncompiled polynomial");
+  BatchBasis<word> basis;
+  basis.lanes.resize(inputs.size());
+  for (size_t i = 0; i < inputs.size(); ++i) {
+    AssertTrue(inputs[i] && res[i], "EvalPoly: null batch entry");
+    if (inputs.size() == 1) {
+      Evaluate(context, *res[i], *inputs[i], mult_key);
+      return;
+    }
+    const auto &input = *inputs[i];
+    AssertTrue(input.GetNP() == context->param_.LevelToNP(input_level_) && !input.HasRx(),
+               "EvalPoly: incompatible batch input");
+    context->AssertSameScale(input, input_scale_);
+    Ct copy;
+    context->Copy(copy, input);
+    basis.lanes[i].try_emplace(1, std::move(copy));
+  }
+  tree_root_->CountBasisUses(basis.uses);
+  basis_map_.EvaluateBatch(context, basis, mult_key);
+  tree_root_->EvaluateBatch(context, res, basis, mult_key);
+  for (auto *ct : res) {
+    context->AssertSameScale(*ct, target_scale_);
+    ct->SetScale(target_scale_);
+  }
 }
 
 template <typename word>

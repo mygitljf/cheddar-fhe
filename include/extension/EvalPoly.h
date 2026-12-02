@@ -32,6 +32,9 @@ class AXYPBZ {
   using Ct = Ciphertext<word>;
   using Evk = EvaluationKey<word>;
 
+  void PrepareWithZ(ConstContextPtr<word> context, Ct &tmp, const Ct &x,
+                    const Ct &y, const Ct &z) const;
+
   Constant<word> a_;
   Constant<word> b_;
 
@@ -64,6 +67,19 @@ class AXYPBZ {
                 const Ct &y, const Ct &z, const Evk &mult_key) const;
   void Evaluate(ConstContextPtr<word> context, Ct &res, const Ct &x,
                 const Ct &y, const Evk &mult_key) const;
+  void EvaluateBatch(ConstContextPtr<word> context, std::vector<Ct *> res,
+                     const std::vector<const Ct *> &x, const std::vector<const Ct *> &y,
+                     const std::vector<const Ct *> &z, const Evk &mult_key) const;
+};
+
+template <typename word>
+struct BatchBasis {
+  using Ct = Ciphertext<word>;
+  using MLCt = MultiLevelCiphertext<word>;
+  std::vector<std::map<int, MLCt>> lanes;
+  std::map<int, int> uses;
+  std::vector<const Ct *> AtLevel(ConstContextPtr<word> context, int degree, int level);
+  void Release(int degree);
 };
 
 /**
@@ -104,6 +120,8 @@ class BasisMap {
 
   void Evaluate(ConstContextPtr<word> context, std::map<int, MLCt> &res,
                 const Evk &mult_key) const;
+  void EvaluateBatch(ConstContextPtr<word> context, BatchBasis<word> &basis,
+                     const Evk &mult_key) const;
   void PlainEvaluate(std::map<int, double> &res) const;
 };
 
@@ -147,6 +165,9 @@ class EvalPolyNode {
                     std::map<int, MLCt> &basis, const Evk &mult_key,
                     bool inplace) const;
 
+  void AccumulateLeaf(ConstContextPtr<word> context, Ct &accum,
+                      std::map<int, MLCt> &basis, bool inplace) const;
+
   int target_level_;
   bool do_rescale_ = true;
 
@@ -165,6 +186,10 @@ class EvalPolyNode {
 
   void Evaluate(ConstContextPtr<word> context, Ct &res,
                 std::map<int, MLCt> &basis, const Evk &mult_key) const;
+  void CountBasisUses(std::map<int, int> &uses) const;
+  void EvaluateBatch(ConstContextPtr<word> context, std::vector<Ct *> res,
+                     BatchBasis<word> &basis, const Evk &mult_key,
+                     bool inplace = false) const;
   double PlainEvaluate(std::map<int, double> &res) const;
 };
 
@@ -222,6 +247,8 @@ class EvalPoly {
 
   void Evaluate(ConstContextPtr<word> context, Ct &res, const Ct &input,
                 const Evk &mult_key) const;
+  void EvaluateBatch(ConstContextPtr<word> context, const std::vector<Ct *> &res,
+                     const std::vector<const Ct *> &inputs, const Evk &mult_key) const;
   double PlainEvaluate(double input) const;
 };
 
