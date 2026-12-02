@@ -22,6 +22,61 @@ constexpr void constexpr_for(Func &&func) {
 namespace cheddar {
 namespace kernel {
 
+// Every RNS limb begins at a degree-aligned offset. Group adjacent
+// coefficients so a warp issues full-width loads for each polynomial.
+template <typename word, int width>
+struct alignas(sizeof(word) * width) Coefficients {
+  word lane[width];
+
+  __device__ static Coefficients Load(const word *ptr) {
+    return *reinterpret_cast<const Coefficients *>(ptr);
+  }
+  __device__ void Store(word *ptr) const {
+    *reinterpret_cast<Coefficients *>(ptr) = *this;
+  }
+};
+
+template <typename word>
+constexpr int key_width = sizeof(word) == 4 ? 4 : 1;
+
+template <typename word>
+constexpr int elem_width = sizeof(word) == 4 ? 4 : 1;
+
+template <bool permute, typename word, int width>
+__device__ void StoreKeyResult(word *dst, const Coefficients<word, width> &v,
+                               int i, int log_degree, uint32_t factor) {
+  if constexpr (permute) {
+    const int mask = (1 << log_degree) - 1;
+#pragma unroll
+    for (int l = 0; l < width; ++l) {
+      const uint32_t rev = basic::BitReverse((i + l) & mask, log_degree + 1) + 1;
+      dst[(i & ~mask) + basic::BitReverse(rev * factor - 1, log_degree + 1)] = v.lane[l];
+    }
+  } else {
+    v.Store(dst + i);
+  }
+}
+
+template <typename word, int width>
+__device__ void MultiplyAdd(Coefficients<word, width> &result,
+                            Coefficients<word, width> a, Coefficients<word, width> b,
+                            word prime, make_signed_t<word> inv_prime) {
+#pragma unroll
+  for (int l = 0; l < width; ++l)
+    result.lane[l] = basic::Add(result.lane[l],
+        basic::MultMontgomery(a.lane[l], b.lane[l], prime, inv_prime), prime);
+}
+
+template <typename word, int width>
+__device__ void AddOriginal(Coefficients<word, width> &result, const word *ptr,
+                            word pp, word prime, make_signed_t<word> inv_prime) {
+  const auto v = Coefficients<word, width>::Load(ptr);
+#pragma unroll
+  for (int l = 0; l < width; ++l)
+    result.lane[l] = basic::Add(result.lane[l],
+        basic::MultMontgomery(v.lane[l], pp, prime, inv_prime), prime);
+}
+
 // PERSEUS-T2: seeded EVK regeneration.  Each output word has a unique
 // counter, so no host-side polynomial staging or persistent ax limb is needed.
 template <typename word>
@@ -79,22 +134,23 @@ __global__ void MultKeyFusedStoredBatchKernel(
     const make_signed_t<word> *inv_primes, int num_q_primes) {
   using signed_word = make_signed_t<word>;
   const int log_degree = cm_log_degree();
-  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  using Vec = Coefficients<word, key_width<word>>;
+  const int i = (blockIdx.x * blockDim.x + threadIdx.x) * key_width<word>;
   const int prime_index = i >> log_degree;
   const word prime = basic::StreamingLoadConst(primes + prime_index);
   const signed_word inv_prime =
       basic::StreamingLoadConst(inv_primes + prime_index);
   const bool aux_part = prime_index >= num_q_primes;
-  word result_b[kBatch] = {};
-  word result_a[kBatch] = {};
+  Vec result_b[kBatch]{};
+  Vec result_a[kBatch]{};
 
 #pragma unroll
   for (int d = 0; d < 5; ++d) {
     if (d >= params.num_digits) break;
     const auto digit = params.digits[d];
     const int key_idx = aux_part ? i + digit.key_extra : i;
-    const word kb = basic::StreamingLoad(digit.bx + key_idx);
-    const word ka = basic::StreamingLoad(digit.ax + key_idx);
+    const Vec kb = Vec::Load(digit.bx + key_idx);
+    const Vec ka = Vec::Load(digit.ax + key_idx);
 #pragma unroll
     for (int b = 0; b < kBatch; ++b) {
       int mod_idx = aux_part ? i + params.modup_extra[b][d] : i;
@@ -105,11 +161,9 @@ __global__ void MultKeyFusedStoredBatchKernel(
         m_ptr = params.orig_ptr[b][d];
         mod_idx = i;
       }
-      const word m = basic::StreamingLoad(m_ptr + mod_idx);
-      result_b[b] = basic::Add(
-          result_b[b], basic::MultMontgomery(m, kb, prime, inv_prime), prime);
-      result_a[b] = basic::Add(
-          result_a[b], basic::MultMontgomery(m, ka, prime, inv_prime), prime);
+      const Vec m = Vec::Load(m_ptr + mod_idx);
+      MultiplyAdd(result_b[b], m, kb, prime, inv_prime);
+      MultiplyAdd(result_a[b], m, ka, prime, inv_prime);
     }
   }
 
@@ -119,34 +173,21 @@ __global__ void MultKeyFusedStoredBatchKernel(
 #pragma unroll
       for (int b = 0; b < kBatch; ++b) {
         if (params.add_bx[b] != nullptr) {
-          const word ob = basic::StreamingLoad(params.add_bx[b] + i);
-          result_b[b] = basic::Add(result_b[b],
-              basic::MultMontgomery(ob, pp, prime, inv_prime), prime);
+          AddOriginal(result_b[b], params.add_bx[b] + i, pp, prime, inv_prime);
         }
         if constexpr (has_rx) {
           if (params.add_ax[b] != nullptr) {
-            const word oa = basic::StreamingLoad(params.add_ax[b] + i);
-            result_a[b] = basic::Add(result_a[b],
-                basic::MultMontgomery(oa, pp, prime, inv_prime), prime);
+            AddOriginal(result_a[b], params.add_ax[b] + i, pp, prime, inv_prime);
           }
         }
       }
     }
   }
 
-  int dst_idx = i;
-  if constexpr (do_permute) {
-    const int degree = 1 << log_degree;
-    const uint32_t x_idx = static_cast<uint32_t>(i & (degree - 1));
-    const uint32_t x_rev = basic::BitReverse(x_idx, log_degree + 1) + 1;
-    const uint32_t dst_x = basic::BitReverse(
-        x_rev * params.inv_galois_factor - 1, log_degree + 1);
-    dst_idx = (prime_index << log_degree) + static_cast<int>(dst_x);
-  }
 #pragma unroll
   for (int b = 0; b < kBatch; ++b) {
-    params.dst_b[b][dst_idx] = result_b[b];
-    params.dst_a[b][dst_idx] = result_a[b];
+    StoreKeyResult<do_permute>(params.dst_b[b], result_b[b], i, log_degree, params.inv_galois_factor);
+    StoreKeyResult<do_permute>(params.dst_a[b], result_a[b], i, log_degree, params.inv_galois_factor);
   }
 }
 
@@ -534,7 +575,9 @@ __global__ void Mult(OutputPtrList<word, num_poly> dst, const word *primes,
                      const InputPtrList<word, num_poly> src1,
                      const InputPtrList<word, num_poly> src2) {
   int log_degree = cm_log_degree();
-  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  constexpr int width = elem_width<word>;
+  using Vec = Coefficients<word, width>;
+  int i = (blockIdx.x * blockDim.x + threadIdx.x) * width;
   int prime_index = (i >> log_degree);
   const word prime = basic::StreamingLoadConst(primes + prime_index);
   const make_signed_t<word> inv_prime =
@@ -548,10 +591,13 @@ __global__ void Mult(OutputPtrList<word, num_poly> dst, const word *primes,
 
 #pragma unroll
   for (int j = 0; j < num_poly; j++) {
-    const word src1_value = basic::StreamingLoad(src1.ptrs_[j] + src1_index);
-    const word src2_value = basic::StreamingLoad(src2.ptrs_[j] + src2_index);
-    dst.ptrs_[j][i] =
-        basic::MultMontgomery(src1_value, src2_value, prime, inv_prime);
+    const Vec src1_value = Vec::Load(src1.ptrs_[j] + src1_index);
+    const Vec src2_value = Vec::Load(src2.ptrs_[j] + src2_index);
+    Vec result;
+#pragma unroll
+    for (int l = 0; l < width; ++l)
+      result.lane[l] = basic::MultMontgomery(src1_value.lane[l], src2_value.lane[l], prime, inv_prime);
+    result.Store(dst.ptrs_[j] + i);
   }
 }
 
@@ -926,14 +972,15 @@ __global__ void PermuteAccumAdd(OutputPtrList<word, num_poly> dst,
 }
 
 // (dst_bx, dst_ax, dst_rx) = (b1 * b2, b1 * a2 + a1 * b2, a1 * a2);
-template <typename word /*, int num_poly = 2*/>
-__global__ void Tensor(OutputPtrList<word, 3> dst, const word *primes,
+template <int width, typename word>
+__device__ __forceinline__ void TensorProduct(OutputPtrList<word, 3> dst, const word *primes,
                        const make_signed_t<word> *inv_primes, int num_q_primes,
                        const InputPtrList<word, 2> src1,
                        const InputPtrList<word, 2> src2) {
   using signed_word = make_signed_t<word>;
   int log_degree = cm_log_degree();
-  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  using Vec = Coefficients<word, width>;
+  int i = (blockIdx.x * blockDim.x + threadIdx.x) * width;
   int prime_index = (i >> log_degree);
   const word prime = basic::StreamingLoadConst(primes + prime_index);
   const signed_word inv_prime =
@@ -946,28 +993,57 @@ __global__ void Tensor(OutputPtrList<word, 3> dst, const word *primes,
   }
 
   // Load everything first
-  signed_word b1 = basic::StreamingLoad(src1.ptrs_[0] + src1_index);
-  signed_word a1 = basic::StreamingLoad(src1.ptrs_[1] + src1_index);
-  signed_word b2 = basic::StreamingLoad(src2.ptrs_[0] + src2_index);
-  signed_word a2 = basic::StreamingLoad(src2.ptrs_[1] + src2_index);
+  const Vec b1 = Vec::Load(src1.ptrs_[0] + src1_index);
+  const Vec a1 = Vec::Load(src1.ptrs_[1] + src1_index);
+  const Vec b2 = Vec::Load(src2.ptrs_[0] + src2_index);
+  const Vec a2 = Vec::Load(src2.ptrs_[1] + src2_index);
 
-  // karatsuba multiplication
-  signed_word b1_plus_a1 = (b1 - prime) + a1;  // [-q, q - 2] range
-  signed_word b2_plus_a2 = (b2 - prime) + a2;  // [-q, q - 2] range
-  // [-q(q-2), q^2] range for the multiplication
-  auto a_mult = basic::detail::__mult_wide<signed_word>(b1_plus_a1, b2_plus_a2);
-  word new_ax = basic::ReduceMontgomery(a_mult, prime, inv_prime);
+  Vec rb, ra, rr;
+#pragma unroll
+  for (int l = 0; l < width; ++l) {
+    // karatsuba multiplication
+    signed_word b1_plus_a1 = (b1.lane[l] - prime) + a1.lane[l];  // [-q, q - 2] range
+    signed_word b2_plus_a2 = (b2.lane[l] - prime) + a2.lane[l];  // [-q, q - 2] range
+    // [-q(q-2), q^2] range for the multiplication
+    auto a_mult = basic::detail::__mult_wide<signed_word>(b1_plus_a1, b2_plus_a2);
+    word new_ax = basic::ReduceMontgomery(a_mult, prime, inv_prime);
 
-  word b1_times_b2 = basic::MultMontgomery<word>(b1, b2, prime, inv_prime);
-  word a1_times_a2 = basic::MultMontgomery<word>(a1, a2, prime, inv_prime);
-  // [-q^2 + 2, q^2] range
-  new_ax = basic::Sub(new_ax, b1_times_b2, prime);
-  new_ax = basic::Sub(new_ax, a1_times_a2, prime);
+    word b1_times_b2 = basic::MultMontgomery<word>(b1.lane[l], b2.lane[l], prime, inv_prime);
+    word a1_times_a2 = basic::MultMontgomery<word>(a1.lane[l], a2.lane[l], prime, inv_prime);
+    // [-q^2 + 2, q^2] range
+    new_ax = basic::Sub(new_ax, b1_times_b2, prime);
+    new_ax = basic::Sub(new_ax, a1_times_a2, prime);
 
-  // bx, ax, rx
-  dst.ptrs_[0][i] = b1_times_b2;
-  dst.ptrs_[1][i] = new_ax;
-  dst.ptrs_[2][i] = a1_times_a2;
+    // bx, ax, rx
+    rb.lane[l] = b1_times_b2;
+    ra.lane[l] = new_ax;
+    rr.lane[l] = a1_times_a2;
+  }
+  rb.Store(dst.ptrs_[0] + i);
+  ra.Store(dst.ptrs_[1] + i);
+  rr.Store(dst.ptrs_[2] + i);
+}
+
+template <typename word>
+__global__ void Tensor(OutputPtrList<word, 3> dst, const word *primes,
+                       const make_signed_t<word> *inv_primes, int num_q_primes,
+                       const InputPtrList<word, 2> src1,
+                       const InputPtrList<word, 2> src2) {
+  TensorProduct<1>(dst, primes, inv_primes, num_q_primes, src1, src2);
+}
+
+template <typename word>
+struct TensorBatchPointers {
+  OutputPtrList<word, 3> dst[16];
+  InputPtrList<word, 2> lhs[16], rhs[16];
+};
+
+template <typename word>
+__global__ void TensorBatch(const __grid_constant__ TensorBatchPointers<word> ptrs,
+                            const word *primes, const make_signed_t<word> *inv_primes,
+                            int num_q) {
+  const int b = blockIdx.z;
+  TensorProduct<elem_width<word>>(ptrs.dst[b], primes, inv_primes, num_q, ptrs.lhs[b], ptrs.rhs[b]);
 }
 
 // (dst_bx, dst_ax, dst_rx) = a * (x * y) + b.  The operands are represented
@@ -1270,7 +1346,7 @@ void ElementWiseHandler<word>::Mult(
     InputPtrList<word, j> src2_ptr_list(src2);
     src2_ptr_list.extra_ = src2.at(0).QSize() - q_size;
 
-    kernel::Mult<word, j><<<grid_dim, kernel_block_dim_>>>(
+    kernel::Mult<word, j><<<grid_dim / kernel::elem_width<word>, kernel_block_dim_>>>(
         dst_ptr_list, primes, inv_primes, num_q_primes, src1_ptr_list,
         src2_ptr_list);
   });
@@ -1442,6 +1518,34 @@ void ElementWiseHandler<word>::Tensor(
     kernel::Tensor<word><<<grid_dim, kernel_block_dim_>>>(
         dst_ptr_list, primes, inv_primes, num_q_primes, src1_ptr_list,
         src2_ptr_list);
+  }
+}
+
+template <typename word>
+void ElementWiseHandler<word>::TensorBatch(
+    std::vector<std::vector<DvView<word>>> &dst, const NPInfo &np,
+    const std::vector<std::vector<DvConstView<word>>> &lhs,
+    const std::vector<std::vector<DvConstView<word>>> &rhs) const {
+  AssertTrue(dst.size() == lhs.size() && dst.size() == rhs.size(),
+             "TensorBatch: incompatible batch sizes");
+  const int num_q = np.GetNumQ();
+  const int q_size = num_q * param_.degree_;
+  const int blocks = np.GetNumTotal() * param_.degree_ /
+                     (kernel_block_dim_ * kernel::elem_width<word>);
+  for (size_t base = 0; base < dst.size(); base += 16) {
+    const int count = std::min<size_t>(16, dst.size() - base);
+    kernel::TensorBatchPointers<word> ptrs{};
+    for (int b = 0; b < count; ++b) {
+      const auto i = base + b;
+      AssertNPMatch(dst[i], np);
+      ptrs.dst[b] = OutputPtrList<word, 3>(dst[i]);
+      ptrs.lhs[b] = InputPtrList<word, 2>(lhs[i]);
+      ptrs.rhs[b] = InputPtrList<word, 2>(rhs[i]);
+      ptrs.lhs[b].extra_ = lhs[i][0].QSize() - q_size;
+      ptrs.rhs[b].extra_ = rhs[i][0].QSize() - q_size;
+    }
+    kernel::TensorBatch<<<dim3(blocks, 1, count), kernel_block_dim_>>>(
+        ptrs, param_.GetPrimesPtr(np), param_.GetInvPrimesPtr(np), num_q);
   }
 }
 
@@ -2153,7 +2257,7 @@ void ElementWiseHandler<word>::MultKeyFusedStoredBatch(
 
   const int q_size = np.GetNumQ() * param_.degree_;
   const int total_count = np.GetNumTotal() * param_.degree_;
-  const int grid_dim = total_count / kernel_block_dim_;
+  const int grid_dim = total_count / kernel_block_dim_ / kernel::key_width<word>;
   const bool has_rx = !orig_axs.empty() && orig_axs[0] != nullptr;
   const bool do_perm = (permute_amount != 0);
   const uint32_t inv_gf =
@@ -2208,29 +2312,24 @@ void ElementWiseHandler<word>::MultKeyFusedStoredBatch(
         <<<grid_dim, kernel_block_dim_>>>(params, primes, inv_primes, nq);
   };
 
-  auto dispatch_chunk = [&](int base, int count) {
-    if (count == 2) {
-      if (has_rx) {
-        if (do_perm) launch_chunk(base, std::integral_constant<int, 2>{}, std::true_type{}, std::true_type{});
-        else launch_chunk(base, std::integral_constant<int, 2>{}, std::true_type{}, std::false_type{});
-      } else {
-        if (do_perm) launch_chunk(base, std::integral_constant<int, 2>{}, std::false_type{}, std::true_type{});
-        else launch_chunk(base, std::integral_constant<int, 2>{}, std::false_type{}, std::false_type{});
-      }
+  auto dispatch_chunk = [&](int base, auto batch) {
+    if (has_rx) {
+      if (do_perm) launch_chunk(base, batch, std::true_type{}, std::true_type{});
+      else launch_chunk(base, batch, std::true_type{}, std::false_type{});
     } else {
-      if (has_rx) {
-        if (do_perm) launch_chunk(base, std::integral_constant<int, 1>{}, std::true_type{}, std::true_type{});
-        else launch_chunk(base, std::integral_constant<int, 1>{}, std::true_type{}, std::false_type{});
-      } else {
-        if (do_perm) launch_chunk(base, std::integral_constant<int, 1>{}, std::false_type{}, std::true_type{});
-        else launch_chunk(base, std::integral_constant<int, 1>{}, std::false_type{}, std::false_type{});
-      }
+      if (do_perm) launch_chunk(base, batch, std::false_type{}, std::true_type{});
+      else launch_chunk(base, batch, std::false_type{}, std::false_type{});
     }
   };
 
-  for (int base = 0; base < batch_total; base += 2) {
-    dispatch_chunk(base, Min(2, batch_total - base));
+  int base = 0;
+  if constexpr (sizeof(word) == 4) {
+    for (; base + 4 <= batch_total; base += 4)
+      dispatch_chunk(base, std::integral_constant<int, 4>{});
   }
+  for (; base + 2 <= batch_total; base += 2)
+    dispatch_chunk(base, std::integral_constant<int, 2>{});
+  if (base < batch_total) dispatch_chunk(base, std::integral_constant<int, 1>{});
 }
 
 template <typename word>

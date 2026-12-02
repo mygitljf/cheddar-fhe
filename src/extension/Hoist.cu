@@ -22,6 +22,48 @@ constexpr void constexpr_for(Func &&func) {
 namespace cheddar {
 namespace kernel {
 
+// Four adjacent coefficients share a limb and use the same digit slice.
+template <bool accumulate>
+__global__ void GiantStoredPermuteAdd4(
+    uint32_t *dst_b, uint32_t *dst_a, const uint32_t *primes,
+    const int32_t *inv_primes, GiantStoredTailPack pack) {
+  const int i = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
+  const int log_degree = cm_log_degree();
+  const int limb = i >> log_degree;
+  const int key_i = i + (limb >= pack.num_q ? pack.key_extra : 0);
+  const uint32_t q = primes[limb];
+  const int32_t qi = inv_primes[limb];
+  struct alignas(16) Words { uint32_t v[4]; };
+  Words rb{}, ra{};
+#pragma unroll
+  for (int d = 0; d < 5; ++d) {
+    if (d >= pack.count) break;
+    const uint32_t *src = pack.modup[d];
+    if (pack.use_original_slices)
+      src = pack.original_slices.Select(pack.digit_offset + d, limb, src);
+    const Words m = *reinterpret_cast<const Words *>(src + i);
+    const Words kb = *reinterpret_cast<const Words *>(pack.key_b[d] + key_i);
+    const Words ka = *reinterpret_cast<const Words *>(pack.key_a[d] + key_i);
+#pragma unroll
+    for (int l = 0; l < 4; ++l) {
+      rb.v[l] = basic::Add(rb.v[l], basic::MultMontgomery(m.v[l], kb.v[l], q, qi), q);
+      ra.v[l] = basic::Add(ra.v[l], basic::MultMontgomery(m.v[l], ka.v[l], q, qi), q);
+    }
+  }
+  const int mask = (1 << log_degree) - 1;
+#pragma unroll
+  for (int l = 0; l < 4; ++l) {
+    const uint32_t rev = basic::BitReverse((i + l) & mask, log_degree + 1) + 1;
+    const int dst = (i & ~mask) + basic::BitReverse(rev * pack.galois - 1, log_degree + 1);
+    if constexpr (accumulate) {
+      rb.v[l] = basic::Add(rb.v[l], dst_b[dst], q);
+      ra.v[l] = basic::Add(ra.v[l], dst_a[dst], q);
+    }
+    dst_b[dst] = rb.v[l];
+    dst_a[dst] = ra.v[l];
+  }
+}
+
 // Fused kernel for KeyMult, MAC, and Aut in the baby step.
 template <typename word, int num_accum_padded>
 __global__ void BSFusedKernel(
@@ -765,10 +807,15 @@ void HoistHandler<word>::GSFusedPAccum(ConstContextPtr<word> context,
     const make_signed_t<word> *inv_primes = context->param_.GetInvPrimesPtr(np);
     const dim3 block_dim(128);
     if (num_bs <= 8) {
-      const dim3 grid_dim((num_primes * context->param_.degree_ + block_dim.x * 2 - 1) /
-                          (block_dim.x * 2));
-      kernel::GSFusedVectorKernel<word, 8, 2><<<grid_dim, block_dim>>>(
-          ptrs, num_bs, num_gs, primes, inv_primes);
+      if constexpr (std::is_same_v<word, uint32_t>) {
+        const dim3 grid_dim(num_primes * context->param_.degree_ / block_dim.x);
+        kernel::GSFusedPipelineKernel<word, 8, 1, 2><<<grid_dim, block_dim>>>(
+            ptrs, num_bs, num_gs, primes, inv_primes);
+      } else {
+        const dim3 grid_dim(num_primes * context->param_.degree_ / (block_dim.x * 2));
+        kernel::GSFusedVectorKernel<word, 8, 2><<<grid_dim, block_dim>>>(
+            ptrs, num_bs, num_gs, primes, inv_primes);
+      }
     } else {
       const dim3 grid_dim((num_primes * context->param_.degree_ + block_dim.x - 1) /
                           block_dim.x);
@@ -1158,14 +1205,14 @@ void HoistHandler<word>::FinishGiantStep(
         }
         const int total = np.GetNumTotal() * degree;
         const dim3 block(256);
-        const dim3 grid((total + 8 * block.x - 1) / (8 * block.x));
+        const dim3 grid((total + 4 * block.x - 1) / (4 * block.x));
         if (first) {
-          kernel::GiantStoredPermuteAddKernel<false><<<grid, block>>>(
+          kernel::GiantStoredPermuteAdd4<false><<<grid, block>>>(
               final_accum.bx_.data(), final_accum.ax_.data(),
               context->param_.GetPrimesPtr(np),
               context->param_.GetInvPrimesPtr(np), pack);
         } else {
-          kernel::GiantStoredPermuteAddKernel<true><<<grid, block>>>(
+          kernel::GiantStoredPermuteAdd4<true><<<grid, block>>>(
               final_accum.bx_.data(), final_accum.ax_.data(),
               context->param_.GetPrimesPtr(np),
               context->param_.GetInvPrimesPtr(np), pack);

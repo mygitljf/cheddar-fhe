@@ -1271,24 +1271,35 @@ void Context<word>::HoistedRotBatch(
     orig_bxs[b] = cts[b]->BxConstView().data();
   }
 
-  // Reused scratch accumulators for each step (keeps transient VRAM = O(B), not O(B*S)).
-  std::vector<Ct> step_accum(B);
-  std::vector<std::vector<DvView<word>>> accum_views(B);
-  for (size_t b = 0; b < B; ++b) {
-    step_accum[b].RemoveRx();
-    step_accum[b].ModifyNP(np_accum);
-    step_accum[b].SetScale(cts[b]->GetScale());
-    step_accum[b].SetNumSlots(cts[b]->GetNumSlots());
-    accum_views[b] = step_accum[b].ViewVector();
+  const size_t poly_bytes = size_t(np_accum.GetNumTotal()) * param_.degree_ * sizeof(word);
+  const size_t poly_limit = std::min<size_t>(32, (250u << 20) / poly_bytes);
+  // The 24g profile uses a 1536 or 2048 MiB async pool. Avoid growing
+  // the per-level ModDown workspace across multiple steps in that pool.
+  const char *pool_mb = std::getenv("CHEDDAR_ASYNC_POOL_MB");
+  const size_t max_steps = pool_mb && std::atol(pool_mb) <= 2048 ? 1 : 4;
+  const size_t chunk = std::max<size_t>(1, std::min({S, max_steps, poly_limit / (2 * B)}));
+  std::vector<Ct> accum(chunk * B);
+  std::vector<std::vector<std::vector<DvView<word>>>> accum_views(chunk);
+  for (size_t j = 0; j < chunk; ++j) {
+    for (size_t b = 0; b < B; ++b) {
+      Ct &ct = accum[j * B + b];
+      ct.ModifyNP(np_accum);
+      accum_views[j].push_back(ct.ViewVector());
+    }
   }
-
-  std::vector<word *> md_dst(2 * B);
-  std::vector<const word *> md_src(2 * B);
-  for (size_t b = 0; b < B; ++b) {
-    md_src[2 * b] = step_accum[b].BxConstView().data();
-    md_src[2 * b + 1] = step_accum[b].AxConstView().data();
-  }
-
+  std::vector<DvView<word>> md_views;
+  std::vector<word *> md_dst;
+  std::vector<const word *> md_src;
+  size_t pending = 0;
+  auto flush = [&] {
+    if (!pending) return;
+    mod_switcher.ModDownBatch(md_views.data(), md_dst.data(), md_src.data(),
+                              static_cast<int>(md_dst.size()), np_accum);
+    md_views.clear();
+    md_dst.clear();
+    md_src.clear();
+    pending = 0;
+  };
   for (size_t s = 0; s < S; ++s) {
     int normalized = rot_dists[s] % cts[0]->GetNumSlots();
     if (normalized < 0) normalized += cts[0]->GetNumSlots();
@@ -1302,11 +1313,9 @@ void Context<word>::HoistedRotBatch(
       key_views.push_back(rot_keys[s]->ConstViewVector(d, prime_offset));
 
     elem_handler_.MultKeyFusedStoredBatch(
-        accum_views, np_accum, key_views, modup_const_views, &slices,
+        accum_views[pending], np_accum, key_views, modup_const_views, &slices,
         &active_digits, p_prod.data(), orig_bxs, empty_axs, normalized);
 
-    std::vector<DvView<word>> md_views;
-    md_views.reserve(2 * B);
     for (size_t b = 0; b < B; ++b) {
       res[b][s]->RemoveRx();
       res[b][s]->ModifyNP(a_np);
@@ -1316,12 +1325,14 @@ void Context<word>::HoistedRotBatch(
       auto ax = res[b][s]->AxView();
       md_views.push_back(bx);
       md_views.push_back(ax);
-      md_dst[2 * b] = bx.data();
-      md_dst[2 * b + 1] = ax.data();
+      md_dst.push_back(bx.data());
+      md_dst.push_back(ax.data());
+      md_src.push_back(accum_views[pending][b][0].data());
+      md_src.push_back(accum_views[pending][b][1].data());
     }
-    mod_switcher.ModDownBatch(md_views.data(), md_dst.data(), md_src.data(),
-                              static_cast<int>(2 * B), np_accum);
+    if (++pending == chunk) flush();
   }
+  flush();
 }
 
 template <typename word>
@@ -1427,12 +1438,20 @@ void Context<word>::HMultRescaleBatch(
       return;
     }
   }
-  std::vector<Ct> products;
-  products.reserve(res.size());
+  std::vector<Ct> products(res.size());
+  std::vector<std::vector<DvView<word>>> dst_views(res.size());
+  std::vector<std::vector<DvConstView<word>>> lhs_views(res.size()), rhs_views(res.size());
   for (size_t i = 0; i < res.size(); ++i) {
-    products.emplace_back();
-    Mult(products.back(), *lhs[i], *rhs[i]);
+    Ct &p = products[i];
+    p.ModifyNP(lhs[i]->GetNP());
+    p.PrepareRx();
+    p.SetScale(lhs[i]->GetScale() * rhs[i]->GetScale());
+    p.SetNumSlots(Max(lhs[i]->GetNumSlots(), rhs[i]->GetNumSlots()));
+    dst_views[i] = p.ViewVector();
+    lhs_views[i] = lhs[i]->ConstViewVector(0, true);
+    rhs_views[i] = rhs[i]->ConstViewVector(0, true);
   }
+  elem_handler_.TensorBatch(dst_views, lhs[0]->GetNP(), lhs_views, rhs_views);
   std::vector<const Ct *> product_const_ptrs;
   product_const_ptrs.reserve(products.size());
   for (Ct &product : products) product_const_ptrs.push_back(&product);

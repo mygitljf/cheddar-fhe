@@ -101,6 +101,11 @@ class ElementWiseHandler {
                       const DvConstView<word> &b,
                       cudaStream_t stream = cudaStreamLegacy) const;
 
+  void TensorBatch(
+    std::vector<std::vector<DvView<word>>> &dst, const NPInfo &np,
+    const std::vector<std::vector<DvConstView<word>>> &lhs,
+    const std::vector<std::vector<DvConstView<word>>> &rhs) const;
+
   void Tensor(std::vector<DvView<word>> &dst, const NPInfo &np,
               const std::vector<DvConstView<word>> &src1,
               const std::vector<DvConstView<word>> &src2) const;
