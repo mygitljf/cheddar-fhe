@@ -1428,9 +1428,11 @@ void Context<word>::HMultRescaleBatch(
     HMult(*res[0], *lhs[0], *rhs[0], mult_key, true);
     return;
   }
-  for (size_t i = 1; i < res.size(); ++i) {
-    if (!BatchCompatible(*lhs[0], *lhs[i]) ||
-        !BatchCompatible(*rhs[0], *rhs[i]) ||
+  const bool head_ok = (lhs[0]->GetNP() == rhs[0]->GetNP()) &&
+                       !lhs[0]->HasRx() && !rhs[0]->HasRx();
+  for (size_t i = 0; i < res.size(); ++i) {
+    if (!head_ok || (i > 0 && (!BatchCompatible(*lhs[0], *lhs[i]) ||
+                               !BatchCompatible(*rhs[0], *rhs[i]))) ||
         !(lhs[i]->GetNP() == rhs[i]->GetNP()) || lhs[i]->HasRx() ||
         rhs[i]->HasRx()) {
       for (size_t j = 0; j < res.size(); ++j)

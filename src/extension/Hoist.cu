@@ -30,6 +30,7 @@ __global__ void GiantStoredPermuteAdd4(
   const int i = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
   const int log_degree = cm_log_degree();
   const int limb = i >> log_degree;
+  if (limb >= pack.num_total) return;
   const int key_i = i + (limb >= pack.num_q ? pack.key_extra : 0);
   const uint32_t q = primes[limb];
   const int32_t qi = inv_primes[limb];
