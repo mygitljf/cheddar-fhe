@@ -1,5 +1,6 @@
 #include "extension/Pcmm.h"
 #include "core/Context.h"
+#include "KernelArray.cuh"
 #include "core/Container.h"
 #include "extension/StcFirst.h"
 
@@ -31,8 +32,21 @@ void GrowDeviceBuffer(T *&ptr, std::size_t &capacity, std::size_t needed,
   capacity = needed;
 }
 
+__global__ void DecomposeLinearWeights(
+    const __grid_constant__ detail::KernelArray<int32_t> weights,
+    int count, int planes, int8_t *digits) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= count) return;
+  int64_t value = weights[i];
+  for (int p = 0; p < planes; ++p) {
+    const int8_t digit = static_cast<int8_t>(value & 255);
+    digits[p * count + i] = digit;
+    value = (value - digit) / 256;
+  }
+}
+
 __global__ void GatherCipherComponentKernel(
-    const uint32_t *const *src, const uint32_t *moduli, int primes, int prime,
+    const __grid_constant__ detail::KernelArray<const uint32_t *> src, const uint32_t *moduli, int primes, int prime,
     int inputs, int degree, int planes, int8_t *digits) {
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
   const int m = blockIdx.y;
@@ -50,7 +64,7 @@ __global__ void GatherCipherComponentKernel(
 
 __global__ void RecombineLinearKernel(
     const int32_t *products, const uint32_t *moduli, int primes, int prime,
-    int degree, int rows, int a_planes, int b_planes, uint32_t *const *dst) {
+    int degree, int rows, int a_planes, int b_planes, const __grid_constant__ detail::KernelArray<uint32_t *> dst) {
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
   const int k = blockIdx.y;
   if (i >= degree || k >= rows || prime >= primes) return;
@@ -115,7 +129,6 @@ PcmmEngine::~PcmmEngine() {
   cudaFree(linear_x_);
   cudaFree(linear_wdigits_);
   cudaFree(linear_weights_);
-  cudaFree(linear_moduli_);
   cudaFree(linear_dst_);
   cudaFree(linear_src_);
   if (workspace_) cudaFree(workspace_);
@@ -128,7 +141,6 @@ PcmmEngine::~PcmmEngine() {
 
 void PcmmEngine::EnsureLinearScratch(std::size_t src_count,
                                      std::size_t dst_count,
-                                     std::size_t moduli_count,
                                      std::size_t weight_count,
                                      std::size_t wdigits_count,
                                      std::size_t x_count,
@@ -137,8 +149,6 @@ void PcmmEngine::EnsureLinearScratch(std::size_t src_count,
                    "PCMM persistent source allocation failed");
   GrowDeviceBuffer(linear_dst_, linear_dst_capacity_, dst_count,
                    "PCMM persistent destination allocation failed");
-  GrowDeviceBuffer(linear_moduli_, linear_moduli_capacity_, moduli_count,
-                   "PCMM persistent modulus allocation failed");
   GrowDeviceBuffer(linear_weights_, linear_weight_capacity_, weight_count,
                    "PCMM persistent weight allocation failed");
   GrowDeviceBuffer(linear_wdigits_, linear_wdigits_capacity_, wdigits_count,
@@ -301,28 +311,20 @@ void PcmmEngine::EvalCiphertextLinear(
 
   const std::size_t x_bytes = static_cast<std::size_t>(4) * inner * degree;
   const std::size_t product_count = static_cast<std::size_t>(4) * weight_planes * rows * degree;
-  EnsureLinearScratch(inner, rows, primes, h_weights.size(),
+  EnsureLinearScratch(detail::OverflowEntries(inner), detail::OverflowEntries(rows),
+                      detail::OverflowEntries(h_weights.size()),
                       static_cast<std::size_t>(weight_planes) * h_weights.size(),
                       x_bytes, product_count);
-  auto *d_src = linear_src_;
-  auto *d_dst = linear_dst_;
-  auto *d_moduli = linear_moduli_;
-  auto *d_weights = linear_weights_;
+  const auto *d_moduli = ctx.param_.GetPrimesPtr(np);
   std::vector<const uint32_t *> h_src(inner);
   std::vector<uint32_t *> h_dst(rows);
-  for (int m = 0; m < inner; ++m) h_src[m] = X_cts[m]->bx_.data();
-  for (int k = 0; k < rows; ++k) h_dst[k] = Y_cts[k].bx_.data();
-  CheckCuda(cudaMemcpyAsync(d_src, h_src.data(), inner * sizeof(uint32_t *),
-                            cudaMemcpyHostToDevice, stream), "PCMM source copy failed");
-  CheckCuda(cudaMemcpyAsync(d_moduli, ctx.param_.GetPrimesPtr(np),
-                            primes * sizeof(uint32_t), cudaMemcpyDeviceToDevice, stream),
-            "PCMM modulus copy failed");
-  CheckCuda(cudaMemcpyAsync(d_weights, h_weights.data(),
-                            h_weights.size() * sizeof(int32_t),
-                            cudaMemcpyHostToDevice, stream), "PCMM weight copy failed");
+  const auto packed_weights = detail::KernelArray<int32_t>::Pack(
+      h_weights, linear_weights_, stream);
   auto *d_wdigits = linear_wdigits_;
-  StcFirst::DecomposeWeightToBalancedInt8(d_weights, static_cast<int>(h_weights.size()),
-                                          weight_planes, d_wdigits, stream);
+  const int count = static_cast<int>(h_weights.size());
+  DecomposeLinearWeights<<<(count + 255) / 256, 256, 0, stream>>>(
+      packed_weights, count, weight_planes, d_wdigits);
+  CheckCuda(cudaGetLastError(), "PCMM weight decomposition failed");
 
   auto *d_x = linear_x_;
   auto *d_products = linear_products_;
@@ -331,10 +333,8 @@ void PcmmEngine::EvalCiphertextLinear(
       h_src[m] = component == 0 ? X_cts[m]->bx_.data() : X_cts[m]->ax_.data();
     for (int k = 0; k < rows; ++k)
       h_dst[k] = component == 0 ? Y_cts[k].bx_.data() : Y_cts[k].ax_.data();
-    CheckCuda(cudaMemcpyAsync(d_src, h_src.data(), inner * sizeof(uint32_t *),
-                              cudaMemcpyHostToDevice, stream), "PCMM component pointer copy failed");
-    CheckCuda(cudaMemcpyAsync(d_dst, h_dst.data(), rows * sizeof(uint32_t *),
-                              cudaMemcpyHostToDevice, stream), "PCMM destination pointer copy failed");
+    const auto d_src = detail::KernelArray<const uint32_t *>::Pack(h_src, linear_src_, stream);
+    const auto d_dst = detail::KernelArray<uint32_t *>::Pack(h_dst, linear_dst_, stream);
     for (int prime = 0; prime < primes; ++prime) {
       const int input_planes = 4;
       GatherCipherComponentKernel<<<dim3((degree + 255) / 256, inner), 256, 0, stream>>>(

@@ -52,8 +52,6 @@ class CcmmEngine {
 
  private:
   PcmmEngine core_;
-  uint32_t *moduli_ = nullptr;
-  int32_t *inv_moduli_ = nullptr;
   const uint32_t **a_ptrs_ = nullptr;
   const uint32_t **b_ptrs_ = nullptr;
   uint32_t **c_ptrs_ = nullptr;
@@ -61,8 +59,6 @@ class CcmmEngine {
   int8_t *b_digits_ = nullptr;
   int32_t *products_0_ = nullptr;
   int32_t *products_1_ = nullptr;
-  std::size_t moduli_capacity_ = 0;
-  std::size_t inv_moduli_capacity_ = 0;
   std::size_t a_ptrs_capacity_ = 0;
   std::size_t b_ptrs_capacity_ = 0;
   std::size_t c_ptrs_capacity_ = 0;
@@ -71,7 +67,7 @@ class CcmmEngine {
   std::size_t products_capacity_ = 0;
   std::size_t products_1_capacity_ = 0;
 
-  void EnsureScratch(std::size_t primes, std::size_t entries_a,
+  void EnsureScratch(std::size_t entries_a,
                      std::size_t entries_b, std::size_t entries_c,
                      std::size_t degree);
 };

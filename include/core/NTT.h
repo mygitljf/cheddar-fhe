@@ -42,6 +42,12 @@ class NTTHandler {
   int GetStageMerging(NTTType type, Phase phase) const;
   int GetBlockDim(NTTType type, Phase phase) const;
 
+  template <typename>
+  friend class ModSwitchHandler;
+  void NTTForModUpDigits(const ModUpDigitBatch<word> &batch,
+                         const NPInfo &np, cudaStream_t stream,
+                         bool fuse_conversion, const word *original) const;
+
  public:
   // TODO: allow for different log_degree
   static constexpr int min_log_degree_ = 12;

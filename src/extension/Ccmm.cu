@@ -1,5 +1,6 @@
 #include "extension/Ccmm.h"
 #include "core/Context.h"
+#include "KernelArray.cuh"
 #include "core/Container.h"
 #include "extension/StcFirst.h"
 #include "common/Basic.cuh"
@@ -28,7 +29,7 @@ void GrowDeviceBuffer(T *&ptr, std::size_t &capacity, std::size_t needed,
   capacity = needed;
 }
 
-__global__ void GatherMatrixKernel(const uint32_t *const *src,
+__global__ void GatherMatrixKernel(const __grid_constant__ detail::KernelArray<const uint32_t *> src,
                                    const uint32_t *moduli, int prime,
                                    int entries, int degree, int planes,
                                    int8_t *digits) {
@@ -50,7 +51,7 @@ __global__ void GatherMatrixKernel(const uint32_t *const *src,
 __global__ void RecombineProductKernel(
     const int32_t *first, const int32_t *second, const uint32_t *moduli,
     const int32_t *inv_moduli, int prime, int degree, int entries,
-    int operand_planes, int output_planes, uint32_t *const *dst) {
+    int operand_planes, int output_planes, const __grid_constant__ detail::KernelArray<uint32_t *> dst) {
   const int entry = blockIdx.x * blockDim.x + threadIdx.x;
   const int coefficient = blockIdx.y * blockDim.y + threadIdx.y;
   if (entry >= entries || coefficient >= degree) return;
@@ -94,23 +95,17 @@ CcmmEngine::~CcmmEngine() {
   cudaFree(c_ptrs_);
   cudaFree(b_ptrs_);
   cudaFree(a_ptrs_);
-  cudaFree(inv_moduli_);
-  cudaFree(moduli_);
 }
 
-void CcmmEngine::EnsureScratch(std::size_t primes, std::size_t entries_a,
+void CcmmEngine::EnsureScratch(std::size_t entries_a,
                                std::size_t entries_b, std::size_t entries_c,
                                std::size_t degree) {
   constexpr std::size_t planes = 4;
-  GrowDeviceBuffer(moduli_, moduli_capacity_, primes,
-                   "CCMM persistent modulus allocation failed");
-  GrowDeviceBuffer(inv_moduli_, inv_moduli_capacity_, primes,
-                   "CCMM persistent inverse modulus allocation failed");
-  GrowDeviceBuffer(a_ptrs_, a_ptrs_capacity_, entries_a,
+  GrowDeviceBuffer(a_ptrs_, a_ptrs_capacity_, detail::OverflowEntries(entries_a),
                    "CCMM persistent A pointer allocation failed");
-  GrowDeviceBuffer(b_ptrs_, b_ptrs_capacity_, entries_b,
+  GrowDeviceBuffer(b_ptrs_, b_ptrs_capacity_, detail::OverflowEntries(entries_b),
                    "CCMM persistent B pointer allocation failed");
-  GrowDeviceBuffer(c_ptrs_, c_ptrs_capacity_, entries_c,
+  GrowDeviceBuffer(c_ptrs_, c_ptrs_capacity_, detail::OverflowEntries(entries_c),
                    "CCMM persistent C pointer allocation failed");
   GrowDeviceBuffer(a_digits_, a_digits_capacity_, planes * degree * entries_a,
                    "CCMM persistent A digit allocation failed");
@@ -181,16 +176,9 @@ void CcmmEngine::EvalCiphertextMatMul(
     C_cts.back().SetScale(a_scale * b_scale);
   }
 
-  EnsureScratch(primes, entries_a, entries_b, entries_c, degree);
-  auto *d_moduli = moduli_;
-  auto *d_inv_moduli = inv_moduli_;
-  auto *d_a_ptrs = a_ptrs_;
-  auto *d_b_ptrs = b_ptrs_;
-  auto *d_c_ptrs = c_ptrs_;
-  CheckCuda(cudaMemcpyAsync(d_moduli, ctx.param_.GetPrimesPtr(np), primes * sizeof(uint32_t),
-                            cudaMemcpyDeviceToDevice, stream), "CCMM modulus copy failed");
-  CheckCuda(cudaMemcpyAsync(d_inv_moduli, ctx.param_.GetInvPrimesPtr(np), primes * sizeof(int32_t),
-                            cudaMemcpyDeviceToDevice, stream), "CCMM inv modulus copy failed");
+  EnsureScratch(entries_a, entries_b, entries_c, degree);
+  const auto *d_moduli = ctx.param_.GetPrimesPtr(np);
+  const auto *d_inv_moduli = ctx.param_.GetInvPrimesPtr(np);
   std::vector<const uint32_t *> h_a(entries_a), h_b(entries_b);
   std::vector<uint32_t *> h_c(entries_c);
   auto *d_a = a_digits_;
@@ -208,8 +196,7 @@ void CcmmEngine::EvalCiphertextMatMul(
                                             : ct.rx_.data();
       }
     }
-    CheckCuda(cudaMemcpyAsync(d_c_ptrs, h_c.data(), entries_c * sizeof(uint32_t *),
-                              cudaMemcpyHostToDevice, stream), "CCMM output pointer copy failed");
+    return detail::KernelArray<uint32_t *>::Pack(h_c, c_ptrs_, stream);
   };
   for (int prime = 0; prime < primes; ++prime) {
     const int planes = 4;
@@ -225,8 +212,8 @@ void CcmmEngine::EvalCiphertextMatMul(
           h_b[c_idx * inner + m] = b_ax ? ct->ax_.data() : ct->bx_.data();
         }
       }
-      CheckCuda(cudaMemcpyAsync(d_a_ptrs, h_a.data(), entries_a * sizeof(uint32_t *), cudaMemcpyHostToDevice, stream), "CCMM A pointer copy failed");
-      CheckCuda(cudaMemcpyAsync(d_b_ptrs, h_b.data(), entries_b * sizeof(uint32_t *), cudaMemcpyHostToDevice, stream), "CCMM B pointer copy failed");
+      const auto d_a_ptrs = detail::KernelArray<const uint32_t *>::Pack(h_a, a_ptrs_, stream);
+      const auto d_b_ptrs = detail::KernelArray<const uint32_t *>::Pack(h_b, b_ptrs_, stream);
       GatherMatrixKernel<<<dim3((entries_a + 15) / 16, (degree + 15) / 16), gather_block, 0, stream>>>(
           d_a_ptrs, d_moduli, prime, entries_a, degree, planes, d_a);
       GatherMatrixKernel<<<dim3((entries_b + 15) / 16, (degree + 15) / 16), gather_block, 0, stream>>>(
@@ -247,18 +234,18 @@ void CcmmEngine::EvalCiphertextMatMul(
       }
     };
     // 1. bx = sum_k b_A * b_B
-    copy_c_ptrs(0);
+    auto d_c_ptrs = copy_c_ptrs(0);
     run_product(false, false, d_c0);
     RecombineProductKernel<<<dim3((entries_c + 15) / 16, (degree + 15) / 16), gather_block, 0, stream>>>(
         d_c0, nullptr, d_moduli, d_inv_moduli, prime, degree, entries_c, planes, 2 * planes - 1, d_c_ptrs);
     // 2. ax = sum_k (b_A * a_B + a_A * b_B)
-    copy_c_ptrs(1);
+    d_c_ptrs = copy_c_ptrs(1);
     run_product(false, true, d_c0);
     run_product(true, false, d_c1);
     RecombineProductKernel<<<dim3((entries_c + 15) / 16, (degree + 15) / 16), gather_block, 0, stream>>>(
         d_c0, d_c1, d_moduli, d_inv_moduli, prime, degree, entries_c, planes, 2 * planes - 1, d_c_ptrs);
     // 3. rx = sum_k a_A * a_B
-    copy_c_ptrs(2);
+    d_c_ptrs = copy_c_ptrs(2);
     run_product(true, true, d_c0);
     RecombineProductKernel<<<dim3((entries_c + 15) / 16, (degree + 15) / 16), gather_block, 0, stream>>>(
         d_c0, nullptr, d_moduli, d_inv_moduli, prime, degree, entries_c, planes, 2 * planes - 1, d_c_ptrs);

@@ -750,35 +750,6 @@ void ModSwitchHandler<word>::ModUpWorker(
   const word *primes = param_.GetPrimesPtr(np);
   const signed_word *inv_primes = param_.GetInvPrimesPtr(np);
 
-  if (original_slices == nullptr) {
-    if (beta_ <= 8) {
-      constexpr int kVec = 16 / sizeof(word);
-      const int copy_units = (num_aux_ * degree) / kVec;
-      dim3 copy_grid(DivCeil(copy_units, 256), active_beta);
-      kernel::CopyModUpQCompact8<word><<<copy_grid, 256, 0, stream>>>(
-          dst.at(0).data(), dst.at(1 < active_beta ? 1 : 0).data(),
-          dst.at(2 < active_beta ? 2 : 0).data(),
-          dst.at(3 < active_beta ? 3 : 0).data(),
-          dst.at(4 < active_beta ? 4 : 0).data(),
-          dst.at(5 < active_beta ? 5 : 0).data(),
-          dst.at(6 < active_beta ? 6 : 0).data(),
-          dst.at(7 < active_beta ? 7 : 0).data(), src.data(), active_beta, num_aux_,
-          num_q_primes, prime_offset, degree);
-    } else {
-      for (int i = 0; i < active_beta; ++i) {
-        int seg_start = i * num_aux_;
-        int seg_end = Min((i + 1) * num_aux_, padded_num_q_primes);
-        if (seg_end <= prime_offset) continue;
-        seg_start = Max(seg_start - prime_offset, 0);
-        seg_end -= prime_offset;
-        cudaMemcpyAsync(dst.at(i).data() + seg_start * degree,
-                        src.data() + seg_start * degree,
-                        static_cast<size_t>(seg_end - seg_start) * degree * sizeof(word),
-                        cudaMemcpyDeviceToDevice, stream);
-      }
-    }
-  }
-
   ModUpDigitBatch<word> batch{};
   int max_src_len = 0;
   int max_dst_len = 0;
@@ -809,7 +780,49 @@ void ModSwitchHandler<word>::ModUpWorker(
     }
   }
 
-  if (ModUpDigitBatchEnabled() && batch.count > 1 && beta_ <= 8) {
+  const bool batch_enabled = ModUpDigitBatchEnabled() && beta_ <= 8;
+  const char *toggle = std::getenv("CHEDDAR_FUSED_MODUP");
+  if (batch_enabled && batch.count > 0 && std::is_same_v<word, uint32_t> &&
+      param_.log_degree_ == 16 && kFuseMontgomery &&
+      CHEDDAR_NTT16_FWD_P1_BATCH == 4 && CHEDDAR_NTT16_FWD_P2_BATCH == 0 &&
+      CHEDDAR_NTT16_FWD_P2_MERGE == 3 &&
+      max_src_len <= ModUpDigitBatch<word>::kMaxFusedSrcLen &&
+      (toggle == nullptr || std::strcmp(toggle, "0") != 0)) {
+    ntt_handler_.NTTForModUpDigits(batch, np, stream, true,
+                                   original_slices ? nullptr : src.data());
+    return;
+  }
+
+  if (original_slices == nullptr) {
+    if (beta_ <= 8) {
+      constexpr int kVec = 16 / sizeof(word);
+      const int copy_units = (num_aux_ * degree) / kVec;
+      dim3 copy_grid(DivCeil(copy_units, 256), active_beta);
+      kernel::CopyModUpQCompact8<word><<<copy_grid, 256, 0, stream>>>(
+          dst.at(0).data(), dst.at(1 < active_beta ? 1 : 0).data(),
+          dst.at(2 < active_beta ? 2 : 0).data(),
+          dst.at(3 < active_beta ? 3 : 0).data(),
+          dst.at(4 < active_beta ? 4 : 0).data(),
+          dst.at(5 < active_beta ? 5 : 0).data(),
+          dst.at(6 < active_beta ? 6 : 0).data(),
+          dst.at(7 < active_beta ? 7 : 0).data(), src.data(), active_beta, num_aux_,
+          num_q_primes, prime_offset, degree);
+    } else {
+      for (int i = 0; i < active_beta; ++i) {
+        int seg_start = i * num_aux_;
+        int seg_end = Min((i + 1) * num_aux_, padded_num_q_primes);
+        if (seg_end <= prime_offset) continue;
+        seg_start = Max(seg_start - prime_offset, 0);
+        seg_end -= prime_offset;
+        cudaMemcpyAsync(dst.at(i).data() + seg_start * degree,
+                        src.data() + seg_start * degree,
+                        static_cast<size_t>(seg_end - seg_start) * degree * sizeof(word),
+                        cudaMemcpyDeviceToDevice, stream);
+      }
+    }
+  }
+
+  if (batch_enabled && batch.count > 1) {
     dim3 grid_dim(degree / kUnrollNumber / kNumThreadsX,
                   DivCeil(max_dst_len, kLimbBatching * kNumThreadsY),
                   batch.count);

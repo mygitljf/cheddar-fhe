@@ -5,6 +5,7 @@
 #include "common/PrimeUtils.h"
 #include "common/PtrList.h"
 #include "core/NTT.h"
+#include "core/FusedModUp.cuh"
 #include "core/ModSwitch.h"
 #include "core/NTTUtils.cuh"
 #include "core/FusedModDown.cuh"
@@ -727,19 +728,34 @@ __global__ void NTTPhase2(make_signed_t<word> *dst, const word *primes,
                                   src.extra_);
 }
 
-template <typename word, int log_degree>
+template <typename word, int log_degree, bool fused = false>
 __global__ void NTTPhase2ModUpDigits(
     const word *primes, const make_signed_t<word> *inv_primes,
     const word *twiddle_factors, const word *twiddle_factors_msb,
     int tw_y_extra, int num_q_primes,
-    ModUpNTTBatch<make_signed_t<word>> batch) {
+    ModUpNTTBatch<make_signed_t<word>> batch, const word *original = nullptr) {
+  using Config = NTTLaunchConfig<log_degree, NTTType::NTT, Phase::Phase2>;
   const int d = blockIdx.z;
-  if (d >= batch.count || static_cast<int>(blockIdx.y) >= batch.dst_len[d])
+  if (d >= batch.count) return;
+  const int extra_row = static_cast<int>(blockIdx.y) - batch.dst_len[d];
+  if (extra_row >= 0) {
+    if (fused && original != nullptr) {
+      constexpr int elems = 1 << Config::StageMerging();
+      const int y = batch.skip_start[d] + extra_row;
+      const int offset = (y << log_degree) + (blockIdx.x * blockDim.x + threadIdx.x) * elems;
+      basic::VectorizedMove<word, elems>(
+          reinterpret_cast<word *>(batch.dst[d]) + offset, original + offset);
+    }
     return;
+  }
+  // Additional complete radix groups occupy adjacent shared-memory rows.
+  // Phase2Body already scales its output and twiddle indices by blockDim.x.
+  const int input_offset = fused ? blockIdx.x * Config::BlockDim() *
+                                     (1 << Config::StageMerging()) : 0;
   NTTPhase2Body<word, log_degree>(batch.dst[d], primes, inv_primes,
                                   twiddle_factors, twiddle_factors_msb,
                                   tw_y_extra, num_q_primes, batch.skip_start[d],
-                                  batch.skip_end[d], batch.dst[d], 0);
+                                  batch.skip_end[d], batch.dst[d] + input_offset, 0);
 }
 
 // We can safely assume that skip_start = 0, skip_end = 0, and all extra = 0
@@ -1446,6 +1462,13 @@ template <typename word>
 void NTTHandler<word>::NTTForModUpDigits(const ModUpDigitBatch<word> &batch,
                                          const NPInfo &np,
                                          cudaStream_t stream) const {
+  NTTForModUpDigits(batch, np, stream, false, nullptr);
+}
+
+template <typename word>
+void NTTHandler<word>::NTTForModUpDigits(const ModUpDigitBatch<word> &batch,
+                                         const NPInfo &np, cudaStream_t stream,
+                                         bool fuse_conversion, const word *original) const {
   if (batch.count <= 0) return;
   AssertTrue(batch.count <= ModUpDigitBatch<word>::kMaxDigits,
              "NTTForModUpDigits: batch count exceeds descriptor capacity");
@@ -1464,6 +1487,7 @@ void NTTHandler<word>::NTTForModUpDigits(const ModUpDigitBatch<word> &batch,
   kernel::ModUpNTTBatch<signed_word> ntt_batch{};
   ntt_batch.count = batch.count;
   int max_dst_len = 0;
+  int max_src_len = 0;
   for (int d = 0; d < batch.count; ++d) {
     AssertTrue(batch.skip_start[d] >= 0 && batch.skip_start[d] < num_q_primes &&
                    batch.skip_end[d] >= batch.skip_start[d] &&
@@ -1474,6 +1498,7 @@ void NTTHandler<word>::NTTForModUpDigits(const ModUpDigitBatch<word> &batch,
     ntt_batch.skip_end[d] = batch.skip_end[d];
     ntt_batch.dst_len[d] =
         num_total_primes - (batch.skip_end[d] - batch.skip_start[d]);
+    max_src_len = Max(max_src_len, batch.src_len[d]);
     max_dst_len = Max(max_dst_len, ntt_batch.dst_len[d]);
   }
   if (max_dst_len <= 0) return;
@@ -1486,6 +1511,17 @@ void NTTHandler<word>::NTTForModUpDigits(const ModUpDigitBatch<word> &batch,
   int shared_mem_size = block_dim * (1 << stage_merging) * sizeof(word);
   constexpr_for<min_log_degree_, max_log_degree_ + 1>([&](auto j) {
     if (log_degree != j) return;
+    if constexpr (std::is_same_v<word, uint32_t> && j == 16 && kFuseMontgomery) {
+      if (fuse_conversion) {
+        constexpr int limbs = 2;
+        dim3 tiled_grid(grid_dim.x, DivCeil(max_dst_len, limbs), grid_dim.z);
+        const int bytes = limbs * (shared_mem_size + max_src_len * sizeof(word));
+        kernel::FusedModSwitchNTTPhase1ModUpDigits<j, limbs>
+            <<<tiled_grid, block_dim, bytes, stream>>>(
+                primes, inv_primes, tw_ptr, main_left, num_q_primes, batch);
+        return;
+      }
+    }
     if constexpr (kFuseMontgomery) {
       kernel::NTTPhase1ModUpDigits<word, j>
           <<<grid_dim, block_dim, shared_mem_size, stream>>>(
@@ -1503,12 +1539,22 @@ void NTTHandler<word>::NTTForModUpDigits(const ModUpDigitBatch<word> &batch,
 
   // Phase 2 (grid.z = batch.count)
   block_dim = GetBlockDim(NTTType::NTT, Phase::Phase2);
+  if (fuse_conversion) block_dim *= 2;
   stage_merging = GetStageMerging(NTTType::NTT, Phase::Phase2);
   grid_dim = dim3(param_.degree_ / (1 << stage_merging) / block_dim,
-                  max_dst_len, batch.count);
+                  original ? num_total_primes : max_dst_len, batch.count);
   shared_mem_size = block_dim * (1 << stage_merging) * sizeof(word);
   constexpr_for<min_log_degree_, max_log_degree_ + 1>([&](auto j) {
     if (log_degree != j) return;
+    if constexpr (std::is_same_v<word, uint32_t> && j == 16 && kFuseMontgomery) {
+      if (fuse_conversion) {
+        kernel::NTTPhase2ModUpDigits<word, j, true>
+            <<<grid_dim, block_dim, shared_mem_size, stream>>>(
+                primes, inv_primes, tw_ptr, tw_msb_ptr, main_left, num_q_primes,
+                ntt_batch, original);
+        return;
+      }
+    }
     kernel::NTTPhase2ModUpDigits<word, j>
         <<<grid_dim, block_dim, shared_mem_size, stream>>>(
             primes, inv_primes, tw_ptr, tw_msb_ptr, main_left, num_q_primes,

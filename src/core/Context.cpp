@@ -821,6 +821,8 @@ void Context<word>::MultKeyNoModDown(Ct &accum, const Ct &a,
   // Mod-up result preparation
   std::vector<Dv> mod_up_result;
   std::vector<DvView<word>> mod_up_result_view;
+  mod_up_result.reserve(beta);
+  mod_up_result_view.reserve(beta);
   for (int i = 0; i < beta; i++) {
     int prime_index_end = Min((i + 1) * num_aux, padded_num_q);
     if (prime_index_end <= prime_offset) {

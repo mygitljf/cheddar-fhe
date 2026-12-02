@@ -94,14 +94,12 @@ class PcmmEngine {
   // steady-state calls do not enter the CUDA allocator.
   const uint32_t **linear_src_ = nullptr;
   uint32_t **linear_dst_ = nullptr;
-  uint32_t *linear_moduli_ = nullptr;
   int32_t *linear_weights_ = nullptr;
   int8_t *linear_wdigits_ = nullptr;
   int8_t *linear_x_ = nullptr;
   int32_t *linear_products_ = nullptr;
   std::size_t linear_src_capacity_ = 0;
   std::size_t linear_dst_capacity_ = 0;
-  std::size_t linear_moduli_capacity_ = 0;
   std::size_t linear_weight_capacity_ = 0;
   std::size_t linear_wdigits_capacity_ = 0;
   std::size_t linear_x_capacity_ = 0;
@@ -111,7 +109,7 @@ class PcmmEngine {
                    std::ptrdiff_t stride_a, std::ptrdiff_t stride_b,
                    std::ptrdiff_t stride_c);
   void EnsureLinearScratch(std::size_t src_count, std::size_t dst_count,
-                           std::size_t moduli_count, std::size_t weight_count,
+                           std::size_t weight_count,
                            std::size_t wdigits_count, std::size_t x_count,
                            std::size_t products_count);
 };
