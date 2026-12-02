@@ -997,6 +997,17 @@ void ModSwitchHandler<word>::ModUpForHoistBatch(
       }
     }
 
+    const char *toggle = std::getenv("CHEDDAR_FUSED_MODUP");
+    if (batch.count > 0 && std::is_same_v<word, uint32_t> &&
+        param_.log_degree_ == 16 && kFuseMontgomery &&
+        CHEDDAR_NTT16_FWD_P1_BATCH == 4 && CHEDDAR_NTT16_FWD_P2_BATCH == 0 &&
+        CHEDDAR_NTT16_FWD_P2_MERGE == 3 &&
+        max_src_len <= ModUpDigitBatch<word>::kMaxFusedSrcLen &&
+        (toggle == nullptr || std::strcmp(toggle, "0") != 0)) {
+      ntt_handler_.NTTForModUpDigits(batch, np_full, stream, true, nullptr);
+      continue;
+    }
+
     dim3 grid_dim(degree / kUnrollNumber / kNumThreadsX,
                   DivCeil(max_dst_len, kLimbBatching * kNumThreadsY),
                   batch.count);
