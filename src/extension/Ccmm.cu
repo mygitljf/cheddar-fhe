@@ -252,10 +252,19 @@ void CcmmEngine::EvalCiphertextMatMul(
   }
   CheckCuda(cudaStreamSynchronize(stream), "CCMM encrypted evaluation failed");
   if (rescale) {
-    for (auto &ct : C_cts) {
-      Ciphertext<uint32_t> reduced;
-      ctx.RelinearizeRescale(reduced, ct, mult_key);
-      ct = std::move(reduced);
+    // Release each pair of degree-two inputs before processing the next pair.
+    for (size_t i = 0; i < C_cts.size();) {
+      const size_t count = std::min<size_t>(2, C_cts.size() - i);
+      std::vector<const Ciphertext<uint32_t> *> inputs;
+      std::vector<Ciphertext<uint32_t> *> outputs;
+      Ciphertext<uint32_t> reduced[2];
+      for (size_t j = 0; j < count; ++j) {
+        inputs.push_back(&C_cts[i + j]);
+        outputs.push_back(&reduced[j]);
+      }
+      ctx.RelinearizeRescaleBatch(outputs, inputs, mult_key);
+      for (size_t j = 0; j < count; ++j) C_cts[i + j] = std::move(reduced[j]);
+      i += count;
     }
   }
 }

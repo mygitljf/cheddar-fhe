@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdlib>
 #include <memory>
 #include <vector>
 
@@ -13,6 +14,11 @@
 #include "core/Parameter.h"
 
 namespace cheddar {
+
+inline bool BatchKeySwitchEnabled() {
+  const char *value = std::getenv("CHEDDAR_BATCH_KS");
+  return value == nullptr || std::atoi(value) != 0;
+}
 
 template <typename word>
 class Context {

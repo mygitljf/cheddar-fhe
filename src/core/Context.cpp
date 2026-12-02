@@ -24,6 +24,21 @@ bool BatchCompatible(const Ciphertext<word> &first,
   return BatchCompatible(first, lhs) && BatchCompatible(first, rhs);
 }
 
+// Materialized seeded keys use the same multiply as stored keys. A compact
+// seeded key supplies only bx here and regenerates ax in the CUDA kernel.
+template <typename word>
+auto BatchKeyViews(const EvaluationKey<word> &key, const std::vector<int> &digits,
+                   int prime_offset, int degree) {
+  std::vector<std::vector<DvConstView<word>>> views;
+  for (int d : digits) {
+    views.push_back({key.BxConstView(d, prime_offset)});
+    if (!key.ax_.empty())
+      views.back().push_back(key.ax_.at(d).ConstView(key.GetNP().num_aux_ * degree,
+                                                    prime_offset * degree));
+  }
+  return views;
+}
+
 }  // namespace
 
 template <typename word>
@@ -927,7 +942,7 @@ void Context<word>::MultKeyNoModDownBatch(
       CanUseHoistOriginalSlices<word>(level, beta, prime_offset, num_aux,
                                       param_.degree_, key.IsSeeded());
 
-  if (B < 2 || key.IsSeeded() || a_np.num_aux_ != 0 || level == -1 ||
+  if (B < 2 || !BatchKeySwitchEnabled() || a_np.num_aux_ != 0 || level == -1 ||
       !can_fuse || !use_original) {
     for (const Ct *ct : cts) {
       accum.emplace_back();
@@ -966,10 +981,7 @@ void Context<word>::MultKeyNoModDownBatch(
   mod_switcher.ModUpForHoistBatch(mod_up_views, src_views, slices,
                                   cudaStreamLegacy);
 
-  std::vector<std::vector<DvConstView<word>>> key_views;
-  key_views.reserve(active_digits.size());
-  for (int d : active_digits)
-    key_views.push_back(key.ConstViewVector(d, prime_offset));
+  const auto key_views = BatchKeyViews(key, active_digits, prime_offset, param_.degree_);
 
   std::vector<std::vector<DvConstView<word>>> modup_const_views(B);
   std::vector<std::vector<DvView<word>>> accum_views(B);
@@ -993,9 +1005,10 @@ void Context<word>::MultKeyNoModDownBatch(
     if (has_rx) orig_axs[b] = cts[b]->AxConstView().data();
   }
 
-  elem_handler_.MultKeyFusedStoredBatch(
+  elem_handler_.MultKeyFusedBatch(
       accum_views, np_accum, key_views, modup_const_views, &slices,
-      &active_digits, p_prod.data(), orig_bxs, orig_axs, permute_amount);
+      &active_digits, p_prod.data(), orig_bxs, orig_axs, permute_amount,
+      key.ax_.empty() ? key.Seed() : nullptr, prime_offset * param_.degree_);
 }
 
 template <typename word>
@@ -1194,7 +1207,7 @@ void Context<word>::HoistedRotBatch(
       AssertTrue(res[b][s] != nullptr, "HoistedRotBatch: null dst");
   }
   NPInfo a_np = cts[0]->GetNP();
-  bool fast_ok = (B >= 2) && (a_np.num_aux_ == 0) && !cts[0]->HasRx();
+  bool fast_ok = BatchKeySwitchEnabled() && (B >= 2) && (a_np.num_aux_ == 0) && !cts[0]->HasRx();
   for (size_t b = 1; fast_ok && b < B; ++b) {
     if (!BatchCompatible(*cts[0], *cts[b])) fast_ok = false;
   }
@@ -1206,7 +1219,7 @@ void Context<word>::HoistedRotBatch(
     if (level == -1) fast_ok = false;
   }
   for (size_t s = 0; fast_ok && s < S; ++s) {
-    if (rot_keys[s] == nullptr || rot_keys[s]->IsSeeded() ||
+    if (rot_keys[s] == nullptr ||
         rot_keys[s]->GetNP().num_aux_ != num_aux) {
       fast_ok = false;
     }
@@ -1309,14 +1322,13 @@ void Context<word>::HoistedRotBatch(
       for (size_t b = 0; b < B; ++b) Copy(*res[b][s], *cts[b]);
       continue;
     }
-    std::vector<std::vector<DvConstView<word>>> key_views;
-    key_views.reserve(active_digits.size());
-    for (int d : active_digits)
-      key_views.push_back(rot_keys[s]->ConstViewVector(d, prime_offset));
+    const auto &key = *rot_keys[s];
+    const auto key_views = BatchKeyViews(key, active_digits, prime_offset, param_.degree_);
 
-    elem_handler_.MultKeyFusedStoredBatch(
+    elem_handler_.MultKeyFusedBatch(
         accum_views[pending], np_accum, key_views, modup_const_views, &slices,
-        &active_digits, p_prod.data(), orig_bxs, empty_axs, normalized);
+        &active_digits, p_prod.data(), orig_bxs, empty_axs, normalized,
+        key.ax_.empty() ? key.Seed() : nullptr, prime_offset * param_.degree_);
 
     for (size_t b = 0; b < B; ++b) {
       res[b][s]->RemoveRx();

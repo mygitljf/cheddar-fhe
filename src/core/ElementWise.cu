@@ -47,10 +47,25 @@ __device__ void StoreKeyResult(word *dst, const Coefficients<word, width> &v,
                                int i, int log_degree, uint32_t factor) {
   if constexpr (permute) {
     const int mask = (1 << log_degree) - 1;
-#pragma unroll
-    for (int l = 0; l < width; ++l) {
-      const uint32_t rev = basic::BitReverse((i + l) & mask, log_degree + 1) + 1;
-      dst[(i & ~mask) + basic::BitReverse(rev * factor - 1, log_degree + 1)] = v.lane[l];
+    const uint32_t rev = basic::BitReverse(i & mask, log_degree + 1) + 1;
+    const int idx = (i & ~mask) + basic::BitReverse(rev * factor - 1, log_degree + 1);
+    if constexpr (width == 4) {
+      // In bit-reversed order an odd automorphism maps an aligned quartet
+      // onto another aligned quartet. In the top two exponent bits it acts
+      // as r -> carry + factor*r (mod 4). Order the lanes before one store.
+      const bool swap01 = idx & 1;
+      const bool swap23 = swap01 ^ (((idx ^ factor) >> 1) & 1);
+      const word lo0 = swap01 ? v.lane[1] : v.lane[0];
+      const word lo1 = swap01 ? v.lane[0] : v.lane[1];
+      const word hi0 = swap23 ? v.lane[3] : v.lane[2];
+      const word hi1 = swap23 ? v.lane[2] : v.lane[3];
+      const bool swap_pairs = idx & 2;
+      Coefficients<word, 4> ordered{{swap_pairs ? hi0 : lo0, swap_pairs ? hi1 : lo1,
+                                     swap_pairs ? lo0 : hi0, swap_pairs ? lo1 : hi1}};
+      ordered.Store(dst + (idx & ~3));
+    } else {
+      static_assert(width == 1);
+      dst[idx] = v.lane[0];
     }
   } else {
     v.Store(dst + i);
@@ -191,77 +206,71 @@ __global__ void MultKeyFusedStoredBatchKernel(
   }
 }
 
-template <typename word, int kBatch, bool use_original_slices, bool has_rx,
-          bool do_permute>
+struct SeededBatchKey {
+  uint32_t seed[8];
+  int digits[5];
+  int front_offset;
+};
+
+// A lane regenerates eight coefficients separated by a warp. For each
+// coefficient both EVK components are reused across the ciphertext tile.
+template <int kBatch, bool has_rx, bool do_permute>
 __global__ void PAccumSeededBatchKernel(
-    MultKeyStoredBatchParams<word, kBatch> params,
-    const uint32_t (*seeds)[8], const int *digits, const word *primes,
-    const make_signed_t<word> *inv_primes, int num_q_primes, int degree,
-    int total_primes, int front_offset) {
-  const size_t t = blockIdx.x * blockDim.x + threadIdx.x;
-  const size_t i = (t / 32) * 256 + (t % 32);
-  if (i >= size_t(total_primes) * degree) return;
-  const int prime_index = static_cast<int>(i / degree);
-  const word q = basic::StreamingLoadConst(primes + prime_index);
-  const auto qi = basic::StreamingLoadConst(inv_primes + prime_index);
-  const bool aux_part = prime_index >= num_q_primes;
-  word rb[kBatch] = {};
-  word ra[kBatch] = {};
-#pragma unroll
-  for (int d = 0; d < 5; ++d) {
-    if (d >= params.num_digits) break;
-    const auto digit = params.digits[d];
-    const size_t key_i = i + (aux_part ? digit.key_extra : 0);
-    const size_t mod_i = i + (aux_part ? params.modup_extra[0][d] : 0);
+    const __grid_constant__ MultKeyStoredBatchParams<uint32_t, kBatch> params,
+    const __grid_constant__ SeededBatchKey key, const uint32_t *primes,
+    const int32_t *inv_primes, int num_q_primes) {
+  const int t = blockIdx.x * blockDim.x + threadIdx.x;
+  const int i = (t / 32) * 256 + t % 32;
+  const int log_degree = cm_log_degree();
+  const int limb = i >> log_degree;
+  const uint32_t q = primes[limb];
+  const int32_t qi = inv_primes[limb];
+  const bool aux = limb >= num_q_primes;
+  uint32_t rb[kBatch][8]{}, ra[kBatch][8]{};
+#pragma unroll 1
+  for (int d = 0; d < params.num_digits; ++d) {
+    const auto &digit = params.digits[d];
+    const int key_i = i + (aux ? digit.key_extra : 0);
+    const int absolute = key_i + key.front_offset;
     uint32_t random[8];
-    seeded::Random8(random, seeds[d], static_cast<uint32_t>(
-        ((key_i + size_t(front_offset)) / 256) * 32 +
-        (key_i + size_t(front_offset)) % 32),
-        static_cast<uint32_t>(digits[d]), q);
+    seeded::Random8(random, key.seed, (absolute / 256) * 32 + absolute % 32,
+                    key.digits[d], q);
 #pragma unroll
-    for (int b = 0; b < kBatch; ++b) {
-      const word *m_ptr = params.modup[b][d];
-      size_t digit_i = mod_i;
-      if constexpr (use_original_slices) {
-        if (params.orig_ptr[b][d] != nullptr &&
-            prime_index >= params.orig_start[b][d] &&
-            prime_index < params.orig_end[b][d]) {
-          m_ptr = params.orig_ptr[b][d];
-          digit_i = i;
-        }
+    for (int v = 0; v < 8; ++v) {
+      const uint32_t kb = digit.bx[key_i + v * 32];
+#pragma unroll
+      for (int b = 0; b < kBatch; ++b) {
+        const bool orig = limb >= params.orig_start[b][d] && limb < params.orig_end[b][d];
+        const auto *src = orig ? params.orig_ptr[b][d] : params.modup[b][d];
+        const int extra = !orig && aux ? params.modup_extra[b][d] : 0;
+        const uint32_t m = src[i + v * 32 + extra];
+        rb[b][v] = basic::Add(rb[b][v], basic::MultMontgomery(m, kb, q, qi), q);
+        ra[b][v] = basic::Add(ra[b][v], basic::MultMontgomery(m, random[v], q, qi), q);
       }
-      const word m = basic::StreamingLoad(m_ptr + digit_i);
-      const word bx = basic::StreamingLoad(digit.bx + key_i);
-      rb[b] = basic::Add(rb[b], basic::MultMontgomery(m, bx, q, qi), q);
-      ra[b] = basic::Add(ra[b], basic::MultMontgomery(
-          m, static_cast<word>(random[(b + d) & 7]), q, qi), q);
     }
   }
-  const bool add_orig = (prime_index < num_q_primes) && params.p_prod != nullptr;
-  const word pp = add_orig ? basic::StreamingLoadConst(
-      params.p_prod + prime_index) : 0;
 #pragma unroll
-  for (int b = 0; b < kBatch; ++b) {
-    if (add_orig && params.add_bx[b] != nullptr) {
-      const word ob = basic::StreamingLoad(params.add_bx[b] + i);
-      rb[b] = basic::Add(rb[b], basic::MultMontgomery(ob, pp, q, qi), q);
-    }
-    if constexpr (has_rx) {
-      if (add_orig && params.add_ax[b] != nullptr) {
-        const word oa = basic::StreamingLoad(params.add_ax[b] + i);
-        ra[b] = basic::Add(ra[b], basic::MultMontgomery(oa, pp, q, qi), q);
-      }
-    }
-    int dst_idx = static_cast<int>(i);
+  for (int v = 0; v < 8; ++v) {
+    const int src = i + v * 32;
+    int dst = src;
     if constexpr (do_permute) {
-      const int log_degree = cm_log_degree();
-      const uint32_t x = static_cast<uint32_t>(i & (degree - 1));
-      const uint32_t xr = basic::BitReverse(x, log_degree + 1) + 1;
-      dst_idx = (prime_index << log_degree) + static_cast<int>(basic::BitReverse(
-          xr * params.inv_galois_factor - 1, log_degree + 1));
+      const int mask = (1 << log_degree) - 1;
+      const uint32_t rev = basic::BitReverse(src & mask, log_degree + 1) + 1;
+      dst = (src & ~mask) + basic::BitReverse(rev * params.inv_galois_factor - 1,
+                                              log_degree + 1);
     }
-    params.dst_b[b][dst_idx] = rb[b];
-    params.dst_a[b][dst_idx] = ra[b];
+#pragma unroll
+    for (int b = 0; b < kBatch; ++b) {
+      if (!aux && params.p_prod) {
+        const auto pp = params.p_prod[limb];
+        if (params.add_bx[b])
+          rb[b][v] = basic::Add(rb[b][v], basic::MultMontgomery(params.add_bx[b][src], pp, q, qi), q);
+        if constexpr (has_rx)
+          ra[b][v] = basic::Add(ra[b][v], basic::MultMontgomery(params.add_ax[b][src], pp, q, qi), q);
+      }
+      params.dst_b[b][dst] = rb[b][v];
+      params.dst_a[b][dst] = ra[b][v];
+    }
   }
 }
 
@@ -2221,20 +2230,6 @@ void ElementWiseHandler<word>::MultKeyFusedStored(
   }
 }
 
-// Keep the supported chunk widths in the fatbin even when a particular
-// application run only exercises a single ciphertext.  The explicit
-// instantiations are deliberately limited to two lanes because that is the
-// largest width that remains register-resident on sm_80 for every flag
-// combination.
-template __global__ void kernel::MultKeyFusedStoredBatchKernel<uint32_t, 2, false, false, true>(
-    kernel::MultKeyStoredBatchParams<uint32_t, 2>, const uint32_t*, const int32_t*, int);
-template __global__ void kernel::MultKeyFusedStoredBatchKernel<uint32_t, 2, false, true, true>(
-    kernel::MultKeyStoredBatchParams<uint32_t, 2>, const uint32_t*, const int32_t*, int);
-template __global__ void kernel::MultKeyFusedStoredBatchKernel<uint32_t, 2, true, false, true>(
-    kernel::MultKeyStoredBatchParams<uint32_t, 2>, const uint32_t*, const int32_t*, int);
-template __global__ void kernel::MultKeyFusedStoredBatchKernel<uint32_t, 2, true, true, true>(
-    kernel::MultKeyStoredBatchParams<uint32_t, 2>, const uint32_t*, const int32_t*, int);
-
 template <typename word>
 void ElementWiseHandler<word>::MultKeyFusedStoredBatch(
     std::vector<std::vector<DvView<word>>> &dsts, const NPInfo &np,
@@ -2246,6 +2241,21 @@ void ElementWiseHandler<word>::MultKeyFusedStoredBatch(
     const std::vector<const word *> &orig_bxs,
     const std::vector<const word *> &orig_axs,
     int permute_amount) const {
+  MultKeyFusedBatch(dsts, np, key_srcs, modup_srcs, original_slices, original_digits,
+                    p_prod, orig_bxs, orig_axs, permute_amount, nullptr, 0);
+}
+
+template <typename word>
+void ElementWiseHandler<word>::MultKeyFusedBatch(
+    std::vector<std::vector<DvView<word>>> &dsts, const NPInfo &np,
+    const std::vector<std::vector<DvConstView<word>>> &key_srcs,
+    const std::vector<std::vector<DvConstView<word>>> &modup_srcs,
+    const std::vector<ModUpOriginalSlices<word>> *original_slices,
+    const std::vector<int> *original_digits,
+    const word *p_prod,
+    const std::vector<const word *> &orig_bxs,
+    const std::vector<const word *> &orig_axs,
+    int permute_amount, const uint32_t *seed, int front_offset) const {
   const int batch_total = static_cast<int>(dsts.size());
   if (batch_total == 0) return;
   AssertTrue(static_cast<int>(modup_srcs.size()) == batch_total &&
@@ -2277,7 +2287,7 @@ void ElementWiseHandler<word>::MultKeyFusedStoredBatch(
     params.inv_galois_factor = inv_gf;
     for (int i = 0; i < num_accum; ++i) {
       params.digits[i].bx = key_srcs[i][0].data();
-      params.digits[i].ax = key_srcs[i][1].data();
+      params.digits[i].ax = seed ? nullptr : key_srcs[i][1].data();
       params.digits[i].key_extra = key_srcs[i][0].QSize() - q_size;
     }
     for (int b = 0; b < kBatch; ++b) {
@@ -2308,6 +2318,17 @@ void ElementWiseHandler<word>::MultKeyFusedStoredBatch(
         }
       }
     }
+    if constexpr (std::is_same_v<word, uint32_t> && kBatch <= 2) {
+      if (seed) {
+        kernel::SeededBatchKey key{};
+        std::copy_n(seed, 8, key.seed);
+        std::copy_n(original_digits->begin(), num_accum, key.digits);
+        key.front_offset = front_offset;
+        kernel::PAccumSeededBatchKernel<kBatch, kRx, kPerm>
+            <<<total_count / (128 * 8), 128>>>(params, key, primes, inv_primes, nq);
+        return;
+      }
+    }
     kernel::MultKeyFusedStoredBatchKernel<word, kBatch, kRx, kPerm, true>
         <<<grid_dim, kernel_block_dim_>>>(params, primes, inv_primes, nq);
   };
@@ -2324,7 +2345,9 @@ void ElementWiseHandler<word>::MultKeyFusedStoredBatch(
 
   int base = 0;
   if constexpr (sizeof(word) == 4) {
-    for (; base + 4 <= batch_total; base += 4)
+    for (; !seed && base + 8 <= batch_total; base += 8)
+      dispatch_chunk(base, std::integral_constant<int, 8>{});
+    for (; !seed && base + 4 <= batch_total; base += 4)
       dispatch_chunk(base, std::integral_constant<int, 4>{});
   }
   for (; base + 2 <= batch_total; base += 2)
