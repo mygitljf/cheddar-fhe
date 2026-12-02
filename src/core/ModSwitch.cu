@@ -1188,14 +1188,24 @@ void ModSwitchHandler<word>::ModDownBatchWorker(
   const size_t scratch_words = static_cast<size_t>(batch_size) * src_len * degree;
   if (batch_src_intt_scratch_.size() < scratch_words)
     batch_src_intt_scratch_.resize(scratch_words);
-  std::vector<DvView<word>> scratch_views;
-  std::vector<word*> scratch_ptrs(batch_size);
-  scratch_views.reserve(batch_size);
+  // Keep small batches on the host stack. Larger batches retain the original
+  // ordering: finish every inverse transform before writing any destination.
+  word* scratch_stack[64];
+  const word* src2_stack[64];
+  std::vector<word*> scratch_heap;
+  std::vector<const word*> src2_heap;
+  word** scratch_ptrs = scratch_stack;
+  const word** src2_ptrs = src2_stack;
+  if (batch_size > 64) {
+    scratch_heap.resize(batch_size);
+    src2_heap.resize(batch_size);
+    scratch_ptrs = scratch_heap.data();
+    src2_ptrs = src2_heap.data();
+  }
   for (int i = 0; i < batch_size; ++i) {
     word* ptr = batch_src_intt_scratch_.data() +
                 static_cast<size_t>(i) * src_len * degree;
     scratch_ptrs[i] = ptr;
-    scratch_views.emplace_back(ptr, src_len * degree, 0);
   }
 
   DvConstView<word> const1 =
@@ -1205,7 +1215,7 @@ void ModSwitchHandler<word>::ModDownBatchWorker(
                  ? rescale1_.ConstView()
                  : mod_down_rescale1_.ConstView(num_src_aux));
   ntt_handler_.INTTForModDownBatch(
-      scratch_views.data(), scratch_ptrs.data(), src_ptrs, batch_size, np_src,
+      nullptr, scratch_ptrs, src_ptrs, batch_size, np_src,
       np_non_intt, const1, stream);
 
   const word* primes = param_.GetPrimesPtr(np_dst);
@@ -1220,31 +1230,32 @@ void ModSwitchHandler<word>::ModDownBatchWorker(
   const int shared = src_len * (kLimbBatching * kNumThreadsY) * sizeof(signed_word) +
                      kMaxNumAccum * (kUnrollNumber * kNumThreadsX) * sizeof(signed_word);
 
-  for (int base = 0; base < batch_size; base += 64) {
-    const int count = Min(64, batch_size - base);
-    dim3 grid(blocks_x, DivCeil(dst_len, kLimbBatching * kNumThreadsY), count);
-    if (count == 2) {
-      kernel::ModSwitchMatrixMultPair<word><<<grid, block, shared, stream>>>(
-          dst_ptrs[base], dst_ptrs[base + 1], primes, inv_primes, src_len,
-          dst_len, 0, 0,
-          reinterpret_cast<const signed_word*>(scratch_ptrs[base]),
-          reinterpret_cast<const signed_word*>(scratch_ptrs[base + 1]),
-          bconv_table);
-    } else {
-      kernel::MatrixBatchPtrs<word> batch;
-      batch.size = count;
-      for (int i = 0; i < count; ++i) {
-        batch.dst[i] = dst_ptrs[base + i];
-        batch.src[i] = reinterpret_cast<const signed_word*>(scratch_ptrs[base + i]);
+  const bool fuse = ntt_handler_.UseFusedModDown(src_len);
+  if (!fuse) {
+    for (int base = 0; base < batch_size; base += 64) {
+      const int count = Min(64, batch_size - base);
+      dim3 grid(blocks_x, DivCeil(dst_len, kLimbBatching * kNumThreadsY), count);
+      if (count == 2) {
+        kernel::ModSwitchMatrixMultPair<word><<<grid, block, shared, stream>>>(
+            dst_ptrs[base], dst_ptrs[base + 1], primes, inv_primes, src_len,
+            dst_len, 0, 0,
+            reinterpret_cast<const signed_word*>(scratch_ptrs[base]),
+            reinterpret_cast<const signed_word*>(scratch_ptrs[base + 1]),
+            bconv_table);
+      } else {
+        kernel::MatrixBatchPtrs<word> batch;
+        batch.size = count;
+        for (int i = 0; i < count; ++i) {
+          batch.dst[i] = dst_ptrs[base + i];
+          batch.src[i] = reinterpret_cast<const signed_word*>(scratch_ptrs[base + i]);
+        }
+        kernel::ModSwitchMatrixMult<word><<<grid, block, shared, stream>>>(
+            batch.dst[0], primes, inv_primes, src_len, dst_len, 0, 0,
+            batch.src[0], bconv_table, batch);
       }
-      kernel::ModSwitchMatrixMult<word><<<grid, block, shared, stream>>>(
-          batch.dst[0], primes, inv_primes, src_len, dst_len, 0, 0,
-          batch.src[0], bconv_table, batch);
     }
   }
 
-  const int pad_start = type == ModDownType::ModDown ? 0 : rescale_pad_start_;
-  const int pad_end = type == ModDownType::ModDown ? dst_len : rescale_pad_end_;
   DvConstView<word> inv_prime_prod =
       type == ModDownType::ModDown
           ? inv_prime_prod_.ConstView()
@@ -1257,13 +1268,11 @@ void ModSwitchHandler<word>::ModDownBatchWorker(
           : (type == ModDownType::Rescale ? rescale_padding_.ConstView()
                                           : mod_down_rescale_padding_.ConstView());
   const int src2_offset = Max(0, np_src.num_ter_ - np_dst.num_ter_);
-  std::vector<const word*> src2_ptrs(batch_size);
-  std::vector<DvView<word>> dst_batch(dst_views, dst_views + batch_size);
   for (int i = 0; i < batch_size; ++i)
     src2_ptrs[i] = src_ptrs[i] + src2_offset * degree;
   ntt_handler_.NTTForModDownBatch(
-      dst_batch.data(), dst_ptrs, batch_size, np_dst, np_non_intt, dst_ptrs,
-      src2_ptrs.data(), inv_prime_prod, padding, stream);
+      dst_views, dst_ptrs, batch_size, np_dst, np_non_intt, fuse ? scratch_ptrs : dst_ptrs,
+      src2_ptrs, inv_prime_prod, padding, stream, fuse ? bconv_table : nullptr, src_len);
 }
 
 
@@ -1282,6 +1291,13 @@ void ModSwitchHandler<word>::ModDownWorker(DvView<word> &dst,
 
   int src_len = np_src.GetNumTotal() - np_non_intt.GetNumTotal();
   int dst_len = np_dst.GetNumTotal();
+
+  if (kFuseModDownEpilogue && ntt_handler_.UseFusedModDown(src_len)) {
+    word* dst_ptr = dst.data();
+    const word* src_ptr = src.data();
+    ModDownBatchWorker(&dst, &dst_ptr, &src_ptr, 1, type, cudaStreamLegacy);
+    return;
+  }
 
   if (!kFuseModDownEpilogue && type != ModDownType::ModDown) {
     if (src_extend_scratch_.size() < static_cast<size_t>(src.TotalSize()))
