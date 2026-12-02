@@ -141,6 +141,16 @@ class ElementWiseHandler {
       const std::vector<int> *original_digits,
       const word *p_prod, const word *orig_bx, const word *orig_ax,
       int permute_amount = 0) const;
+  void MultKeyFusedStoredBatch(
+      std::vector<std::vector<DvView<word>>> &dsts, const NPInfo &np,
+      const std::vector<std::vector<DvConstView<word>>> &key_srcs,
+      const std::vector<std::vector<DvConstView<word>>> &modup_srcs,
+      const std::vector<ModUpOriginalSlices<word>> *original_slices,
+      const std::vector<int> *original_digits,
+      const word *p_prod,
+      const std::vector<const word *> &orig_bxs,
+      const std::vector<const word *> &orig_axs,
+      int permute_amount = 0) const;
   void CAccum(std::vector<DvView<word>> &dst, const NPInfo &np,
               const std::vector<std::vector<DvConstView<word>>> &ct_srcs,
               const std::vector<DvConstView<word>> &const_srcs) const;

@@ -66,6 +66,12 @@ class NTTHandler {
                         const DvConstView<word> &src,
                         const DvConstView<word> &src_const,
                         bool normalize = false) const;
+  void INTTAndMultConstBatch(word *const *dst_ptrs,
+                             const word *const *src_ptrs, int batch_size,
+                             const NPInfo &np,
+                             const DvConstView<word> &src_const,
+                             bool normalize = false,
+                             cudaStream_t stream = cudaStreamLegacy) const;
 
   // special variants for ModUp and ModDown/Rescale/ModDownAndRescale
 

@@ -869,6 +869,134 @@ ModUpOriginalSlices<word> ModSwitchHandler<word>::ModUpForHoist(
 }
 
 template <typename word>
+void ModSwitchHandler<word>::ModUpForHoistBatch(
+    std::vector<std::vector<DvView<word>>> &dsts,
+    const std::vector<DvConstView<word>> &srcs,
+    std::vector<ModUpOriginalSlices<word>> &slices_out,
+    cudaStream_t stream) const {
+  AssertTrue(dsts.size() == srcs.size(), "ModUpForHoistBatch: size mismatch");
+  const int total_cts = static_cast<int>(srcs.size());
+  slices_out.resize(total_cts);
+  if (total_cts == 0) return;
+  if (total_cts == 1 || !ModUpDigitBatchEnabled() || beta_ > 8) {
+    for (int i = 0; i < total_cts; ++i)
+      slices_out[i] = ModUpForHoist(dsts[i], srcs[i], stream);
+    return;
+  }
+
+  using signed_word = make_signed_t<word>;
+  NPInfo np_q = param_.LevelToNP(level_, 0);
+  const int num_q_primes = np_q.GetNumQ();
+  const int prime_offset =
+      (level_ == -1 ? 0 : param_.GetMaxNumTer() - np_q.num_ter_);
+  const int padded_num_q_primes = num_q_primes + prime_offset;
+  const int degree = param_.degree_;
+  const int active_beta = static_cast<int>(dsts[0].size());
+  AssertTrue(active_beta > 0 && active_beta <= beta_,
+             "ModUpForHoistBatch: active_beta mismatch");
+  AssertTrue(std::is_same_v<word, uint32_t>,
+             "ModUpForHoistBatch requires uint32 digits");
+
+  int active_digits_per_ct = 0;
+  for (int i = 0; i < active_beta; ++i) {
+    if (Min((i + 1) * num_aux_, padded_num_q_primes) > prime_offset)
+      ++active_digits_per_ct;
+  }
+  if (active_digits_per_ct == 0) return;
+  const int max_cts_per_chunk =
+      Max(1, ModUpDigitBatch<word>::kMaxDigits / active_digits_per_ct);
+
+  NPInfo np_full = np_q;
+  np_full.num_aux_ = num_aux_;
+  const word *primes = param_.GetPrimesPtr(np_full);
+  const signed_word *inv_primes = param_.GetInvPrimesPtr(np_full);
+  const size_t per_ct_q_elems = static_cast<size_t>(num_q_primes) * degree;
+
+  for (int base = 0; base < total_cts; base += max_cts_per_chunk) {
+    const int chunk = Min(max_cts_per_chunk, total_cts - base);
+    if (batch_src_intt_scratch_.size() <
+        static_cast<size_t>(chunk) * per_ct_q_elems) {
+      batch_src_intt_scratch_.resize(static_cast<size_t>(chunk) *
+                                     per_ct_q_elems);
+    }
+
+    std::vector<word *> intt_dst_ptrs(chunk);
+    std::vector<const word *> intt_src_ptrs(chunk);
+    for (int b = 0; b < chunk; ++b) {
+      const DvConstView<word> &src = srcs[base + b];
+      AssertTrue(src.QSize() == num_q_primes * degree && src.AuxSize() == 0,
+                 "ModUpForHoistBatch: invalid src view");
+      AssertTrue(static_cast<int>(dsts[base + b].size()) == active_beta,
+                 "ModUpForHoistBatch: heterogeneous dst size");
+      intt_dst_ptrs[b] =
+          batch_src_intt_scratch_.data() + static_cast<size_t>(b) * per_ct_q_elems;
+      intt_src_ptrs[b] = src.data();
+
+      ModUpOriginalSlices<word> &sl = slices_out[base + b];
+      sl.original = src.data();
+      sl.beta = beta_;
+      sl.degree = degree;
+      for (int d = 0; d < active_beta; ++d) {
+        int seg_start = d * num_aux_;
+        int seg_end = Min((d + 1) * num_aux_, padded_num_q_primes);
+        if (seg_end <= prime_offset) {
+          sl.start[d] = 0;
+          sl.end[d] = 0;
+        } else {
+          sl.start[d] = Max(seg_start - prime_offset, 0);
+          sl.end[d] = seg_end - prime_offset;
+        }
+      }
+    }
+
+    ntt_handler_.INTTAndMultConstBatch(intt_dst_ptrs.data(),
+                                       intt_src_ptrs.data(), chunk, np_q,
+                                       mod_up1_.ConstView(0, 0), true, stream);
+
+    ModUpDigitBatch<word> batch{};
+    int max_src_len = 0;
+    int max_dst_len = 0;
+    for (int b = 0; b < chunk; ++b) {
+      for (int i = 0; i < active_beta; ++i) {
+        int prime_index_start = i * num_aux_;
+        int prime_index_end = Min((i + 1) * num_aux_, padded_num_q_primes);
+        if (prime_index_end <= prime_offset) continue;
+        prime_index_start = Max(prime_index_start - prime_offset, 0);
+        prime_index_end -= prime_offset;
+        DvView<word> &dst_i = dsts[base + b].at(i);
+        AssertTrue(dst_i.AuxSize() == num_aux_ * degree &&
+                       dst_i.QSize() == num_q_primes * degree,
+                   "ModUpForHoistBatch: dst view size mismatch");
+        const int src_len = prime_index_end - prime_index_start;
+        const int dst_len = num_q_primes - src_len + num_aux_;
+        const int d = batch.count++;
+        batch.dst[d] = dst_i.data();
+        batch.src[d] = reinterpret_cast<const signed_word *>(
+            intt_dst_ptrs[b] + prime_index_start * degree);
+        batch.bconv[d] = mod_up2_.at(i).data();
+        batch.skip_start[d] = prime_index_start;
+        batch.skip_end[d] = prime_index_end;
+        batch.src_len[d] = src_len;
+        batch.dst_len[d] = dst_len;
+        batch.num_total_primes[d] = np_full.GetNumTotal();
+        max_src_len = Max(max_src_len, src_len);
+        max_dst_len = Max(max_dst_len, dst_len);
+      }
+    }
+
+    dim3 grid_dim(degree / kUnrollNumber / kNumThreadsX,
+                  DivCeil(max_dst_len, kLimbBatching * kNumThreadsY),
+                  batch.count);
+    dim3 block_dim(kNumThreadsX, kNumThreadsY);
+    int smem_size = max_src_len * (kLimbBatching * kNumThreadsY) * sizeof(signed_word) +
+                    kMaxNumAccum * (kUnrollNumber * kNumThreadsX) * sizeof(signed_word);
+    kernel::ModSwitchMatrixMultModUpDigits<word>
+        <<<grid_dim, block_dim, smem_size, stream>>>(primes, inv_primes, batch);
+    ntt_handler_.NTTForModUpDigits(batch, np_full, stream);
+  }
+}
+
+template <typename word>
 void ModSwitchHandler<word>::ModDown(DvView<word> &dst,
                                      const DvConstView<word> &src) const {
   int degree = param_.degree_;

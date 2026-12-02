@@ -60,6 +60,11 @@ class ModSwitchHandler {
   ModUpOriginalSlices<word> ModUpForHoist(
       std::vector<DvView<word>> &dst, const DvConstView<word> &src,
       cudaStream_t stream = cudaStreamLegacy) const;
+  void ModUpForHoistBatch(
+      std::vector<std::vector<DvView<word>>> &dsts,
+      const std::vector<DvConstView<word>> &srcs,
+      std::vector<ModUpOriginalSlices<word>> &slices_out,
+      cudaStream_t stream = cudaStreamLegacy) const;
   ModUpOriginalSlices<word> ModUpWithOriginalSlices(
       std::vector<DvView<word>> &dst, const DvConstView<word> &src) const;
   void ModDown(DvView<word> &dst, const DvConstView<word> &src) const;

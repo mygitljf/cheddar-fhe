@@ -1311,6 +1311,75 @@ void NTTHandler<word>::INTTAndMultConst(DvView<word> &dst, const NPInfo &np,
 }
 
 template <typename word>
+void NTTHandler<word>::INTTAndMultConstBatch(
+    word *const *dst_ptrs, const word *const *src_ptrs, int batch_size,
+    const NPInfo &np, const DvConstView<word> &src_const,
+    bool normalize /*= false*/, cudaStream_t stream /*= cudaStreamLegacy*/) const {
+  AssertTrue(dst_ptrs != nullptr && src_ptrs != nullptr && batch_size > 0,
+             "INTTAndMultConstBatch: invalid batch");
+  using signed_word = make_signed_t<word>;
+  const int log_degree = param_.log_degree_;
+  const int num_q_primes = np.GetNumQ();
+  const int num_total_primes = np.GetNumTotal();
+  const word *primes = param_.GetPrimesPtr(np);
+  const signed_word *inv_primes = param_.GetInvPrimesPtr(np);
+  const int ter_left = param_.GetMaxNumTer() - np.num_ter_;
+  const int main_left = param_.GetMaxNumMain() - np.num_main_;
+  const word *tw_ptr = inv_twiddle_factors_.data() + ter_left * param_.degree_;
+  const word *tw_msb_ptr =
+      inv_twiddle_factors_msb_.data() + ter_left * GetMsbSize();
+
+  InputPtrList<word, 1> src_const_ptr_list(src_const);
+  src_const_ptr_list.extra_ = src_const.QSize() - num_q_primes;
+
+  for (int base = 0; base < batch_size; base += 64) {
+    const int count = Min(64, batch_size - base);
+    BatchPtrList<signed_word> batch;
+    batch.size = count;
+    batch.extra = 0;
+    for (int i = 0; i < count; ++i) {
+      batch.dst[i] = reinterpret_cast<signed_word *>(dst_ptrs[base + i]);
+      batch.src[i] = reinterpret_cast<const signed_word *>(src_ptrs[base + i]);
+    }
+    int block_dim = GetBlockDim(NTTType::INTT, Phase::Phase1);
+    int stage_merging = GetStageMerging(NTTType::INTT, Phase::Phase1);
+    dim3 grid_dim(param_.degree_ / (1 << stage_merging) / block_dim,
+                  num_total_primes, count);
+    int shared_mem_size = block_dim * (1 << stage_merging) * sizeof(word);
+    constexpr_for<min_log_degree_, max_log_degree_ + 1>([&](auto j) {
+      if (log_degree != j) return;
+      kernel::INTTPhase1<word, j>
+          <<<grid_dim, block_dim, shared_mem_size, stream>>>(
+              batch.dst[0], primes, inv_primes, tw_ptr, tw_msb_ptr, main_left,
+              num_q_primes, InputPtrList<signed_word, 1>(), batch);
+    });
+
+    for (int i = 0; i < count; ++i) batch.src[i] = batch.dst[i];
+    block_dim = GetBlockDim(NTTType::INTT, Phase::Phase2);
+    stage_merging = GetStageMerging(NTTType::INTT, Phase::Phase2);
+    grid_dim = dim3(param_.degree_ / (1 << stage_merging) / block_dim,
+                    num_total_primes, count);
+    shared_mem_size = block_dim * (1 << stage_merging) * sizeof(word);
+    constexpr_for<min_log_degree_, max_log_degree_ + 1>([&](auto j) {
+      if (log_degree != j) return;
+      if (normalize) {
+        kernel::INTTPhase2<word, j, kernel::MultConstNormalize<word>>
+            <<<grid_dim, block_dim, shared_mem_size, stream>>>(
+                batch.dst[0], primes, inv_primes, tw_ptr, main_left,
+                num_q_primes, InputPtrList<signed_word, 1>(),
+                src_const_ptr_list, batch);
+      } else {
+        kernel::INTTPhase2<word, j, kernel::MultConst<word>>
+            <<<grid_dim, block_dim, shared_mem_size, stream>>>(
+                batch.dst[0], primes, inv_primes, tw_ptr, main_left,
+                num_q_primes, InputPtrList<signed_word, 1>(),
+                src_const_ptr_list, batch);
+      }
+    });
+  }
+}
+
+template <typename word>
 void NTTHandler<word>::NTTForModUp(DvView<word> &dst, const NPInfo &np,
                                    int skip_start, int skip_end,
                                    const DvConstView<word> &src) const {

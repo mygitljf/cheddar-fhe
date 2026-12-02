@@ -2073,24 +2073,40 @@ void ElementWiseHandler<word>::MultKeyFusedStored(
     const word *primes = param_.GetPrimesPtr(np);
     const auto *inv_primes = param_.GetInvPrimesPtr(np);
     const int nq = np.GetNumQ();
-    kernel::MultKeyStoredBatchParams<word, 1> params{};
-    params.dst_b[0] = dst[0].data();
-    params.dst_a[0] = dst[1].data();
-    params.add_bx[0] = orig_bx;
-    params.add_ax[0] = orig_ax;
-    params.p_prod = p_prod;
-    params.num_digits = num_accum;
-    params.inv_galois_factor = inv_gf;
-    for (int i = 0; i < num_accum; ++i) {
-      params.digits[i] = d[i];
-      params.modup[0][i] = d[i].modup;
-      params.modup_extra[0][i] = d[i].modup_extra;
-      params.orig_ptr[0][i] = d[i].orig_ptr;
-      params.orig_start[0][i] = d[i].orig_start;
-      params.orig_end[0][i] = d[i].orig_end;
+    switch (num_accum) {
+      case 1:
+        kernel::MultKeyFusedStoredKernel<word, kRx, kPerm>
+            <<<grid_dim, kernel_block_dim_>>>(
+                dst[0].data(), dst[1].data(), primes, inv_primes, nq, p_prod,
+                orig_bx, orig_ax, inv_gf, d[0]);
+        break;
+      case 2:
+        kernel::MultKeyFusedStoredKernel<word, kRx, kPerm>
+            <<<grid_dim, kernel_block_dim_>>>(
+                dst[0].data(), dst[1].data(), primes, inv_primes, nq, p_prod,
+                orig_bx, orig_ax, inv_gf, d[0], d[1]);
+        break;
+      case 3:
+        kernel::MultKeyFusedStoredKernel<word, kRx, kPerm>
+            <<<grid_dim, kernel_block_dim_>>>(
+                dst[0].data(), dst[1].data(), primes, inv_primes, nq, p_prod,
+                orig_bx, orig_ax, inv_gf, d[0], d[1], d[2]);
+        break;
+      case 4:
+        kernel::MultKeyFusedStoredKernel<word, kRx, kPerm>
+            <<<grid_dim, kernel_block_dim_>>>(
+                dst[0].data(), dst[1].data(), primes, inv_primes, nq, p_prod,
+                orig_bx, orig_ax, inv_gf, d[0], d[1], d[2], d[3]);
+        break;
+      case 5:
+        kernel::MultKeyFusedStoredKernel<word, kRx, kPerm>
+            <<<grid_dim, kernel_block_dim_>>>(
+                dst[0].data(), dst[1].data(), primes, inv_primes, nq, p_prod,
+                orig_bx, orig_ax, inv_gf, d[0], d[1], d[2], d[3], d[4]);
+        break;
+      default:
+        Fail("MultKeyFusedStored: unsupported num_accum");
     }
-    kernel::MultKeyFusedStoredBatchKernel<word, 1, kRx, kPerm, true>
-        <<<grid_dim, kernel_block_dim_>>>(params, primes, inv_primes, nq);
   };
   if (has_rx) {
     if (do_perm) dispatch_digits(std::true_type{}, std::true_type{});
@@ -2114,6 +2130,108 @@ template __global__ void kernel::MultKeyFusedStoredBatchKernel<uint32_t, 2, true
     kernel::MultKeyStoredBatchParams<uint32_t, 2>, const uint32_t*, const int32_t*, int);
 template __global__ void kernel::MultKeyFusedStoredBatchKernel<uint32_t, 2, true, true, true>(
     kernel::MultKeyStoredBatchParams<uint32_t, 2>, const uint32_t*, const int32_t*, int);
+
+template <typename word>
+void ElementWiseHandler<word>::MultKeyFusedStoredBatch(
+    std::vector<std::vector<DvView<word>>> &dsts, const NPInfo &np,
+    const std::vector<std::vector<DvConstView<word>>> &key_srcs,
+    const std::vector<std::vector<DvConstView<word>>> &modup_srcs,
+    const std::vector<ModUpOriginalSlices<word>> *original_slices,
+    const std::vector<int> *original_digits,
+    const word *p_prod,
+    const std::vector<const word *> &orig_bxs,
+    const std::vector<const word *> &orig_axs,
+    int permute_amount) const {
+  const int batch_total = static_cast<int>(dsts.size());
+  if (batch_total == 0) return;
+  AssertTrue(static_cast<int>(modup_srcs.size()) == batch_total &&
+                 static_cast<int>(orig_bxs.size()) == batch_total,
+             "MultKeyFusedStoredBatch: batch size mismatch");
+  const int num_accum = static_cast<int>(key_srcs.size());
+  AssertTrue(num_accum > 0 && num_accum <= 5,
+             "MultKeyFusedStoredBatch: unsupported num_accum");
+
+  const int q_size = np.GetNumQ() * param_.degree_;
+  const int total_count = np.GetNumTotal() * param_.degree_;
+  const int grid_dim = total_count / kernel_block_dim_;
+  const bool has_rx = !orig_axs.empty() && orig_axs[0] != nullptr;
+  const bool do_perm = (permute_amount != 0);
+  const uint32_t inv_gf =
+      do_perm ? InvertOddMod2Pow32(PermuteAmountToGaloisFactor(permute_amount))
+              : 1u;
+  const word *primes = param_.GetPrimesPtr(np);
+  const auto *inv_primes = param_.GetInvPrimesPtr(np);
+  const int nq = np.GetNumQ();
+
+  auto launch_chunk = [&](int base, auto batch_tag, auto rx_tag, auto perm_tag) {
+    constexpr int kBatch = decltype(batch_tag)::value;
+    constexpr bool kRx = decltype(rx_tag)::value;
+    constexpr bool kPerm = decltype(perm_tag)::value;
+    kernel::MultKeyStoredBatchParams<word, kBatch> params{};
+    params.p_prod = p_prod;
+    params.num_digits = num_accum;
+    params.inv_galois_factor = inv_gf;
+    for (int i = 0; i < num_accum; ++i) {
+      params.digits[i].bx = key_srcs[i][0].data();
+      params.digits[i].ax = key_srcs[i][1].data();
+      params.digits[i].key_extra = key_srcs[i][0].QSize() - q_size;
+    }
+    for (int b = 0; b < kBatch; ++b) {
+      const int idx = base + b;
+      params.dst_b[b] = dsts[idx][0].data();
+      params.dst_a[b] = dsts[idx][1].data();
+      params.add_bx[b] = orig_bxs[idx];
+      params.add_ax[b] = kRx ? orig_axs[idx] : nullptr;
+      const ModUpOriginalSlices<word> *sl =
+          (original_slices != nullptr && !original_slices->empty())
+              ? &(*original_slices)[idx]
+              : nullptr;
+      for (int i = 0; i < num_accum; ++i) {
+        params.modup[b][i] = modup_srcs[idx][i].data();
+        params.modup_extra[b][i] = modup_srcs[idx][i].QSize() - q_size;
+        params.orig_ptr[b][i] = nullptr;
+        params.orig_start[b][i] = 0;
+        params.orig_end[b][i] = 0;
+        if (sl != nullptr && original_digits != nullptr &&
+            i < static_cast<int>(original_digits->size())) {
+          const int dig = (*original_digits)[i];
+          if (sl->original != nullptr && dig >= 0 && dig < sl->beta &&
+              sl->end[dig] > sl->start[dig]) {
+            params.orig_ptr[b][i] = sl->original;
+            params.orig_start[b][i] = sl->start[dig];
+            params.orig_end[b][i] = sl->end[dig];
+          }
+        }
+      }
+    }
+    kernel::MultKeyFusedStoredBatchKernel<word, kBatch, kRx, kPerm, true>
+        <<<grid_dim, kernel_block_dim_>>>(params, primes, inv_primes, nq);
+  };
+
+  auto dispatch_chunk = [&](int base, int count) {
+    if (count == 2) {
+      if (has_rx) {
+        if (do_perm) launch_chunk(base, std::integral_constant<int, 2>{}, std::true_type{}, std::true_type{});
+        else launch_chunk(base, std::integral_constant<int, 2>{}, std::true_type{}, std::false_type{});
+      } else {
+        if (do_perm) launch_chunk(base, std::integral_constant<int, 2>{}, std::false_type{}, std::true_type{});
+        else launch_chunk(base, std::integral_constant<int, 2>{}, std::false_type{}, std::false_type{});
+      }
+    } else {
+      if (has_rx) {
+        if (do_perm) launch_chunk(base, std::integral_constant<int, 1>{}, std::true_type{}, std::true_type{});
+        else launch_chunk(base, std::integral_constant<int, 1>{}, std::true_type{}, std::false_type{});
+      } else {
+        if (do_perm) launch_chunk(base, std::integral_constant<int, 1>{}, std::false_type{}, std::true_type{});
+        else launch_chunk(base, std::integral_constant<int, 1>{}, std::false_type{}, std::false_type{});
+      }
+    }
+  };
+
+  for (int base = 0; base < batch_total; base += 2) {
+    dispatch_chunk(base, Min(2, batch_total - base));
+  }
+}
 
 template <typename word>
 template <bool const_accum>

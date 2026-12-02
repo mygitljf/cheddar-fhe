@@ -363,6 +363,11 @@ class Context {
                  const std::vector<const Ct *> &cts,
                  const Evk &rot_key, int rot_dist) const;
 
+  void HoistedRotBatch(std::vector<std::vector<Ct *>> &res,
+                       const std::vector<const Ct *> &cts,
+                       const std::vector<const Evk *> &rot_keys,
+                       const std::vector<int> &rot_dists) const;
+
   /**
    * @brief MultKey + PermuteConjugate
    *
@@ -452,6 +457,9 @@ class Context {
                         int permute_amount = 0) const;
   void MultKeyNoModDown(Ct &accum, const Ct &a, const Evk &key,
                         int permute_amount = 0) const;
+  void MultKeyNoModDownBatch(std::vector<Ct> &accum,
+                             const std::vector<const Ct *> &cts,
+                             const Evk &key, int permute_amount = 0) const;
 };
 
 template <typename word>

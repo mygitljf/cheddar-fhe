@@ -658,11 +658,7 @@ void Context<word>::MultKeyBatch(std::vector<Ct *> &res,
   }
 
   std::vector<Ct> accum;
-  accum.reserve(cts.size());
-  for (const Ct *ct : cts) {
-    accum.emplace_back();
-    MultKeyNoModDown(accum.back(), *ct, key, permute_amount);
-  }
+  MultKeyNoModDownBatch(accum, cts, key, permute_amount);
 
   const NPInfo np = cts[0]->GetNP();
   int level = param_.NPToLevel(np);
@@ -902,6 +898,105 @@ void Context<word>::MultKeyNoModDown(Ct &accum, const Ct &a,
 }
 
 template <typename word>
+void Context<word>::MultKeyNoModDownBatch(
+    std::vector<Ct> &accum, const std::vector<const Ct *> &cts,
+    const Evk &key, int permute_amount) const {
+  const size_t B = cts.size();
+  accum.clear();
+  accum.reserve(B);
+  if (B == 0) return;
+
+  NPInfo a_np = cts[0]->GetNP();
+  const int num_q = a_np.GetNumQ();
+  int level = param_.NPToLevel(a_np);
+  const int num_aux = key.GetNP().num_aux_;
+  AdjustLevelForMultKey(level, num_q, num_aux);
+  const int prime_offset =
+      ((level == -1) ? 0 : (param_.GetMaxNumTer() - a_np.num_ter_));
+  const int padded_num_q = num_q + prime_offset;
+  const int beta = DivCeil(padded_num_q, num_aux);
+  std::vector<int> active_digits;
+  for (int i = 0; i < beta; ++i) {
+    if (Min((i + 1) * num_aux, padded_num_q) > prime_offset)
+      active_digits.push_back(i);
+  }
+  const bool can_fuse = (!active_digits.empty() && active_digits.size() <= 5);
+  const bool use_original =
+      CanUseHoistOriginalSlices<word>(level, beta, prime_offset, num_aux,
+                                      param_.degree_, key.IsSeeded());
+
+  if (B < 2 || key.IsSeeded() || a_np.num_aux_ != 0 || level == -1 ||
+      !can_fuse || !use_original) {
+    for (const Ct *ct : cts) {
+      accum.emplace_back();
+      MultKeyNoModDown(accum.back(), *ct, key, permute_amount);
+    }
+    return;
+  }
+
+  const auto &mod_switcher = mod_switch_handlers_.at(level);
+  const DvConstView<word> p_prod = GetPProd(a_np);
+  const NPInfo np_accum(a_np.num_main_, a_np.num_ter_, num_aux);
+  const bool has_rx = cts[0]->HasRx();
+
+  // Allocate ModUp outputs and dispatch one batched ModUp across all B inputs.
+  std::vector<std::vector<Dv>> mod_up_results(B);
+  std::vector<std::vector<DvView<word>>> mod_up_views(B);
+  std::vector<DvConstView<word>> src_views;
+  src_views.reserve(B);
+  for (size_t b = 0; b < B; ++b) {
+    mod_up_results[b].reserve(beta);
+    mod_up_views[b].reserve(beta);
+    for (int i = 0; i < beta; ++i) {
+      if (Min((i + 1) * num_aux, padded_num_q) <= prime_offset) {
+        mod_up_results[b].emplace_back(0);
+        mod_up_views[b].push_back(mod_up_results[b][i].View(0));
+      } else {
+        mod_up_results[b].emplace_back((num_q + num_aux) * param_.degree_);
+        mod_up_views[b].push_back(
+            mod_up_results[b][i].View(num_aux * param_.degree_));
+      }
+    }
+    src_views.push_back(has_rx ? cts[b]->RxConstView() : cts[b]->AxConstView());
+  }
+
+  std::vector<ModUpOriginalSlices<word>> slices;
+  mod_switcher.ModUpForHoistBatch(mod_up_views, src_views, slices,
+                                  cudaStreamLegacy);
+
+  std::vector<std::vector<DvConstView<word>>> key_views;
+  key_views.reserve(active_digits.size());
+  for (int d : active_digits)
+    key_views.push_back(key.ConstViewVector(d, prime_offset));
+
+  std::vector<std::vector<DvConstView<word>>> modup_const_views(B);
+  std::vector<std::vector<DvView<word>>> accum_views(B);
+  std::vector<const word *> orig_bxs(B);
+  std::vector<const word *> orig_axs;
+  if (has_rx) orig_axs.resize(B);
+
+  for (size_t b = 0; b < B; ++b) {
+    accum.emplace_back();
+    accum.back().RemoveRx();
+    accum.back().ModifyNP(np_accum);
+    accum.back().SetScale(cts[b]->GetScale());
+    accum.back().SetNumSlots(cts[b]->GetNumSlots());
+    accum_views[b] = accum.back().ViewVector();
+    modup_const_views[b].reserve(active_digits.size());
+    for (int d : active_digits) {
+      modup_const_views[b].push_back(
+          mod_up_results[b][d].ConstView(num_aux * param_.degree_));
+    }
+    orig_bxs[b] = cts[b]->BxConstView().data();
+    if (has_rx) orig_axs[b] = cts[b]->AxConstView().data();
+  }
+
+  elem_handler_.MultKeyFusedStoredBatch(
+      accum_views, np_accum, key_views, modup_const_views, &slices,
+      &active_digits, p_prod.data(), orig_bxs, orig_axs, permute_amount);
+}
+
+template <typename word>
 void Context<word>::RelinearizeRescale(Ct &res, const Ct &a,
                                        const Evk &key) const {
   AssertTrue(a.HasRx(), "RelinearizeRescale requires aux");
@@ -952,11 +1047,7 @@ void Context<word>::RelinearizeRescaleBatch(
     }
   }
   std::vector<Ct> accum;
-  accum.reserve(cts.size());
-  for (const Ct *ct : cts) {
-    accum.emplace_back();
-    MultKeyNoModDown(accum.back(), *ct, key);
-  }
+  MultKeyNoModDownBatch(accum, cts, key);
   const int level = param_.NPToLevel(cts[0]->GetNP());
   const NPInfo dst_np = param_.LevelToNP(level - 1);
   const auto &switcher = mod_switch_handlers_.at(level);
@@ -1081,39 +1172,156 @@ void Context<word>::HRotBatch(std::vector<Ct *> &res,
     for (size_t i = 0; i < cts.size(); ++i) Copy(*res[i], *cts[i]);
     return;
   }
-  std::vector<Ct> accum;
-  accum.reserve(cts.size());
-  for (const Ct *ct : cts) {
-    accum.emplace_back();
-    MultKeyNoModDown(accum.back(), *ct, rot_key, normalized);
+  MultKeyBatch(res, cts, rot_key, normalized);
+}
+
+template <typename word>
+void Context<word>::HoistedRotBatch(
+    std::vector<std::vector<Ct *>> &res, const std::vector<const Ct *> &cts,
+    const std::vector<const Evk *> &rot_keys,
+    const std::vector<int> &rot_dists) const {
+  AssertTrue(res.size() == cts.size() && rot_keys.size() == rot_dists.size(),
+             "HoistedRotBatch: size mismatch");
+  if (cts.empty() || rot_dists.empty()) return;
+  const size_t B = cts.size();
+  const size_t S = rot_dists.size();
+  for (size_t b = 0; b < B; ++b) {
+    AssertTrue(cts[b] != nullptr && res[b].size() == S,
+               "HoistedRotBatch: invalid batch slot");
+    for (size_t s = 0; s < S; ++s)
+      AssertTrue(res[b][s] != nullptr, "HoistedRotBatch: null dst");
   }
-  const NPInfo np = cts[0]->GetNP();
-  int level = param_.NPToLevel(np);
-  AdjustLevelForMultKey(level, np.GetNumQ(), rot_key.GetNP().num_aux_);
-  const auto &switcher = level == -1 ? GetDtSModSwitchHandler()
-                                     : mod_switch_handlers_.at(level);
-  std::vector<DvView<word>> views;
-  std::vector<word *> dst;
-  std::vector<const word *> src;
-  views.reserve(2 * cts.size());
-  dst.reserve(2 * cts.size());
-  src.reserve(2 * cts.size());
-  for (size_t i = 0; i < cts.size(); ++i) {
-    res[i]->RemoveRx();
-    res[i]->ModifyNP(np);
-    res[i]->SetScale(cts[i]->GetScale());
-    res[i]->SetNumSlots(cts[i]->GetNumSlots());
-    auto bx = res[i]->BxView();
-    auto ax = res[i]->AxView();
-    views.push_back(bx);
-    views.push_back(ax);
-    dst.push_back(bx.data());
-    dst.push_back(ax.data());
-    src.push_back(accum[i].BxConstView().data());
-    src.push_back(accum[i].AxConstView().data());
+  NPInfo a_np = cts[0]->GetNP();
+  bool fast_ok = (B >= 2) && (a_np.num_aux_ == 0) && !cts[0]->HasRx();
+  for (size_t b = 1; fast_ok && b < B; ++b) {
+    if (!BatchCompatible(*cts[0], *cts[b])) fast_ok = false;
   }
-  switcher.ModDownBatch(views.data(), dst.data(), src.data(),
-                        static_cast<int>(dst.size()), accum[0].GetNP());
+  const int num_q = a_np.GetNumQ();
+  int level = param_.NPToLevel(a_np);
+  const int num_aux = rot_keys[0]->GetNP().num_aux_;
+  if (fast_ok) {
+    AdjustLevelForMultKey(level, num_q, num_aux);
+    if (level == -1) fast_ok = false;
+  }
+  for (size_t s = 0; fast_ok && s < S; ++s) {
+    if (rot_keys[s] == nullptr || rot_keys[s]->IsSeeded() ||
+        rot_keys[s]->GetNP().num_aux_ != num_aux) {
+      fast_ok = false;
+    }
+  }
+  const int prime_offset =
+      ((level == -1) ? 0 : (param_.GetMaxNumTer() - a_np.num_ter_));
+  const int padded_num_q = num_q + prime_offset;
+  const int beta = DivCeil(padded_num_q, num_aux);
+  std::vector<int> active_digits;
+  for (int i = 0; i < beta; ++i) {
+    if (Min((i + 1) * num_aux, padded_num_q) > prime_offset)
+      active_digits.push_back(i);
+  }
+  const bool can_fuse = (!active_digits.empty() && active_digits.size() <= 5);
+  const bool use_original =
+      fast_ok && CanUseHoistOriginalSlices<word>(level, beta, prime_offset,
+                                                 num_aux, param_.degree_, false);
+  if (!fast_ok || !can_fuse || !use_original) {
+    for (size_t s = 0; s < S; ++s) {
+      std::vector<Ct *> step_res(B);
+      for (size_t b = 0; b < B; ++b) step_res[b] = res[b][s];
+      HRotBatch(step_res, cts, *rot_keys[s], rot_dists[s]);
+    }
+    return;
+  }
+
+  const auto &mod_switcher = mod_switch_handlers_.at(level);
+  const DvConstView<word> p_prod = GetPProd(a_np);
+  const NPInfo np_accum(a_np.num_main_, a_np.num_ter_, num_aux);
+
+  // One batched ModUp across all B ciphertexts, shared across all S steps!
+  std::vector<std::vector<Dv>> mod_up_results(B);
+  std::vector<std::vector<DvView<word>>> mod_up_views(B);
+  std::vector<DvConstView<word>> src_views;
+  src_views.reserve(B);
+  for (size_t b = 0; b < B; ++b) {
+    mod_up_results[b].reserve(beta);
+    mod_up_views[b].reserve(beta);
+    for (int i = 0; i < beta; ++i) {
+      if (Min((i + 1) * num_aux, padded_num_q) <= prime_offset) {
+        mod_up_results[b].emplace_back(0);
+        mod_up_views[b].push_back(mod_up_results[b][i].View(0));
+      } else {
+        mod_up_results[b].emplace_back((num_q + num_aux) * param_.degree_);
+        mod_up_views[b].push_back(
+            mod_up_results[b][i].View(num_aux * param_.degree_));
+      }
+    }
+    src_views.push_back(cts[b]->AxConstView());
+  }
+  std::vector<ModUpOriginalSlices<word>> slices;
+  mod_switcher.ModUpForHoistBatch(mod_up_views, src_views, slices,
+                                  cudaStreamLegacy);
+
+  std::vector<std::vector<DvConstView<word>>> modup_const_views(B);
+  std::vector<const word *> orig_bxs(B);
+  std::vector<const word *> empty_axs;
+  for (size_t b = 0; b < B; ++b) {
+    modup_const_views[b].reserve(active_digits.size());
+    for (int d : active_digits) {
+      modup_const_views[b].push_back(
+          mod_up_results[b][d].ConstView(num_aux * param_.degree_));
+    }
+    orig_bxs[b] = cts[b]->BxConstView().data();
+  }
+
+  // Reused scratch accumulators for each step (keeps transient VRAM = O(B), not O(B*S)).
+  std::vector<Ct> step_accum(B);
+  std::vector<std::vector<DvView<word>>> accum_views(B);
+  for (size_t b = 0; b < B; ++b) {
+    step_accum[b].RemoveRx();
+    step_accum[b].ModifyNP(np_accum);
+    step_accum[b].SetScale(cts[b]->GetScale());
+    step_accum[b].SetNumSlots(cts[b]->GetNumSlots());
+    accum_views[b] = step_accum[b].ViewVector();
+  }
+
+  std::vector<word *> md_dst(2 * B);
+  std::vector<const word *> md_src(2 * B);
+  for (size_t b = 0; b < B; ++b) {
+    md_src[2 * b] = step_accum[b].BxConstView().data();
+    md_src[2 * b + 1] = step_accum[b].AxConstView().data();
+  }
+
+  for (size_t s = 0; s < S; ++s) {
+    int normalized = rot_dists[s] % cts[0]->GetNumSlots();
+    if (normalized < 0) normalized += cts[0]->GetNumSlots();
+    if (normalized == 0) {
+      for (size_t b = 0; b < B; ++b) Copy(*res[b][s], *cts[b]);
+      continue;
+    }
+    std::vector<std::vector<DvConstView<word>>> key_views;
+    key_views.reserve(active_digits.size());
+    for (int d : active_digits)
+      key_views.push_back(rot_keys[s]->ConstViewVector(d, prime_offset));
+
+    elem_handler_.MultKeyFusedStoredBatch(
+        accum_views, np_accum, key_views, modup_const_views, &slices,
+        &active_digits, p_prod.data(), orig_bxs, empty_axs, normalized);
+
+    std::vector<DvView<word>> md_views;
+    md_views.reserve(2 * B);
+    for (size_t b = 0; b < B; ++b) {
+      res[b][s]->RemoveRx();
+      res[b][s]->ModifyNP(a_np);
+      res[b][s]->SetScale(cts[b]->GetScale());
+      res[b][s]->SetNumSlots(cts[b]->GetNumSlots());
+      auto bx = res[b][s]->BxView();
+      auto ax = res[b][s]->AxView();
+      md_views.push_back(bx);
+      md_views.push_back(ax);
+      md_dst[2 * b] = bx.data();
+      md_dst[2 * b + 1] = ax.data();
+    }
+    mod_switcher.ModDownBatch(md_views.data(), md_dst.data(), md_src.data(),
+                              static_cast<int>(2 * B), np_accum);
+  }
 }
 
 template <typename word>
