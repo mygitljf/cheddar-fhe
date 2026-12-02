@@ -325,6 +325,14 @@ class Context {
    */
   void RelinearizeRescale(Ct &res, const Ct &a, const Evk &key) const;
 
+  // Apply the same evaluation key operation to multiple ciphertexts. The
+  // inputs must share the level, scale, and evaluation-key metadata. The
+  // implementation preserves the scalar operation exactly and is allowed to
+  // select a batched kernel when one is available.
+  void RelinearizeRescaleBatch(std::vector<Ct *> &res,
+                               const std::vector<const Ct *> &cts,
+                               const Evk &key) const;
+
   /**
    * @brief Multiply a ciphertext with a evaluation key.
    *
@@ -334,6 +342,10 @@ class Context {
    */
   void MultKey(Ct &res, const Ct &a, const Evk &key,
                int permute_amount = 0) const;
+
+  void MultKeyBatch(std::vector<Ct *> &res,
+                    const std::vector<const Ct *> &cts,
+                    const Evk &key, int permute_amount = 0) const;
 
   // Short-hand functions
 
@@ -346,6 +358,10 @@ class Context {
    * @param rot_dist rotation distance
    */
   void HRot(Ct &res, const Ct &a, const Evk &rot_key, int rot_dist) const;
+
+  void HRotBatch(std::vector<Ct *> &res,
+                 const std::vector<const Ct *> &cts,
+                 const Evk &rot_key, int rot_dist) const;
 
   /**
    * @brief MultKey + PermuteConjugate
@@ -367,6 +383,14 @@ class Context {
    */
   void HMult(Ct &res, const Ct &a, const Ct &b, const Evk &mult_key,
              bool rescale = true) const;
+
+  void HMultRescaleBatch(std::vector<Ct *> &res,
+                         const std::vector<const Ct *> &lhs,
+                         const std::vector<const Ct *> &rhs,
+                         const Evk &mult_key) const;
+
+  void RescaleBatch(std::vector<Ct *> &res,
+                    const std::vector<const Ct *> &cts) const;
 
   /**
    * @brief res = res + a * b, but faster.

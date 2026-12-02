@@ -615,6 +615,19 @@ void Context<word>::MultKey(Ct &res, const Ct &a, const Evk &key,
 }
 
 template <typename word>
+void Context<word>::MultKeyBatch(std::vector<Ct *> &res,
+                                 const std::vector<const Ct *> &cts,
+                                 const Evk &key, int permute_amount) const {
+  AssertTrue(res.size() == cts.size(),
+             "MultKeyBatch: result/input size mismatch");
+  for (size_t i = 0; i < cts.size(); ++i) {
+    AssertTrue(res[i] != nullptr && cts[i] != nullptr,
+               "MultKeyBatch: null ciphertext");
+    MultKey(*res[i], *cts[i], key, permute_amount);
+  }
+}
+
+template <typename word>
 void Context<word>::MultKeyNoModDown(Ct &accum, const std::vector<Dv> &a_modup,
                                      const Ct &a_orig, const Evk &key,
                                      const ModUpOriginalSlices<word> *original_slices,
@@ -851,6 +864,20 @@ void Context<word>::RelinearizeRescale(Ct &res, const Ct &a,
 }
 
 template <typename word>
+void Context<word>::RelinearizeRescaleBatch(
+    std::vector<Ct *> &res, const std::vector<const Ct *> &cts,
+    const Evk &key) const {
+  AssertTrue(res.size() == cts.size(),
+             "RelinearizeRescaleBatch: result/input size mismatch");
+  if (cts.empty()) return;
+  for (size_t i = 0; i < cts.size(); ++i) {
+    AssertTrue(res[i] != nullptr && cts[i] != nullptr,
+               "RelinearizeRescaleBatch: null ciphertext");
+    RelinearizeRescale(*res[i], *cts[i], key);
+  }
+}
+
+template <typename word>
 void Context<word>::Rescale(Ct &res, const Ct &a) const {
   if (&res == &a) {
     Warn("Rescale is not adequate for in-place operations");
@@ -915,6 +942,20 @@ void Context<word>::HRot(Ct &res, const Ct &a, const Evk &rot_key,
 
   // Fuse PAccum + p_prod*a.bx + Permute before ModDownPair (zero Ct tmp, zero CAccum, zero Permute).
   MultKey(res, a, rot_key, rot_dist);
+}
+
+template <typename word>
+void Context<word>::HRotBatch(std::vector<Ct *> &res,
+                              const std::vector<const Ct *> &cts,
+                              const Evk &rot_key, int rot_dist) const {
+  AssertTrue(res.size() == cts.size(),
+             "HRotBatch: result/input size mismatch");
+  if (cts.empty()) return;
+  for (size_t i = 0; i < cts.size(); ++i) {
+    AssertTrue(res[i] != nullptr && cts[i] != nullptr,
+               "HRotBatch: null ciphertext");
+    HRot(*res[i], *cts[i], rot_key, rot_dist);
+  }
 }
 
 template <typename word>
@@ -992,6 +1033,31 @@ void Context<word>::HMult(Ct &res, const Ct &a, const Ct &b,
     RelinearizeRescale(res, res, mult_key);
   } else {
     Relinearize(res, res, mult_key);
+  }
+}
+
+template <typename word>
+void Context<word>::HMultRescaleBatch(
+    std::vector<Ct *> &res, const std::vector<const Ct *> &lhs,
+    const std::vector<const Ct *> &rhs, const Evk &mult_key) const {
+  AssertTrue(res.size() == lhs.size() && res.size() == rhs.size(),
+             "HMultRescaleBatch: input/output size mismatch");
+  for (size_t i = 0; i < res.size(); ++i) {
+    AssertTrue(res[i] != nullptr && lhs[i] != nullptr && rhs[i] != nullptr,
+               "HMultRescaleBatch: null ciphertext");
+    HMult(*res[i], *lhs[i], *rhs[i], mult_key, true);
+  }
+}
+
+template <typename word>
+void Context<word>::RescaleBatch(std::vector<Ct *> &res,
+                                 const std::vector<const Ct *> &cts) const {
+  AssertTrue(res.size() == cts.size(),
+             "RescaleBatch: result/input size mismatch");
+  for (size_t i = 0; i < cts.size(); ++i) {
+    AssertTrue(res[i] != nullptr && cts[i] != nullptr,
+               "RescaleBatch: null ciphertext");
+    Rescale(*res[i], *cts[i]);
   }
 }
 template <typename word>
