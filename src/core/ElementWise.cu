@@ -271,6 +271,22 @@ __global__ void PAccumSeededBatchKernel(
       params.dst_b[b][dst] = rb[b][v];
       params.dst_a[b][dst] = ra[b][v];
     }
+// Each automorphism is a bijection within a limb. Successive rotations run
+// on the same stream, so each thread exclusively owns its destination.
+template <typename word>
+__device__ __forceinline__ void AddRotationTerms(
+    word &b, word &a, word *dst_b, word *dst_a, size_t dst_idx,
+    word prime, make_signed_t<word> inv_prime, const word *p_prod,
+    int prime_index, int num_q, const word *orig_b, const word *identity_ax,
+    bool accumulate) {
+  if (accumulate) {
+    b = basic::Add(b, dst_b[dst_idx], prime);
+    a = basic::Add(a, dst_a[dst_idx], prime);
+  }
+  if (identity_ax != nullptr && prime_index < num_q) {
+    const word pp = p_prod[prime_index];
+    b = basic::Add(b, basic::MultMontgomery(orig_b[dst_idx], pp, prime, inv_prime), prime);
+    a = basic::Add(a, basic::MultMontgomery(identity_ax[dst_idx], pp, prime, inv_prime), prime);
   }
 }
 
@@ -279,7 +295,8 @@ __global__ void MultKeyFusedStoredKernel(
     word *dst_b, word *dst_a, const word *primes,
     const make_signed_t<word> *inv_primes, int num_q_primes,
     const word *p_prod, const word *orig_b, const word *orig_a,
-    uint32_t inv_galois_factor, const Digits... digits) {
+    uint32_t inv_galois_factor, bool accumulate, const word *identity_ax,
+    const Digits... digits) {
   static_assert(sizeof...(Digits) > 0, "MultKeyFusedStoredKernel needs digits");
   using signed_word = make_signed_t<word>;
   const int log_degree = cm_log_degree();
@@ -336,6 +353,8 @@ __global__ void MultKeyFusedStoredKernel(
     const uint32_t dst_x =
         basic::BitReverse(x_rev * inv_galois_factor - 1, log_degree + 1);
     dst_idx = (prime_index << log_degree) + static_cast<int>(dst_x);
+    AddRotationTerms(res_b, res_a, dst_b, dst_a, dst_idx, prime, inv_prime,
+                     p_prod, prime_index, num_q_primes, orig_b, identity_ax, accumulate);
   }
   dst_b[dst_idx] = res_b;
   dst_a[dst_idx] = res_a;
@@ -353,7 +372,8 @@ __global__ void PAccumSeededKernel(word *dst_b, word *dst_a,
                                     const word *p_prod,
                                     const word *orig_b,
                                     const word *orig_a,
-                                    uint32_t inv_galois_factor) {
+                                    uint32_t inv_galois_factor, bool accumulate,
+                                    const word *identity_ax) {
   const size_t t = blockIdx.x * blockDim.x + threadIdx.x;
   const size_t i = (t / 32) * 256 + (t % 32);
   const size_t total = size_t(total_primes) * degree;
@@ -411,6 +431,8 @@ __global__ void PAccumSeededKernel(word *dst_b, word *dst_a,
       const uint32_t x_rev = basic::BitReverse(x_idx, log_degree + 1) + 1;
       const size_t dst_idx = (static_cast<size_t>(prime_index) << log_degree) +
                              basic::BitReverse(x_rev * inv_galois_factor - 1, log_degree + 1);
+      AddRotationTerms(rb[v], ra[v], dst_b, dst_a, dst_idx, q, qi, p_prod,
+                       prime_index, num_q_primes, orig_b, identity_ax, accumulate);
       dst_b[dst_idx] = rb[v];
       dst_a[dst_idx] = ra[v];
     } else {
@@ -2077,7 +2099,7 @@ void ElementWiseHandler<word>::PAccumSeeded(
     int front_offset, int evk_total_count,
     const ModUpOriginalSlices<word> *original_slices,
     const word *p_prod, const word *orig_bx, const word *orig_ax,
-    int permute_amount) const {
+    int permute_amount, bool accumulate, const word *identity_ax) const {
   AssertTrue(dst.size() == 2, "PAccumSeeded requires two destination polynomials");
   const int num_accum = static_cast<int>(bx_srcs.size());
   AssertTrue(num_accum > 0 && num_accum <= 5,
@@ -2117,7 +2139,7 @@ void ElementWiseHandler<word>::PAccumSeeded(
         dst[0].data(), dst[1].data(), param_.GetPrimesPtr(np),
         param_.GetInvPrimesPtr(np), np.GetNumQ(), param_.degree_, num_accum,
         np.GetNumTotal(), front_offset, inputs, orig_ptr, p_prod, orig_bx,
-        orig_ax, inv_gf);
+        orig_ax, inv_gf, accumulate, identity_ax);
   };
   if (use_orig) {
     if (has_rx) {
@@ -2146,7 +2168,7 @@ void ElementWiseHandler<word>::MultKeyFusedStored(
     const ModUpOriginalSlices<word> *original_slices,
     const std::vector<int> *original_digits,
     const word *p_prod, const word *orig_bx, const word *orig_ax,
-    int permute_amount) const {
+    int permute_amount, bool accumulate, const word *identity_ax) const {
   AssertTrue(dst.size() == 2, "MultKeyFusedStored requires two destination polynomials");
   const int num_accum = static_cast<int>(pt_srcs.size());
   AssertTrue(num_accum > 0 && num_accum <= 5 &&
@@ -2191,31 +2213,31 @@ void ElementWiseHandler<word>::MultKeyFusedStored(
         kernel::MultKeyFusedStoredKernel<word, kRx, kPerm>
             <<<grid_dim, kernel_block_dim_>>>(
                 dst[0].data(), dst[1].data(), primes, inv_primes, nq, p_prod,
-                orig_bx, orig_ax, inv_gf, d[0]);
+                orig_bx, orig_ax, inv_gf, accumulate, identity_ax, d[0]);
         break;
       case 2:
         kernel::MultKeyFusedStoredKernel<word, kRx, kPerm>
             <<<grid_dim, kernel_block_dim_>>>(
                 dst[0].data(), dst[1].data(), primes, inv_primes, nq, p_prod,
-                orig_bx, orig_ax, inv_gf, d[0], d[1]);
+                orig_bx, orig_ax, inv_gf, accumulate, identity_ax, d[0], d[1]);
         break;
       case 3:
         kernel::MultKeyFusedStoredKernel<word, kRx, kPerm>
             <<<grid_dim, kernel_block_dim_>>>(
                 dst[0].data(), dst[1].data(), primes, inv_primes, nq, p_prod,
-                orig_bx, orig_ax, inv_gf, d[0], d[1], d[2]);
+                orig_bx, orig_ax, inv_gf, accumulate, identity_ax, d[0], d[1], d[2]);
         break;
       case 4:
         kernel::MultKeyFusedStoredKernel<word, kRx, kPerm>
             <<<grid_dim, kernel_block_dim_>>>(
                 dst[0].data(), dst[1].data(), primes, inv_primes, nq, p_prod,
-                orig_bx, orig_ax, inv_gf, d[0], d[1], d[2], d[3]);
+                orig_bx, orig_ax, inv_gf, accumulate, identity_ax, d[0], d[1], d[2], d[3]);
         break;
       case 5:
         kernel::MultKeyFusedStoredKernel<word, kRx, kPerm>
             <<<grid_dim, kernel_block_dim_>>>(
                 dst[0].data(), dst[1].data(), primes, inv_primes, nq, p_prod,
-                orig_bx, orig_ax, inv_gf, d[0], d[1], d[2], d[3], d[4]);
+                orig_bx, orig_ax, inv_gf, accumulate, identity_ax, d[0], d[1], d[2], d[3], d[4]);
         break;
       default:
         Fail("MultKeyFusedStored: unsupported num_accum");

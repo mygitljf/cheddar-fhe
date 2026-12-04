@@ -6,6 +6,7 @@
 
 #include "core/Container.h"
 #include "core/ElementWise.h"
+#include "core/EvkMap.h"
 #include "core/Encode.h"
 #include "core/MemoryPool.h"
 #include "core/ModSwitch.h"
@@ -353,6 +354,9 @@ class Context {
                     const std::vector<const Ct *> &cts,
                     const Evk &key, int permute_amount = 0) const;
 
+  void HoistRotateSum(Ct &res, const Ct &a, const EvkMap<word> &keys,
+                      const std::vector<int> &rotations, bool add_input = true) const;
+
   // Short-hand functions
 
   /**
@@ -460,7 +464,8 @@ class Context {
                         const word *p_prod = nullptr,
                         const word *orig_bx = nullptr,
                         const word *orig_ax = nullptr,
-                        int permute_amount = 0) const;
+                        int permute_amount = 0, bool accumulate = false,
+                        const word *identity_ax = nullptr) const;
   void MultKeyNoModDown(Ct &accum, const Ct &a, const Evk &key,
                         int permute_amount = 0) const;
   void MultKeyNoModDownBatch(std::vector<Ct> &accum,

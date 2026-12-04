@@ -137,7 +137,8 @@ class ElementWiseHandler {
                     const word *p_prod = nullptr,
                     const word *orig_bx = nullptr,
                     const word *orig_ax = nullptr,
-                    int permute_amount = 0) const;
+                    int permute_amount = 0, bool accumulate = false,
+                    const word *identity_ax = nullptr) const;
   void MultKeyFusedStored(
       std::vector<DvView<word>> &dst, const NPInfo &np,
       const std::vector<std::vector<DvConstView<word>>> &ct_srcs,
@@ -145,7 +146,8 @@ class ElementWiseHandler {
       const ModUpOriginalSlices<word> *original_slices,
       const std::vector<int> *original_digits,
       const word *p_prod, const word *orig_bx, const word *orig_ax,
-      int permute_amount = 0) const;
+      int permute_amount = 0, bool accumulate = false,
+      const word *identity_ax = nullptr) const;
   void MultKeyFusedStoredBatch(
       std::vector<std::vector<DvView<word>>> &dsts, const NPInfo &np,
       const std::vector<std::vector<DvConstView<word>>> &key_srcs,

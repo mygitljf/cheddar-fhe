@@ -705,13 +705,68 @@ void Context<word>::MultKeyBatch(std::vector<Ct *> &res,
 }
 
 template <typename word>
+void Context<word>::HoistRotateSum(Ct &res, const Ct &a, const EvkMap<word> &keys,
+                                   const std::vector<int> &rotations, bool add_input) const {
+  NPInfo np = a.GetNP();
+  AssertTrue(np.num_aux_ == 0 && !a.HasRx(), "HoistRotateSum requires a Q ciphertext pair");
+  if (rotations.empty()) {
+    if (add_input) Copy(res, a);
+    else Sub(res, a, a);
+    return;
+  }
+  const int level = param_.NPToLevel(np);
+  const int aux = param_.alpha_;
+  const int offset = param_.GetMaxNumTer() - np.num_ter_;
+  const int beta = DivCeil(offset + np.GetNumQ(), aux);
+  AssertTrue(level >= 0 && beta - offset / aux <= 5, "Unsupported rotation digit count");
+  for (int step : rotations) {
+    AssertTrue(step > 0 && step < a.GetNumSlots(), "Expected canonical nonzero rotation");
+    const auto &key = keys.GetRotationKey(step);
+    const auto knp = key.GetNP();
+    AssertTrue(knp.num_main_ >= np.num_main_ && knp.num_ter_ >= np.num_ter_ &&
+                   knp.num_aux_ == aux && key.GetBeta() >= beta, "Rotation key coverage");
+  }
+  const auto &switcher = mod_switch_handlers_.at(level);
+  std::vector<Dv> digits;
+  std::vector<DvView<word>> views;
+  for (int i = 0; i < beta; ++i) {
+    const bool active = (i + 1) * aux > offset;
+    digits.emplace_back(active ? (np.GetNumQ() + aux) * param_.degree_ : 0);
+    views.push_back(digits.back().View(active ? aux * param_.degree_ : 0));
+  }
+  ModUpOriginalSlices<word> slices;
+  const bool use_slices = CanUseHoistOriginalSlices<word>(level, beta, offset, aux, param_.degree_);
+  if (use_slices) slices = switcher.ModUpForHoist(views, a.AxConstView(), cudaStreamLegacy);
+  else switcher.ModUp(views, a.AxConstView());
+  Ct accum;
+  const auto pp = GetPProd(np);
+  for (size_t j = 0; j < rotations.size(); ++j) {
+    // The rotated bx correction uses the source index. The identity pair
+    // uses the destination index and enters once, on the first write.
+    MultKeyNoModDown(accum, digits, a, keys.GetRotationKey(rotations[j]),
+                     use_slices ? &slices : nullptr, pp.data(), a.BxConstView().data(), nullptr, rotations[j], j != 0,
+                     j == 0 && add_input ? a.AxConstView().data() : nullptr);
+  }
+  digits.clear();
+  res.RemoveRx();
+  res.ModifyNP(np);
+  res.SetScale(a.GetScale());
+  res.SetNumSlots(a.GetNumSlots());
+  const DvView<word> outputs[] = {res.BxView(), res.AxView()};
+  word *dst[] = {res.bx_.data(), res.ax_.data()};
+  const word *src[] = {accum.bx_.data(), accum.ax_.data()};
+  switcher.ModDownBatch(outputs, dst, src, 2, accum.GetNP());
+}
+
+template <typename word>
 void Context<word>::MultKeyNoModDown(Ct &accum, const std::vector<Dv> &a_modup,
                                      const Ct &a_orig, const Evk &key,
                                      const ModUpOriginalSlices<word> *original_slices,
                                      const word *p_prod,
                                      const word *orig_bx,
                                      const word *orig_ax,
-                                     int permute_amount) const {
+                                     int permute_amount, bool accumulate,
+                                     const word *identity_ax) const {
   NPInfo a_orig_np = a_orig.GetNP();
   int level = param_.NPToLevel(a_orig_np);
   int num_main = a_orig_np.num_main_;
@@ -764,7 +819,7 @@ void Context<word>::MultKeyNoModDown(Ct &accum, const std::vector<Dv> &a_modup,
                                prime_offset * param_.degree_,
                                key.GetNP().GetNumTotal() * param_.degree_,
                                original_slices, p_prod, orig_bx, orig_ax,
-                               permute_amount);
+                               permute_amount, accumulate, identity_ax);
     return;
   }
 
@@ -805,7 +860,7 @@ void Context<word>::MultKeyNoModDown(Ct &accum, const std::vector<Dv> &a_modup,
     elem_handler_.MultKeyFusedStored(
         accum_views, np, key_views, modup_view, original_slices,
         original_slices != nullptr ? &active_digits : nullptr,
-        p_prod, orig_bx, orig_ax, permute_amount);
+        p_prod, orig_bx, orig_ax, permute_amount, accumulate, identity_ax);
   } else {
     elem_handler_.PAccum(accum_views, np, key_views, modup_view, original_slices,
                          original_slices != nullptr ? &active_digits : nullptr);
