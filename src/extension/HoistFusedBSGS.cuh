@@ -157,7 +157,8 @@ __global__ void FusedBSGSFourKernel(FusedBSGSPack pack,const uint32_t *primes,
   const size_t first=(size_t(blockIdx.x)*4+warp)*256;
   const int limb=first>>log_degree;
   const uint32_t q=primes[limb];const int32_t qi=inv_primes[limb];
-  const uint64_t mu=UINT64_MAX/q,threshold=uint64_t(-uint64_t(q))%q;
+  const uint64_t mu = UINT64_MAX / q;
+  const uint64_t limit = mu * q;
   const uint32_t output_x=first&((1u<<log_degree)-1);
   uint32_t accum_b[num_giants][8]={},accum_a[num_giants][8]={};
   for(int baby=0;baby<pack.num_bs;++baby){
@@ -177,7 +178,9 @@ __global__ void FusedBSGSFourKernel(FusedBSGSPack pack,const uint32_t *primes,
 #pragma unroll
       for(int digit=0;digit<4;++digit)if(digit<pack.num_accum){
         uint32_t random[8];
-        seeded::random8(random,pack.seeds[baby],counter,digit+pack.polynomial_offset,q,mu,threshold);
+        seeded::Random8WithMu(
+            random, pack.seeds[baby].words, counter,
+            digit + pack.polynomial_offset, q, mu, limit);
         const uint32_t *m=pack.modup[digit];
         if constexpr(use_original_slices)m=pack.original_slices.Select(digit,limb,m);
 #pragma unroll

@@ -31,6 +31,8 @@ NTTPhase1Stages(make_signed_t<word> *local, make_signed_t<word> *temp,
       NTTLaunchConfig<log_degree, NTTType::NTT, Phase::Phase1>::RadixStages();
   constexpr int kPerThreadElems = 1 << kStageMerging;
   constexpr int kTailStages = (kNumStages - 1) % kStageMerging + 1;
+  constexpr bool kUseSwiz = log_degree == 16 && kNumStages == 7 &&
+                            kStageMerging == 4 && kLogWarpBatching == 4;
   const int stage_group_idx = threadIdx.x >> kLogWarpBatching;
   const int batch_idx = threadIdx.x & ((1 << kLogWarpBatching) - 1);
   int final_tw_idx = (1 << (kNumStages - kStageMerging)) + stage_group_idx;
@@ -41,7 +43,10 @@ NTTPhase1Stages(make_signed_t<word> *local, make_signed_t<word> *temp,
   MultiRadixNTTFirst<word, kPerThreadElems, kTailStages>(local, tw_idx, w,
                                                          prime, inv_prime);
   for (int j = 0; j < kPerThreadElems; j++) {
-    temp[threadIdx.x + (j << sm_log_stride)] = local[j];
+    if constexpr (kUseSwiz)
+      temp[SwizNTT7(threadIdx.x + (j << sm_log_stride))] = local[j];
+    else
+      temp[threadIdx.x + (j << sm_log_stride)] = local[j];
   }
   __syncthreads();
   sm_log_stride -= kTailStages;
@@ -54,7 +59,10 @@ NTTPhase1Stages(make_signed_t<word> *local, make_signed_t<word> *temp,
         ((threadIdx.x >> sm_log_stride) << (sm_log_stride + kStageMerging)) +
         (threadIdx.x & ((1 << sm_log_stride) - 1));
     for (int j = 0; j < kPerThreadElems; j++) {
-      local[j] = temp[sm_idx + (j << sm_log_stride)];
+      if constexpr (kUseSwiz)
+        local[j] = temp[SwizNTT7(sm_idx + (j << sm_log_stride))];
+      else
+        local[j] = temp[sm_idx + (j << sm_log_stride)];
     }
 
     int tw_idx = final_tw_idx >> (kStageMerging * i);
@@ -63,7 +71,10 @@ NTTPhase1Stages(make_signed_t<word> *local, make_signed_t<word> *temp,
     if (i == 0)
       break;
     for (int j = 0; j < kPerThreadElems; j++) {
-      temp[sm_idx + (j << sm_log_stride)] = local[j];
+      if constexpr (kUseSwiz)
+        temp[SwizNTT7(sm_idx + (j << sm_log_stride))] = local[j];
+      else
+        temp[sm_idx + (j << sm_log_stride)] = local[j];
     }
     __syncthreads();
     sm_log_stride -= kStageMerging;
@@ -90,7 +101,7 @@ __global__ __maxnreg__(64) void FusedModSwitchNTTPhase1Pair(
   constexpr int stages = 7;
   constexpr int elems = 1 << merge;
   extern __shared__ int32_t workspace[];
-  __shared__ volatile int32_t weights[Tile][Sources];
+  __shared__ int32_t weights[Tile][Sources];
   const int y = blockIdx.y * Tile;
   const int tx = threadIdx.x;
   if (tx < Tile * Sources)
@@ -100,56 +111,68 @@ __global__ __maxnreg__(64) void FusedModSwitchNTTPhase1Pair(
   const int n = (blockIdx.x << batching) + (tx & ((1 << batching) - 1)) +
                 ((tx >> batching) << (log_degree - stages));
   const int32_t *src = batch.src[blockIdx.z] + n;
-  int32_t local[Tile][elems];
-  uint32_t q[Tile];
-  int32_t inv[Tile];
+  int32_t local0[elems];
+  int32_t local1[elems];
+  uint32_t q0 = 0, q1 = 0;
+  int32_t inv0 = 0, inv1 = 0;
 #pragma unroll
   for (int t = 0; t < Tile; ++t) {
     const int limb = min(y + t, dst_len - 1);
-    q[t] = primes[limb];
-    inv[t] = inverses[limb];
+    if (t == 0) {
+      q0 = primes[limb];
+      inv0 = inverses[limb];
+    } else {
+      q1 = primes[limb];
+      inv1 = inverses[limb];
+    }
   }
 #pragma unroll
   for (int i = 0; i < elems; ++i) {
-    int64_t acc[Tile]{};
-#pragma unroll
+    int64_t acc0 = 0;
+    int64_t acc1 = 0;
+#pragma unroll 4
     for (int j = 0; j < Sources; ++j) {
       const int32_t v = src[(j << log_degree) + (i << (log_degree - merge))];
-#pragma unroll
-      for (int t = 0; t < Tile; ++t) {
-        acc[t] += int64_t(v) * weights[t][j];
-        if ((j & 3) == 3) {
-          const int64_t range = int64_t(q[t]) << 32;
-          if (acc[t] < 0)
-            acc[t] += range;
-          if (acc[t] >= (range >> 1))
-            acc[t] -= range;
+      acc0 += int64_t(v) * weights[0][j];
+      if constexpr (Tile > 1)
+        acc1 += int64_t(v) * weights[1][j];
+      if (j >= 7 && (j & 3) == 3) {
+        const int64_t range0 = int64_t(q0) << 32;
+        if (acc0 < 0)
+          acc0 += range0;
+        if (acc0 >= (range0 >> 1))
+          acc0 -= range0;
+        if constexpr (Tile > 1) {
+          const int64_t range1 = int64_t(q1) << 32;
+          if (acc1 < 0)
+            acc1 += range1;
+          if (acc1 >= (range1 >> 1))
+            acc1 -= range1;
         }
       }
     }
-#pragma unroll
-    for (int t = 0; t < Tile; ++t) {
-      int32_t value = basic::ReduceMontgomery<uint32_t>(acc[t], q[t], inv[t]);
-      if (t == 1)
-        workspace[(elems + i) * blockDim.x + tx] = value;
-      else
-        local[t][i] = value;
-    }
+    local0[i] = basic::ReduceMontgomery<uint32_t>(acc0, q0, inv0);
+    if constexpr (Tile > 1)
+      workspace[(elems + i) * blockDim.x + tx] =
+          basic::ReduceMontgomery<uint32_t>(acc1, q1, inv1);
   }
-#pragma unroll
-  for (int t = 0; t < Tile; ++t) {
-    if (y + t >= dst_len)
-      break;
-    if (t) {
+  if (y < dst_len) {
+    const int offset = y << log_degree;
+    NTTPhase1Stages<uint32_t, log_degree, merge, batching>(
+        local0, workspace, batch.dst[blockIdx.z] + offset, twiddle + offset,
+        q0, inv0);
+  }
+  if constexpr (Tile > 1) {
+    if (y + 1 < dst_len) {
       __syncthreads();
 #pragma unroll
       for (int i = 0; i < elems; ++i)
-        local[t][i] = workspace[(elems + i) * blockDim.x + tx];
+        local1[i] = workspace[(elems + i) * blockDim.x + tx];
+      const int offset = (y + 1) << log_degree;
+      NTTPhase1Stages<uint32_t, log_degree, merge, batching>(
+          local1, workspace, batch.dst[blockIdx.z] + offset,
+          twiddle + offset, q1, inv1);
     }
-    const int offset = (y + t) << log_degree;
-    NTTPhase1Stages<uint32_t, log_degree, merge, batching>(
-        local[t], workspace, batch.dst[blockIdx.z] + offset, twiddle + offset,
-        q[t], inv[t]);
   }
 }
 } // namespace kernel

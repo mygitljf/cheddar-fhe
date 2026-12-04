@@ -437,6 +437,8 @@ __global__ void PAccumSeededBatchKernel(
   const uint32_t q = primes[limb];
   const int32_t qi = inv_primes[limb];
   const bool aux = limb >= num_q_primes;
+  const uint64_t mu = ~uint64_t{0} / q;
+  const uint64_t limit = mu * q;
   uint32_t rb[kBatch][8]{}, ra[kBatch][8]{};
 #pragma unroll 1
   for (int d = 0; d < params.num_digits; ++d) {
@@ -444,8 +446,9 @@ __global__ void PAccumSeededBatchKernel(
     const int key_i = i + (aux ? digit.key_extra : 0);
     const int absolute = key_i + key.front_offset;
     uint32_t random[8];
-    seeded::Random8(random, key.seed, (absolute / 256) * 32 + absolute % 32,
-                    key.digits[d], q);
+    seeded::Random8WithMu(random, key.seed,
+                          (absolute / 256) * 32 + absolute % 32,
+                          key.digits[d], q, mu, limit);
 #pragma unroll
     for (int v = 0; v < 8; ++v) {
       const uint32_t kb = digit.bx[key_i + v * 32];
@@ -610,6 +613,8 @@ __global__ void PAccumSeededKernel(word *dst_b, word *dst_a,
   const int prime_index = static_cast<int>(i / degree);
   const word q = basic::StreamingLoadConst(primes + prime_index);
   const auto qi = basic::StreamingLoadConst(inv_primes + prime_index);
+  const uint64_t mu = ~uint64_t{0} / static_cast<uint32_t>(q);
+  const uint64_t limit = mu * static_cast<uint32_t>(q);
   word rb[8] = {};
   word ra[8] = {};
 #pragma unroll
@@ -620,9 +625,10 @@ __global__ void PAccumSeededKernel(word *dst_b, word *dst_a,
     const size_t mod_i = i + (prime_index >= num_q_primes ? in.modup_extra : 0);
     const size_t absolute = key_i + static_cast<size_t>(front_offset);
     uint32_t random[8];
-    seeded::Random8(random, in.seed,
-                    static_cast<uint32_t>((absolute / 256) * 32 + absolute % 32),
-                    static_cast<uint32_t>(in.digit), q);
+    seeded::Random8WithMu(
+        random, in.seed,
+        static_cast<uint32_t>((absolute / 256) * 32 + absolute % 32),
+        static_cast<uint32_t>(in.digit), static_cast<uint32_t>(q), mu, limit);
     const bool use_orig = use_original_slices && original_ptr != nullptr &&
                           prime_index >= in.orig_start &&
                           prime_index < in.orig_end;
@@ -686,6 +692,8 @@ __global__ void CPAccumSeededKernel(word *dst_b, word *dst_a,
   word prime = basic::StreamingLoadConst(primes + prime_index);
   signed_word inv_prime = basic::StreamingLoadConst(inv_primes + prime_index);
   bool aux = prime_index >= num_q_primes;
+  const uint64_t mu = ~uint64_t{0} / static_cast<uint32_t>(prime);
+  const uint64_t limit = mu * static_cast<uint32_t>(prime);
   word result_b = 0;
   word result_a = 0;
 #pragma unroll 1
@@ -699,8 +707,13 @@ __global__ void CPAccumSeededKernel(word *dst_b, word *dst_a,
     int evk_index = front_offset + (aux ? src_index : i);
     word ax;
     if constexpr (std::is_same_v<word, uint32_t>) {
-      ax = seeded::SampleAt(in.seed, static_cast<uint32_t>(evk_index),
-                            static_cast<uint32_t>(in.digit), prime);
+      uint32_t random[8];
+      const uint32_t absolute = static_cast<uint32_t>(evk_index);
+      seeded::Random8WithMu(
+          random, in.seed, (absolute >> 8) * 32u + (absolute & 31u),
+          static_cast<uint32_t>(in.digit), static_cast<uint32_t>(prime), mu,
+          limit);
+      ax = random[(absolute >> 5) & 7u];
     } else {
       ax = 0;
     }
@@ -723,15 +736,22 @@ __global__ void FillSeededUniformKernel(word *dst, const word *primes,
   uint32_t local_seed[8];
 #pragma unroll
   for (int i = 0; i < 8; ++i) local_seed[i] = seed[i];
+  const word prime = basic::StreamingLoadConst(primes + first / degree);
+  const uint64_t mu = ~uint64_t{0} / static_cast<uint32_t>(prime);
+  const uint64_t limit = mu * static_cast<uint32_t>(prime);
 #pragma unroll
   for (int v = 0; v < 8; ++v) {
     const int element = first + v * 32;
     if (element >= count) break;
-    const int prime_index = element / degree;
-    const word prime = basic::StreamingLoadConst(primes + prime_index);
-    if constexpr (std::is_same_v<word, uint32_t>)
-      dst[element] = seeded::SampleAt(local_seed, element,
-                                      static_cast<uint32_t>(digit), prime);
+    if constexpr (std::is_same_v<word, uint32_t>) {
+      uint32_t random[8];
+      seeded::Random8WithMu(
+          random, local_seed, static_cast<uint32_t>((element >> 8) * 32 +
+                                                    (element & 31)),
+          static_cast<uint32_t>(digit), static_cast<uint32_t>(prime), mu,
+          limit);
+      dst[element] = random[(element >> 5) & 7];
+    }
   }
 }
 
