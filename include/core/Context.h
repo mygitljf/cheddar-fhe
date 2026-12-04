@@ -357,6 +357,18 @@ class Context {
   void HoistRotateSum(Ct &res, const Ct &a, const EvkMap<word> &keys,
                       const std::vector<int> &rotations, bool add_input = true) const;
 
+  void HoistRotateSumBatch(std::vector<Ct *> &res,
+                           const std::vector<const Ct *> &cts,
+                           const std::vector<const Evk *> &rot_keys,
+                           const std::vector<int> &rot_dists,
+                           bool add_input = true) const;
+
+  void HoistRotateSumBatch(std::vector<Ct *> &res,
+                           const std::vector<const Ct *> &cts,
+                           const EvkMap<word> &keys,
+                           const std::vector<int> &rot_dists,
+                           bool add_input = true) const;
+
   // Short-hand functions
 
   /**

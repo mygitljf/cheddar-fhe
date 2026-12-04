@@ -42,6 +42,25 @@ constexpr int key_width = sizeof(word) == 4 ? 4 : 1;
 template <typename word>
 constexpr int elem_width = sizeof(word) == 4 ? 4 : 1;
 
+template <typename word, int width>
+__device__ __forceinline__ Coefficients<word, width> PermuteScatterLanes(
+    const Coefficients<word, width> &v, int idx, uint32_t factor) {
+  if constexpr (width == 4) {
+    const bool swap01 = idx & 1;
+    const bool swap23 = swap01 ^ (((idx ^ factor) >> 1) & 1);
+    const word lo0 = swap01 ? v.lane[1] : v.lane[0];
+    const word lo1 = swap01 ? v.lane[0] : v.lane[1];
+    const word hi0 = swap23 ? v.lane[3] : v.lane[2];
+    const word hi1 = swap23 ? v.lane[2] : v.lane[3];
+    const bool swap_pairs = idx & 2;
+    return Coefficients<word, 4>{{swap_pairs ? hi0 : lo0, swap_pairs ? hi1 : lo1,
+                                  swap_pairs ? lo0 : hi0, swap_pairs ? lo1 : hi1}};
+  } else {
+    static_assert(width == 1);
+    return v;
+  }
+}
+
 template <bool permute, typename word, int width>
 __device__ void StoreKeyResult(word *dst, const Coefficients<word, width> &v,
                                int i, int log_degree, uint32_t factor) {
@@ -50,19 +69,7 @@ __device__ void StoreKeyResult(word *dst, const Coefficients<word, width> &v,
     const uint32_t rev = basic::BitReverse(i & mask, log_degree + 1) + 1;
     const int idx = (i & ~mask) + basic::BitReverse(rev * factor - 1, log_degree + 1);
     if constexpr (width == 4) {
-      // In bit-reversed order an odd automorphism maps an aligned quartet
-      // onto another aligned quartet. In the top two exponent bits it acts
-      // as r -> carry + factor*r (mod 4). Order the lanes before one store.
-      const bool swap01 = idx & 1;
-      const bool swap23 = swap01 ^ (((idx ^ factor) >> 1) & 1);
-      const word lo0 = swap01 ? v.lane[1] : v.lane[0];
-      const word lo1 = swap01 ? v.lane[0] : v.lane[1];
-      const word hi0 = swap23 ? v.lane[3] : v.lane[2];
-      const word hi1 = swap23 ? v.lane[2] : v.lane[3];
-      const bool swap_pairs = idx & 2;
-      Coefficients<word, 4> ordered{{swap_pairs ? hi0 : lo0, swap_pairs ? hi1 : lo1,
-                                     swap_pairs ? lo0 : hi0, swap_pairs ? lo1 : hi1}};
-      ordered.Store(dst + (idx & ~3));
+      PermuteScatterLanes(v, idx, factor).Store(dst + (idx & ~3));
     } else {
       static_assert(width == 1);
       dst[idx] = v.lane[0];
@@ -142,8 +149,175 @@ struct MultKeyStoredBatchParams {
   uint32_t inv_galois_factor = 1;
 };
 
+// The gather-fused sum kernel keeps one descriptor for each of at most eight
+// rotations. The shared ModUp and original-slice descriptors remain indexed by
+// ciphertext and digit, so the complete launch descriptor stays below the
+// CUDA parameter-buffer limit for the kBatch=8 case.
+static constexpr int kMaxSumSteps = 8;
+
+template <typename word, int kBatch>
+struct MultKeyFusedSumBatchParams {
+  word *dst_b[kBatch]{};
+  word *dst_a[kBatch]{};
+  const word *add_bx[kBatch]{};
+  const word *add_ax[kBatch]{};
+  const word *p_prod = nullptr;
+  const word *orig_ptr[kBatch][5]{};
+  int orig_start[kBatch][5]{};
+  int orig_end[kBatch][5]{};
+  const word *modup[kBatch][5]{};
+  int modup_extra[kBatch][5]{};
+  MultKeyStoredDigit<word> digits[kMaxSumSteps][5]{};
+  int num_digits[kMaxSumSteps]{};
+  uint32_t galois_factor[kMaxSumSteps]{};
+  int num_steps = 0;
+};
+
+static_assert(sizeof(MultKeyFusedSumBatchParams<uint32_t, 8>) < 4096,
+              "hoisted rotation sum launch descriptor is too large");
+static_assert(sizeof(MultKeyFusedSumBatchParams<uint64_t, 8>) < 4096,
+              "hoisted rotation sum launch descriptor is too large");
+
+template <bool permute, typename word, int width>
+__device__ __forceinline__ Coefficients<word, width> LoadGatheredCoefficients(
+    const word *ptr, int src_i, int extra, bool a, bool b, bool c) {
+  if constexpr (!permute || width == 1) {
+    return Coefficients<word, width>::Load(ptr + src_i + extra);
+  } else {
+    static_assert(width == 4);
+    const auto raw = Coefficients<word, width>::Load(ptr + src_i + extra);
+    const word p0 = b ? raw.lane[2] : raw.lane[0];
+    const word p1 = b ? raw.lane[3] : raw.lane[1];
+    const word q0 = b ? raw.lane[0] : raw.lane[2];
+    const word q1 = b ? raw.lane[1] : raw.lane[3];
+    return Coefficients<word, width>{{a ? p1 : p0, a ? p0 : p1,
+                                      c ? q1 : q0, c ? q0 : q1}};
+  }
+}
+
 template <typename word, int kBatch, bool has_rx, bool do_permute,
-          bool add_orig>
+          bool kAccum, bool kAddIdentity>
+__global__ void MultKeyFusedSumBatchKernel(
+    const __grid_constant__ MultKeyFusedSumBatchParams<word, kBatch> params,
+    const word *primes, const make_signed_t<word> *inv_primes,
+    int num_q_primes) {
+  using signed_word = make_signed_t<word>;
+  using Vec = Coefficients<word, key_width<word>>;
+  const int log_degree = cm_log_degree();
+  const int i = (blockIdx.x * blockDim.x + threadIdx.x) * key_width<word>;
+  const int prime_index = i >> log_degree;
+  const word prime = basic::StreamingLoadConst(primes + prime_index);
+  const signed_word inv_prime =
+      basic::StreamingLoadConst(inv_primes + prime_index);
+  const bool aux_part = prime_index >= num_q_primes;
+  const int mask = (1 << log_degree) - 1;
+  const int limb_base = i & ~mask;
+  const uint32_t dst_rev =
+      do_permute
+          ? (basic::BitReverse(static_cast<uint32_t>(i & mask), log_degree + 1) + 1)
+          : 0u;
+  Vec sum_b[kBatch]{};
+  Vec sum_a[kBatch]{};
+
+#pragma unroll 1
+  for (int s = 0; s < params.num_steps; ++s) {
+    const uint32_t factor = params.galois_factor[s];
+    int src_i = i;
+    bool ga = false, gb = false, gc = false;
+    if constexpr (do_permute) {
+      const uint32_t src_0 =
+          basic::BitReverse(dst_rev * factor - 1, log_degree + 1);
+      if constexpr (key_width<word> == 4) {
+        src_i = limb_base + static_cast<int>(src_0 & ~3u);
+        ga = (src_0 & 1u) != 0;
+        gb = (src_0 & 2u) != 0;
+        gc = ga ^ gb ^ (((factor >> 1) & 1u) != 0);
+      } else {
+        src_i = limb_base + static_cast<int>(src_0);
+      }
+    }
+    const int n_dig = params.num_digits[s];
+#pragma unroll 1
+    for (int d = 0; d < n_dig; ++d) {
+      const auto digit = params.digits[s][d];
+      const int key_extra = aux_part ? digit.key_extra : 0;
+      const Vec kb = LoadGatheredCoefficients<do_permute, word, key_width<word>>(
+          digit.bx, src_i, key_extra, ga, gb, gc);
+      const Vec ka = LoadGatheredCoefficients<do_permute, word, key_width<word>>(
+          digit.ax, src_i, key_extra, ga, gb, gc);
+#pragma unroll
+      for (int b = 0; b < kBatch; ++b) {
+        const word *m_ptr = params.modup[b][d];
+        int m_extra = aux_part ? params.modup_extra[b][d] : 0;
+        if (params.orig_ptr[b][d] != nullptr &&
+            prime_index >= params.orig_start[b][d] &&
+            prime_index < params.orig_end[b][d]) {
+          m_ptr = params.orig_ptr[b][d];
+          m_extra = 0;
+        }
+        const Vec m = LoadGatheredCoefficients<do_permute, word, key_width<word>>(
+            m_ptr, src_i, m_extra, ga, gb, gc);
+        MultiplyAdd(sum_b[b], m, kb, prime, inv_prime);
+        MultiplyAdd(sum_a[b], m, ka, prime, inv_prime);
+      }
+    }
+    if (!aux_part && params.p_prod != nullptr) {
+      const word pp = basic::StreamingLoadConst(params.p_prod + prime_index);
+#pragma unroll
+      for (int b = 0; b < kBatch; ++b) {
+        if (params.add_bx[b] != nullptr) {
+          const Vec ob = LoadGatheredCoefficients<do_permute, word, key_width<word>>(
+              params.add_bx[b], src_i, 0, ga, gb, gc);
+#pragma unroll
+          for (int l = 0; l < key_width<word>; ++l)
+            sum_b[b].lane[l] = basic::Add(
+                sum_b[b].lane[l],
+                basic::MultMontgomery(ob.lane[l], pp, prime, inv_prime),
+                prime);
+        }
+        if constexpr (has_rx) {
+          if (params.add_ax[b] != nullptr) {
+            const Vec oa = LoadGatheredCoefficients<do_permute, word, key_width<word>>(
+                params.add_ax[b], src_i, 0, ga, gb, gc);
+#pragma unroll
+            for (int l = 0; l < key_width<word>; ++l)
+              sum_a[b].lane[l] = basic::Add(
+                  sum_a[b].lane[l],
+                  basic::MultMontgomery(oa.lane[l], pp, prime, inv_prime),
+                  prime);
+          }
+        }
+      }
+    }
+  }
+
+#pragma unroll
+  for (int b = 0; b < kBatch; ++b) {
+    if constexpr (kAccum) {
+      const Vec old_b = Vec::Load(params.dst_b[b] + i);
+      const Vec old_a = Vec::Load(params.dst_a[b] + i);
+#pragma unroll
+      for (int l = 0; l < key_width<word>; ++l) {
+        sum_b[b].lane[l] = basic::Add(sum_b[b].lane[l], old_b.lane[l], prime);
+        sum_a[b].lane[l] = basic::Add(sum_a[b].lane[l], old_a.lane[l], prime);
+      }
+    }
+    if constexpr (kAddIdentity) {
+      if (!aux_part && params.p_prod != nullptr) {
+        const word pp = basic::StreamingLoadConst(params.p_prod + prime_index);
+        if (params.add_bx[b] != nullptr)
+          AddOriginal(sum_b[b], params.add_bx[b] + i, pp, prime, inv_prime);
+        if (params.add_ax[b] != nullptr)
+          AddOriginal(sum_a[b], params.add_ax[b] + i, pp, prime, inv_prime);
+      }
+    }
+    sum_b[b].Store(params.dst_b[b] + i);
+    sum_a[b].Store(params.dst_a[b] + i);
+  }
+}
+
+template <typename word, int kBatch, bool has_rx, bool do_permute,
+          bool add_orig, bool kAccum = false, bool kIdentity = false>
 __global__ void MultKeyFusedStoredBatchKernel(
     MultKeyStoredBatchParams<word, kBatch> params, const word *primes,
     const make_signed_t<word> *inv_primes, int num_q_primes) {
@@ -199,10 +373,46 @@ __global__ void MultKeyFusedStoredBatchKernel(
     }
   }
 
+  int dst_idx = i;
+  int write_idx = i;
+  if constexpr (do_permute) {
+    const int mask = (1 << log_degree) - 1;
+    const uint32_t rev =
+        basic::BitReverse(static_cast<uint32_t>(i & mask), log_degree + 1) + 1;
+    const uint32_t dst_x =
+        basic::BitReverse(rev * params.inv_galois_factor - 1, log_degree + 1);
+    dst_idx = (prime_index << log_degree) + static_cast<int>(dst_x);
+    write_idx = (key_width<word> == 4) ? (dst_idx & ~3) : dst_idx;
+  }
+
 #pragma unroll
   for (int b = 0; b < kBatch; ++b) {
-    StoreKeyResult<do_permute>(params.dst_b[b], result_b[b], i, log_degree, params.inv_galois_factor);
-    StoreKeyResult<do_permute>(params.dst_a[b], result_a[b], i, log_degree, params.inv_galois_factor);
+    Vec out_b = do_permute
+                    ? PermuteScatterLanes(result_b[b], dst_idx, params.inv_galois_factor)
+                    : result_b[b];
+    Vec out_a = do_permute
+                    ? PermuteScatterLanes(result_a[b], dst_idx, params.inv_galois_factor)
+                    : result_a[b];
+    if constexpr (kAccum) {
+      const Vec old_b = Vec::Load(params.dst_b[b] + write_idx);
+      const Vec old_a = Vec::Load(params.dst_a[b] + write_idx);
+#pragma unroll
+      for (int l = 0; l < key_width<word>; ++l) {
+        out_b.lane[l] = basic::Add(out_b.lane[l], old_b.lane[l], prime);
+        out_a.lane[l] = basic::Add(out_a.lane[l], old_a.lane[l], prime);
+      }
+    }
+    if constexpr (kIdentity) {
+      if (!aux_part && params.p_prod != nullptr) {
+        const word pp = basic::StreamingLoadConst(params.p_prod + prime_index);
+        if (params.add_bx[b] != nullptr)
+          AddOriginal(out_b, params.add_bx[b] + write_idx, pp, prime, inv_prime);
+        if (params.add_ax[b] != nullptr)
+          AddOriginal(out_a, params.add_ax[b] + write_idx, pp, prime, inv_prime);
+      }
+    }
+    out_b.Store(params.dst_b[b] + write_idx);
+    out_a.Store(params.dst_a[b] + write_idx);
   }
 }
 
@@ -214,7 +424,8 @@ struct SeededBatchKey {
 
 // A lane regenerates eight coefficients separated by a warp. For each
 // coefficient both EVK components are reused across the ciphertext tile.
-template <int kBatch, bool has_rx, bool do_permute>
+template <int kBatch, bool has_rx, bool do_permute, bool kAccum = false,
+          bool kIdentity = false>
 __global__ void PAccumSeededBatchKernel(
     const __grid_constant__ MultKeyStoredBatchParams<uint32_t, kBatch> params,
     const __grid_constant__ SeededBatchKey key, const uint32_t *primes,
@@ -268,9 +479,27 @@ __global__ void PAccumSeededBatchKernel(
         if constexpr (has_rx)
           ra[b][v] = basic::Add(ra[b][v], basic::MultMontgomery(params.add_ax[b][src], pp, q, qi), q);
       }
+      if constexpr (kAccum) {
+        rb[b][v] = basic::Add(rb[b][v], params.dst_b[b][dst], q);
+        ra[b][v] = basic::Add(ra[b][v], params.dst_a[b][dst], q);
+      }
+      if constexpr (kIdentity) {
+        if (!aux && params.p_prod != nullptr) {
+          const auto pp = params.p_prod[limb];
+          if (params.add_bx[b] != nullptr)
+            rb[b][v] = basic::Add(
+                rb[b][v], basic::MultMontgomery(params.add_bx[b][dst], pp, q, qi), q);
+          if (params.add_ax[b] != nullptr)
+            ra[b][v] = basic::Add(
+                ra[b][v], basic::MultMontgomery(params.add_ax[b][dst], pp, q, qi), q);
+        }
+      }
       params.dst_b[b][dst] = rb[b][v];
       params.dst_a[b][dst] = ra[b][v];
     }
+  }
+}
+
 // Each automorphism is a bijection within a limb. Successive rotations run
 // on the same stream, so each thread exclusively owns its destination.
 template <typename word>
@@ -2262,9 +2491,11 @@ void ElementWiseHandler<word>::MultKeyFusedStoredBatch(
     const word *p_prod,
     const std::vector<const word *> &orig_bxs,
     const std::vector<const word *> &orig_axs,
-    int permute_amount) const {
+    int permute_amount, bool accumulate,
+    const std::vector<const word *> &identity_axs) const {
   MultKeyFusedBatch(dsts, np, key_srcs, modup_srcs, original_slices, original_digits,
-                    p_prod, orig_bxs, orig_axs, permute_amount, nullptr, 0);
+                    p_prod, orig_bxs, orig_axs, permute_amount, nullptr, 0,
+                    accumulate, identity_axs);
 }
 
 template <typename word>
@@ -2277,12 +2508,16 @@ void ElementWiseHandler<word>::MultKeyFusedBatch(
     const word *p_prod,
     const std::vector<const word *> &orig_bxs,
     const std::vector<const word *> &orig_axs,
-    int permute_amount, const uint32_t *seed, int front_offset) const {
+    int permute_amount, const uint32_t *seed, int front_offset,
+    bool accumulate, const std::vector<const word *> &identity_axs) const {
   const int batch_total = static_cast<int>(dsts.size());
   if (batch_total == 0) return;
   AssertTrue(static_cast<int>(modup_srcs.size()) == batch_total &&
                  static_cast<int>(orig_bxs.size()) == batch_total,
              "MultKeyFusedStoredBatch: batch size mismatch");
+  AssertTrue(identity_axs.empty() ||
+                 static_cast<int>(identity_axs.size()) == batch_total,
+             "MultKeyFusedBatch: identity batch size mismatch");
   const int num_accum = static_cast<int>(key_srcs.size());
   AssertTrue(num_accum > 0 && num_accum <= 5,
              "MultKeyFusedStoredBatch: unsupported num_accum");
@@ -2291,6 +2526,7 @@ void ElementWiseHandler<word>::MultKeyFusedBatch(
   const int total_count = np.GetNumTotal() * param_.degree_;
   const int grid_dim = total_count / kernel_block_dim_ / kernel::key_width<word>;
   const bool has_rx = !orig_axs.empty() && orig_axs[0] != nullptr;
+  const bool has_identity = !identity_axs.empty() && identity_axs[0] != nullptr;
   const bool do_perm = (permute_amount != 0);
   const uint32_t inv_gf =
       do_perm ? InvertOddMod2Pow32(PermuteAmountToGaloisFactor(permute_amount))
@@ -2299,10 +2535,13 @@ void ElementWiseHandler<word>::MultKeyFusedBatch(
   const auto *inv_primes = param_.GetInvPrimesPtr(np);
   const int nq = np.GetNumQ();
 
-  auto launch_chunk = [&](int base, auto batch_tag, auto rx_tag, auto perm_tag) {
+  auto launch_chunk = [&](int base, auto batch_tag, auto rx_tag, auto perm_tag,
+                          auto accum_tag, auto identity_tag) {
     constexpr int kBatch = decltype(batch_tag)::value;
     constexpr bool kRx = decltype(rx_tag)::value;
     constexpr bool kPerm = decltype(perm_tag)::value;
+    constexpr bool kAccum = decltype(accum_tag)::value;
+    constexpr bool kIdentity = decltype(identity_tag)::value;
     kernel::MultKeyStoredBatchParams<word, kBatch> params{};
     params.p_prod = p_prod;
     params.num_digits = num_accum;
@@ -2317,7 +2556,8 @@ void ElementWiseHandler<word>::MultKeyFusedBatch(
       params.dst_b[b] = dsts[idx][0].data();
       params.dst_a[b] = dsts[idx][1].data();
       params.add_bx[b] = orig_bxs[idx];
-      params.add_ax[b] = kRx ? orig_axs[idx] : nullptr;
+      params.add_ax[b] = kIdentity ? identity_axs[idx]
+                                   : (kRx ? orig_axs[idx] : nullptr);
       const ModUpOriginalSlices<word> *sl =
           (original_slices != nullptr && !original_slices->empty())
               ? &(*original_slices)[idx]
@@ -2346,35 +2586,197 @@ void ElementWiseHandler<word>::MultKeyFusedBatch(
         std::copy_n(seed, 8, key.seed);
         std::copy_n(original_digits->begin(), num_accum, key.digits);
         key.front_offset = front_offset;
-        kernel::PAccumSeededBatchKernel<kBatch, kRx, kPerm>
+        kernel::PAccumSeededBatchKernel<kBatch, kRx, kPerm, kAccum, kIdentity>
             <<<total_count / (128 * 8), 128>>>(params, key, primes, inv_primes, nq);
         return;
       }
     }
-    kernel::MultKeyFusedStoredBatchKernel<word, kBatch, kRx, kPerm, true>
+    kernel::MultKeyFusedStoredBatchKernel<word, kBatch, kRx, kPerm, true,
+                                         kAccum, kIdentity>
         <<<grid_dim, kernel_block_dim_>>>(params, primes, inv_primes, nq);
   };
 
-  auto dispatch_chunk = [&](int base, auto batch) {
+  auto dispatch_chunk = [&](int base, auto batch, auto accum_tag,
+                            auto identity_tag) {
     if (has_rx) {
-      if (do_perm) launch_chunk(base, batch, std::true_type{}, std::true_type{});
-      else launch_chunk(base, batch, std::true_type{}, std::false_type{});
+      if (do_perm)
+        launch_chunk(base, batch, std::true_type{}, std::true_type{}, accum_tag,
+                     identity_tag);
+      else
+        launch_chunk(base, batch, std::true_type{}, std::false_type{}, accum_tag,
+                     identity_tag);
     } else {
-      if (do_perm) launch_chunk(base, batch, std::false_type{}, std::true_type{});
-      else launch_chunk(base, batch, std::false_type{}, std::false_type{});
+      if (do_perm)
+        launch_chunk(base, batch, std::false_type{}, std::true_type{}, accum_tag,
+                     identity_tag);
+      else
+        launch_chunk(base, batch, std::false_type{}, std::false_type{}, accum_tag,
+                     identity_tag);
     }
   };
 
-  int base = 0;
-  if constexpr (sizeof(word) == 4) {
-    for (; !seed && base + 8 <= batch_total; base += 8)
-      dispatch_chunk(base, std::integral_constant<int, 8>{});
-    for (; !seed && base + 4 <= batch_total; base += 4)
-      dispatch_chunk(base, std::integral_constant<int, 4>{});
+  auto dispatch_batches = [&](auto accum_tag, auto identity_tag) {
+    int base = 0;
+    if constexpr (sizeof(word) == 4) {
+      for (; !seed && base + 8 <= batch_total; base += 8)
+        dispatch_chunk(base, std::integral_constant<int, 8>{}, accum_tag,
+                       identity_tag);
+      for (; !seed && base + 4 <= batch_total; base += 4)
+        dispatch_chunk(base, std::integral_constant<int, 4>{}, accum_tag,
+                       identity_tag);
+    }
+    for (; base + 2 <= batch_total; base += 2)
+      dispatch_chunk(base, std::integral_constant<int, 2>{}, accum_tag,
+                     identity_tag);
+    if (base < batch_total)
+      dispatch_chunk(base, std::integral_constant<int, 1>{}, accum_tag,
+                     identity_tag);
+  };
+  if (accumulate) {
+    if (has_identity)
+      dispatch_batches(std::true_type{}, std::true_type{});
+    else
+      dispatch_batches(std::true_type{}, std::false_type{});
+  } else {
+    if (has_identity)
+      dispatch_batches(std::false_type{}, std::true_type{});
+    else
+      dispatch_batches(std::false_type{}, std::false_type{});
   }
-  for (; base + 2 <= batch_total; base += 2)
-    dispatch_chunk(base, std::integral_constant<int, 2>{});
-  if (base < batch_total) dispatch_chunk(base, std::integral_constant<int, 1>{});
+}
+
+template <typename word>
+void ElementWiseHandler<word>::MultKeyFusedSumBatch(
+    std::vector<std::vector<DvView<word>>> &dsts, const NPInfo &np,
+    const std::vector<std::vector<std::vector<DvConstView<word>>>> &key_srcs,
+    const std::vector<std::vector<DvConstView<word>>> &modup_srcs,
+    const std::vector<ModUpOriginalSlices<word>> *original_slices,
+    const std::vector<std::vector<int>> *original_digits,
+    const word *p_prod, const std::vector<const word *> &orig_bxs,
+    const std::vector<const word *> &identity_axs,
+    const std::vector<int> &permute_amounts, bool add_input) const {
+  const int batch_total = static_cast<int>(dsts.size());
+  const int step_total = static_cast<int>(key_srcs.size());
+  if (batch_total == 0 || step_total == 0) return;
+  AssertTrue(static_cast<int>(modup_srcs.size()) == batch_total &&
+                 static_cast<int>(orig_bxs.size()) == batch_total &&
+                 static_cast<int>(permute_amounts.size()) == step_total,
+             "MultKeyFusedSumBatch: size mismatch");
+  AssertTrue(identity_axs.empty() ||
+                 static_cast<int>(identity_axs.size()) == batch_total,
+             "MultKeyFusedSumBatch: identity batch size mismatch");
+  AssertTrue(original_slices == nullptr ||
+                 static_cast<int>(original_slices->size()) == batch_total,
+             "MultKeyFusedSumBatch: slice batch size mismatch");
+  AssertTrue(original_digits == nullptr ||
+                 static_cast<int>(original_digits->size()) == step_total,
+             "MultKeyFusedSumBatch: digit step size mismatch");
+  for (int s = 0; s < step_total; ++s) {
+    AssertTrue(!key_srcs[s].empty() && key_srcs[s].size() <= 5,
+               "MultKeyFusedSumBatch: unsupported digit count");
+    AssertTrue(key_srcs[s].size() == modup_srcs[0].size(),
+               "MultKeyFusedSumBatch: digit count mismatch");
+    if (s > 0)
+      AssertTrue(key_srcs[s].size() == key_srcs[0].size(),
+                 "MultKeyFusedSumBatch: heterogeneous digit count");
+    AssertTrue(permute_amounts[s] != 0,
+               "MultKeyFusedSumBatch: zero rotation");
+    for (size_t d = 0; d < key_srcs[s].size(); ++d)
+      AssertTrue(key_srcs[s][d].size() >= 2,
+                 "MultKeyFusedSumBatch: incomplete evaluation key");
+  }
+
+  const int q_size = np.GetNumQ() * param_.degree_;
+  const int total_count = np.GetNumTotal() * param_.degree_;
+  const int grid_dim = total_count / kernel_block_dim_ / kernel::key_width<word>;
+  const word *primes = param_.GetPrimesPtr(np);
+  const auto *inv_primes = param_.GetInvPrimesPtr(np);
+  const int nq = np.GetNumQ();
+  const bool add_identity = add_input && !identity_axs.empty();
+
+  auto launch_batches = [&](int step_base, int step_count, int batch_base,
+                            auto batch_tag, auto accum_tag, auto identity_tag) {
+    constexpr int kBatch = decltype(batch_tag)::value;
+    constexpr bool kAccum = decltype(accum_tag)::value;
+    constexpr bool kIdentity = decltype(identity_tag)::value;
+    kernel::MultKeyFusedSumBatchParams<word, kBatch> params{};
+    params.p_prod = p_prod;
+    params.num_steps = step_count;
+    for (int s = 0; s < step_count; ++s) {
+      const int step = step_base + s;
+      params.num_digits[s] = static_cast<int>(key_srcs[step].size());
+      params.galois_factor[s] =
+          PermuteAmountToGaloisFactor(permute_amounts[step]);
+      for (int d = 0; d < params.num_digits[s]; ++d) {
+        params.digits[s][d].bx = key_srcs[step][d][0].data();
+        params.digits[s][d].ax = key_srcs[step][d][1].data();
+        params.digits[s][d].key_extra =
+            key_srcs[step][d][0].QSize() - q_size;
+      }
+    }
+    for (int b = 0; b < kBatch; ++b) {
+      const int idx = batch_base + b;
+      params.dst_b[b] = dsts[idx][0].data();
+      params.dst_a[b] = dsts[idx][1].data();
+      params.add_bx[b] = orig_bxs[idx];
+      params.add_ax[b] = kIdentity ? identity_axs[idx] : nullptr;
+      for (int d = 0; d < params.num_digits[0]; ++d) {
+        params.modup[b][d] = modup_srcs[idx][d].data();
+        params.modup_extra[b][d] = modup_srcs[idx][d].QSize() - q_size;
+        params.orig_ptr[b][d] = nullptr;
+        params.orig_start[b][d] = 0;
+        params.orig_end[b][d] = 0;
+        if (original_slices != nullptr && original_digits != nullptr) {
+          const auto &sl = (*original_slices)[idx];
+          const int digit = (*original_digits)[step_base][d];
+          if (sl.original != nullptr && digit >= 0 && digit < sl.beta &&
+              sl.end[digit] > sl.start[digit]) {
+            params.orig_ptr[b][d] = sl.original;
+            params.orig_start[b][d] = sl.start[digit];
+            params.orig_end[b][d] = sl.end[digit];
+          }
+        }
+      }
+    }
+    kernel::MultKeyFusedSumBatchKernel<word, kBatch, false, true, kAccum,
+                                       kIdentity>
+        <<<grid_dim, kernel_block_dim_>>>(params, primes, inv_primes, nq);
+  };
+
+  for (int step_base = 0; step_base < step_total;
+       step_base += kernel::kMaxSumSteps) {
+    const int step_count =
+        std::min(kernel::kMaxSumSteps, step_total - step_base);
+    auto launch_batch_sizes = [&](auto accum_tag, auto identity_tag) {
+      int base = 0;
+      if constexpr (sizeof(word) == 4) {
+        for (; base + 4 <= batch_total; base += 4) {
+          launch_batches(step_base, step_count,
+                         base,
+                         std::integral_constant<int, 4>{}, accum_tag,
+                         identity_tag);
+        }
+      }
+      for (; base + 2 <= batch_total; base += 2) {
+        launch_batches(step_base, step_count,
+                       base,
+                       std::integral_constant<int, 2>{}, accum_tag,
+                       identity_tag);
+      }
+      if (base < batch_total)
+        launch_batches(step_base, step_count,
+                       base,
+                       std::integral_constant<int, 1>{}, accum_tag,
+                       identity_tag);
+    };
+    if (step_base != 0) {
+      launch_batch_sizes(std::true_type{}, std::false_type{});
+    } else if (add_identity) {
+      launch_batch_sizes(std::false_type{}, std::true_type{});
+    } else {
+      launch_batch_sizes(std::false_type{}, std::false_type{});
+    }
+  }
 }
 
 template <typename word>

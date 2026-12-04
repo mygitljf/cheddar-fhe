@@ -157,7 +157,8 @@ class ElementWiseHandler {
       const word *p_prod,
       const std::vector<const word *> &orig_bxs,
       const std::vector<const word *> &orig_axs,
-      int permute_amount = 0) const;
+      int permute_amount = 0, bool accumulate = false,
+      const std::vector<const word *> &identity_axs = {}) const;
   void MultKeyFusedBatch(
       std::vector<std::vector<DvView<word>>> &dsts, const NPInfo &np,
       const std::vector<std::vector<DvConstView<word>>> &key_srcs,
@@ -167,7 +168,22 @@ class ElementWiseHandler {
       const word *p_prod,
       const std::vector<const word *> &orig_bxs,
       const std::vector<const word *> &orig_axs,
-      int permute_amount, const uint32_t *seed, int front_offset) const;
+      int permute_amount, const uint32_t *seed, int front_offset,
+      bool accumulate = false,
+      const std::vector<const word *> &identity_axs = {}) const;
+
+  // Sum several rotations into one extended-basis output. The key vectors
+  // are indexed by step, then active digit. This path is used for materialized
+  // EVKs so one destination-owned gather kernel can consume up to eight steps.
+  void MultKeyFusedSumBatch(
+      std::vector<std::vector<DvView<word>>> &dsts, const NPInfo &np,
+      const std::vector<std::vector<std::vector<DvConstView<word>>>> &key_srcs,
+      const std::vector<std::vector<DvConstView<word>>> &modup_srcs,
+      const std::vector<ModUpOriginalSlices<word>> *original_slices,
+      const std::vector<std::vector<int>> *original_digits,
+      const word *p_prod, const std::vector<const word *> &orig_bxs,
+      const std::vector<const word *> &identity_axs,
+      const std::vector<int> &permute_amounts, bool add_input) const;
   void CAccum(std::vector<DvView<word>> &dst, const NPInfo &np,
               const std::vector<std::vector<DvConstView<word>>> &ct_srcs,
               const std::vector<DvConstView<word>> &const_srcs) const;

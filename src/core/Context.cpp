@@ -1,5 +1,7 @@
 #include "core/Context.h"
 
+#include <type_traits>
+
 #include "common/Assert.h"
 #include "common/CommonUtils.h"
 #include "common/PrimeUtils.h"
@@ -707,55 +709,363 @@ void Context<word>::MultKeyBatch(std::vector<Ct *> &res,
 template <typename word>
 void Context<word>::HoistRotateSum(Ct &res, const Ct &a, const EvkMap<word> &keys,
                                    const std::vector<int> &rotations, bool add_input) const {
-  NPInfo np = a.GetNP();
-  AssertTrue(np.num_aux_ == 0 && !a.HasRx(), "HoistRotateSum requires a Q ciphertext pair");
-  if (rotations.empty()) {
-    if (add_input) Copy(res, a);
-    else Sub(res, a, a);
+  std::vector<Ct *> result_ptrs{&res};
+  std::vector<const Ct *> input_ptrs{&a};
+  std::vector<const Evk *> key_ptrs;
+  key_ptrs.reserve(rotations.size());
+  const int slots = a.GetNumSlots();
+  for (int rotation : rotations) {
+    int normalized = slots == 0 ? 0 : rotation % slots;
+    if (normalized < 0) normalized += slots;
+    key_ptrs.push_back(normalized == 0 ? nullptr
+                                      : &keys.GetRotationKey(normalized));
+  }
+  HoistRotateSumBatch(result_ptrs, input_ptrs, key_ptrs, rotations, add_input);
+}
+
+template <typename word>
+void Context<word>::HoistRotateSumBatch(
+    std::vector<Ct *> &res, const std::vector<const Ct *> &cts,
+    const std::vector<const Evk *> &rot_keys,
+    const std::vector<int> &rot_dists, bool add_input) const {
+  if (cts.empty()) return;
+  AssertTrue(res.size() == cts.size(),
+             "HoistRotateSumBatch: result/input size mismatch");
+  AssertTrue(rot_keys.size() == rot_dists.size(),
+             "HoistRotateSumBatch: key/rotation size mismatch");
+  for (size_t b = 0; b < cts.size(); ++b)
+    AssertTrue(res[b] != nullptr && cts[b] != nullptr,
+               "HoistRotateSumBatch: null ciphertext");
+  if (rot_dists.empty()) {
+    bool alias = false;
+    for (size_t b = 0; b < cts.size(); ++b)
+      for (size_t j = 0; j < cts.size(); ++j)
+        alias = alias || (res[b] == cts[j]);
+    std::vector<Ct> preserved;
+    if (alias) {
+      preserved.resize(cts.size());
+      for (size_t b = 0; b < cts.size(); ++b) Copy(preserved[b], *cts[b]);
+    }
+    for (size_t b = 0; b < cts.size(); ++b) {
+      const Ct *source = preserved.empty() ? cts[b] : &preserved[b];
+      if (add_input)
+        Copy(*res[b], *source);
+      else
+        Sub(*res[b], *source, *source);
+    }
     return;
   }
-  const int level = param_.NPToLevel(np);
-  const int aux = param_.alpha_;
-  const int offset = param_.GetMaxNumTer() - np.num_ter_;
-  const int beta = DivCeil(offset + np.GetNumQ(), aux);
-  AssertTrue(level >= 0 && beta - offset / aux <= 5, "Unsupported rotation digit count");
-  for (int step : rotations) {
-    AssertTrue(step > 0 && step < a.GetNumSlots(), "Expected canonical nonzero rotation");
-    const auto &key = keys.GetRotationKey(step);
-    const auto knp = key.GetNP();
-    AssertTrue(knp.num_main_ >= np.num_main_ && knp.num_ter_ >= np.num_ter_ &&
-                   knp.num_aux_ == aux && key.GetBeta() >= beta, "Rotation key coverage");
+
+  const int slots = cts[0]->GetNumSlots();
+  AssertTrue(slots > 0, "HoistRotateSumBatch: invalid slot count");
+  std::vector<int> normalized(rot_dists.size());
+  size_t zero_count = 0;
+  for (size_t s = 0; s < rot_dists.size(); ++s) {
+    normalized[s] = rot_dists[s] % slots;
+    if (normalized[s] < 0) normalized[s] += slots;
+    if (normalized[s] == 0) ++zero_count;
   }
+  const size_t identity_count = (add_input ? 1 : 0) + zero_count;
+
+  auto inputs_alias_outputs = [&] {
+    for (size_t b = 0; b < cts.size(); ++b)
+      for (size_t j = 0; j < cts.size(); ++j)
+        if (res[b] == cts[j]) return true;
+    return false;
+  };
+
+  auto add_identity_copies = [&](size_t b, size_t count, const Ct *source) {
+    if (count == 0) return;
+    Copy(*res[b], *source);
+    for (size_t i = 1; i < count; ++i) Add(*res[b], *res[b], *source);
+  };
+
+  bool all_zero = (zero_count == normalized.size());
+  if (all_zero) {
+    std::vector<Ct> preserved;
+    if (inputs_alias_outputs()) {
+      preserved.resize(cts.size());
+      for (size_t b = 0; b < cts.size(); ++b) Copy(preserved[b], *cts[b]);
+    }
+    for (size_t b = 0; b < cts.size(); ++b) {
+      const Ct *source = preserved.empty() ? cts[b] : &preserved[b];
+      if (identity_count == 0)
+        Sub(*res[b], *source, *source);
+      else
+        add_identity_copies(b, identity_count, source);
+    }
+    return;
+  }
+
+  auto fallback = [&] {
+    std::vector<Ct> preserved;
+    if (inputs_alias_outputs()) {
+      preserved.resize(cts.size());
+      for (size_t b = 0; b < cts.size(); ++b) Copy(preserved[b], *cts[b]);
+    }
+    for (size_t b = 0; b < cts.size(); ++b) {
+      const Ct *source = preserved.empty() ? cts[b] : &preserved[b];
+      bool have_result = false;
+      if (identity_count != 0) {
+        add_identity_copies(b, identity_count, source);
+        have_result = true;
+      }
+      for (size_t s = 0; s < normalized.size(); ++s) {
+        if (normalized[s] == 0) continue;
+        Ct rotated;
+        HRot(rotated, *source, *rot_keys[s], normalized[s]);
+        if (!have_result) {
+          Copy(*res[b], rotated);
+          have_result = true;
+        } else {
+          Add(*res[b], *res[b], rotated);
+        }
+      }
+      if (!have_result) Sub(*res[b], *source, *source);
+    }
+  };
+
+  if (inputs_alias_outputs()) {
+    fallback();
+    return;
+  }
+
+  for (size_t s = 0; s < normalized.size(); ++s) {
+    if (normalized[s] == 0) continue;
+    AssertTrue(rot_keys[s] != nullptr,
+               "HoistRotateSumBatch: missing rotation key");
+  }
+  const NPInfo np = cts[0]->GetNP();
+  if (np.num_aux_ != 0 || cts[0]->HasRx()) {
+    fallback();
+    return;
+  }
+  for (size_t b = 1; b < cts.size(); ++b) {
+    if (!BatchCompatible(*cts[0], *cts[b])) {
+      fallback();
+      return;
+    }
+  }
+  if (cts.size() >= 2 && !BatchKeySwitchEnabled()) {
+    fallback();
+    return;
+  }
+
+  const int num_aux = [&] {
+    for (const Evk *key : rot_keys)
+      if (key != nullptr) return key->GetNP().num_aux_;
+    return 0;
+  }();
+  AssertTrue(num_aux > 0, "HoistRotateSumBatch: invalid rotation key");
+  int level = param_.NPToLevel(np);
+  AdjustLevelForMultKey(level, np.GetNumQ(), num_aux);
+  if (level == -1) {
+    fallback();
+    return;
+  }
+  const int prime_offset = param_.GetMaxNumTer() - np.num_ter_;
+  const int padded_num_q = np.GetNumQ() + prime_offset;
+  const int beta = DivCeil(padded_num_q, num_aux);
+  std::vector<int> active_digits;
+  for (int d = 0; d < beta; ++d) {
+    if (Min((d + 1) * num_aux, padded_num_q) > prime_offset)
+      active_digits.push_back(d);
+  }
+  if (active_digits.empty() || active_digits.size() > 5) {
+    fallback();
+    return;
+  }
+  bool any_compact_seed = false;
+  bool all_stored = true;
+  for (size_t s = 0; s < normalized.size(); ++s) {
+    if (normalized[s] == 0) continue;
+    const Evk &key = *rot_keys[s];
+    const NPInfo key_np = key.GetNP();
+    AssertTrue(key_np.num_main_ >= np.num_main_ &&
+                   key_np.num_ter_ >= np.num_ter_ &&
+                   key_np.num_aux_ == num_aux && key.GetBeta() >= beta,
+               "HoistRotateSumBatch: rotation key coverage");
+    const bool compact = key.IsSeeded() && key.ax_.empty();
+    AssertTrue(compact || !key.ax_.empty(),
+               "HoistRotateSumBatch: evaluation key has no ax");
+    any_compact_seed = any_compact_seed || compact;
+    all_stored = all_stored && !compact && !key.ax_.empty();
+  }
+  if (any_compact_seed && !std::is_same_v<word, uint32_t>) {
+    fallback();
+    return;
+  }
+  const bool use_original = CanUseHoistOriginalSlices<word>(
+      level, beta, prime_offset, num_aux, param_.degree_, any_compact_seed);
   const auto &switcher = mod_switch_handlers_.at(level);
-  std::vector<Dv> digits;
-  std::vector<DvView<word>> views;
-  for (int i = 0; i < beta; ++i) {
-    const bool active = (i + 1) * aux > offset;
-    digits.emplace_back(active ? (np.GetNumQ() + aux) * param_.degree_ : 0);
-    views.push_back(digits.back().View(active ? aux * param_.degree_ : 0));
+  NPInfo p_prod_np = np;
+  const DvConstView<word> p_prod = GetPProd(p_prod_np);
+  const NPInfo np_accum(np.num_main_, np.num_ter_, num_aux);
+  const bool seed_identity = identity_count != 0;
+
+  for (size_t base = 0; base < cts.size(); base += 8) {
+    const size_t chunk = std::min<size_t>(8, cts.size() - base);
+    std::vector<std::vector<Dv>> mod_up_results(chunk);
+    std::vector<std::vector<DvView<word>>> mod_up_views(chunk);
+    std::vector<DvConstView<word>> src_views;
+    src_views.reserve(chunk);
+    for (size_t b = 0; b < chunk; ++b) {
+      mod_up_results[b].reserve(beta);
+      mod_up_views[b].reserve(beta);
+      for (int d = 0; d < beta; ++d) {
+        if (Min((d + 1) * num_aux, padded_num_q) <= prime_offset) {
+          mod_up_results[b].emplace_back(0);
+          mod_up_views[b].push_back(mod_up_results[b].back().View(0));
+        } else {
+          mod_up_results[b].emplace_back(
+              (np.GetNumQ() + num_aux) * param_.degree_);
+          mod_up_views[b].push_back(
+              mod_up_results[b].back().View(num_aux * param_.degree_));
+        }
+      }
+      src_views.push_back(cts[base + b]->AxConstView());
+    }
+    std::vector<ModUpOriginalSlices<word>> slices;
+    if (use_original) {
+      if (chunk == 1) {
+        slices.resize(1);
+        slices[0] = switcher.ModUpForHoist(mod_up_views[0], src_views[0],
+                                            cudaStreamLegacy);
+      } else {
+        switcher.ModUpForHoistBatch(mod_up_views, src_views, slices,
+                                    cudaStreamLegacy);
+      }
+    } else {
+      for (size_t b = 0; b < chunk; ++b)
+        switcher.ModUp(mod_up_views[b], src_views[b]);
+    }
+
+    std::vector<Ct> accum(chunk);
+    std::vector<std::vector<DvView<word>>> accum_views(chunk);
+    std::vector<std::vector<DvConstView<word>>> modup_const_views(chunk);
+    std::vector<const word *> orig_bxs(chunk);
+    std::vector<const word *> identity_axs;
+    if (seed_identity) identity_axs.resize(chunk);
+    for (size_t b = 0; b < chunk; ++b) {
+      accum[b].RemoveRx();
+      accum[b].ModifyNP(np_accum);
+      accum[b].SetScale(cts[base + b]->GetScale());
+      accum[b].SetNumSlots(cts[base + b]->GetNumSlots());
+      accum_views[b] = accum[b].ViewVector();
+      modup_const_views[b].reserve(active_digits.size());
+      for (int d : active_digits)
+        modup_const_views[b].push_back(
+            mod_up_results[b][d].ConstView(num_aux * param_.degree_));
+      orig_bxs[b] = cts[base + b]->BxConstView().data();
+      if (seed_identity)
+        identity_axs[b] = cts[base + b]->AxConstView().data();
+    }
+
+    const bool fused_stored = use_original && all_stored;
+    if (fused_stored) {
+      std::vector<std::vector<std::vector<DvConstView<word>>>> key_steps;
+      std::vector<std::vector<int>> original_digits;
+      key_steps.reserve(normalized.size());
+      original_digits.reserve(normalized.size());
+      for (size_t s = 0; s < normalized.size(); ++s) {
+        if (normalized[s] == 0) continue;
+        key_steps.push_back(BatchKeyViews(*rot_keys[s], active_digits,
+                                          prime_offset, param_.degree_));
+        original_digits.push_back(active_digits);
+      }
+      std::vector<int> nonzero_dists;
+      nonzero_dists.reserve(key_steps.size());
+      for (int distance : normalized)
+        if (distance != 0) nonzero_dists.push_back(distance);
+      elem_handler_.MultKeyFusedSumBatch(
+          accum_views, np_accum, key_steps, modup_const_views,
+          use_original ? &slices : nullptr, &original_digits, p_prod.data(),
+          orig_bxs, identity_axs, nonzero_dists, seed_identity);
+    } else if (use_original) {
+      bool accumulated = false;
+      for (size_t s = 0; s < normalized.size(); ++s) {
+        if (normalized[s] == 0) continue;
+        const Evk &key = *rot_keys[s];
+        const auto key_views = BatchKeyViews(key, active_digits, prime_offset,
+                                             param_.degree_);
+        std::vector<const word *> identity_for_step;
+        if (!accumulated && seed_identity) identity_for_step = identity_axs;
+        const uint32_t *seed =
+            (key.IsSeeded() && key.ax_.empty()) ? key.Seed() : nullptr;
+        elem_handler_.MultKeyFusedBatch(
+            accum_views, np_accum, key_views, modup_const_views, &slices,
+            &active_digits, p_prod.data(), orig_bxs, {}, normalized[s], seed,
+            prime_offset * param_.degree_, accumulated, identity_for_step);
+        accumulated = true;
+      }
+    } else {
+      bool accumulated = false;
+      for (size_t s = 0; s < normalized.size(); ++s) {
+        if (normalized[s] == 0) continue;
+        for (size_t b = 0; b < chunk; ++b) {
+          const word *identity =
+              !accumulated && seed_identity ? identity_axs[b] : nullptr;
+          MultKeyNoModDown(
+              accum[b], mod_up_results[b], *cts[base + b], *rot_keys[s],
+              nullptr, p_prod.data(), cts[base + b]->BxConstView().data(),
+              nullptr, normalized[s], accumulated, identity);
+        }
+        accumulated = true;
+      }
+    }
+
+    // The key-switch kernels have consumed the ModUp buffers. Releasing them
+    // before the batched ModDown keeps the high-water mark bounded for large B.
+    mod_up_views.clear();
+    mod_up_results.clear();
+    slices.clear();
+
+    std::vector<DvView<word>> md_views;
+    std::vector<word *> md_dst;
+    std::vector<const word *> md_src;
+    md_views.reserve(2 * chunk);
+    md_dst.reserve(2 * chunk);
+    md_src.reserve(2 * chunk);
+    for (size_t b = 0; b < chunk; ++b) {
+      res[base + b]->RemoveRx();
+      res[base + b]->ModifyNP(np);
+      res[base + b]->SetScale(cts[base + b]->GetScale());
+      res[base + b]->SetNumSlots(cts[base + b]->GetNumSlots());
+      auto bx = res[base + b]->BxView();
+      auto ax = res[base + b]->AxView();
+      md_views.push_back(bx);
+      md_views.push_back(ax);
+      md_dst.push_back(bx.data());
+      md_dst.push_back(ax.data());
+      md_src.push_back(accum[b].BxConstView().data());
+      md_src.push_back(accum[b].AxConstView().data());
+    }
+    switcher.ModDownBatch(md_views.data(), md_dst.data(), md_src.data(),
+                          static_cast<int>(md_dst.size()), np_accum);
+    if (identity_count > (seed_identity ? 1u : 0u)) {
+      const size_t remaining = identity_count - (seed_identity ? 1u : 0u);
+      for (size_t b = 0; b < chunk; ++b)
+        for (size_t i = 0; i < remaining; ++i)
+          Add(*res[base + b], *res[base + b], *cts[base + b]);
+    }
   }
-  ModUpOriginalSlices<word> slices;
-  const bool use_slices = CanUseHoistOriginalSlices<word>(level, beta, offset, aux, param_.degree_);
-  if (use_slices) slices = switcher.ModUpForHoist(views, a.AxConstView(), cudaStreamLegacy);
-  else switcher.ModUp(views, a.AxConstView());
-  Ct accum;
-  const auto pp = GetPProd(np);
-  for (size_t j = 0; j < rotations.size(); ++j) {
-    // The rotated bx correction uses the source index. The identity pair
-    // uses the destination index and enters once, on the first write.
-    MultKeyNoModDown(accum, digits, a, keys.GetRotationKey(rotations[j]),
-                     use_slices ? &slices : nullptr, pp.data(), a.BxConstView().data(), nullptr, rotations[j], j != 0,
-                     j == 0 && add_input ? a.AxConstView().data() : nullptr);
+}
+
+template <typename word>
+void Context<word>::HoistRotateSumBatch(
+    std::vector<Ct *> &res, const std::vector<const Ct *> &cts,
+    const EvkMap<word> &keys, const std::vector<int> &rot_dists,
+    bool add_input) const {
+  std::vector<const Evk *> rot_keys;
+  rot_keys.reserve(rot_dists.size());
+  const int slots = cts.empty() ? 0 : cts[0]->GetNumSlots();
+  for (int distance : rot_dists) {
+    int normalized = slots == 0 ? 0 : distance % slots;
+    if (normalized < 0) normalized += slots;
+    rot_keys.push_back(normalized == 0 ? nullptr
+                                      : &keys.GetRotationKey(normalized));
   }
-  digits.clear();
-  res.RemoveRx();
-  res.ModifyNP(np);
-  res.SetScale(a.GetScale());
-  res.SetNumSlots(a.GetNumSlots());
-  const DvView<word> outputs[] = {res.BxView(), res.AxView()};
-  word *dst[] = {res.bx_.data(), res.ax_.data()};
-  const word *src[] = {accum.bx_.data(), accum.ax_.data()};
-  switcher.ModDownBatch(outputs, dst, src, 2, accum.GetNP());
+  HoistRotateSumBatch(res, cts, rot_keys, rot_dists, add_input);
 }
 
 template <typename word>
