@@ -271,6 +271,8 @@ __global__ void PAccumSeededBatchKernel(
       params.dst_b[b][dst] = rb[b][v];
       params.dst_a[b][dst] = ra[b][v];
     }
+  }
+}
 // Each automorphism is a bijection within a limb. Successive rotations run
 // on the same stream, so each thread exclusively owns its destination.
 template <typename word>
