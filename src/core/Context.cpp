@@ -1,5 +1,7 @@
 #include "core/Context.h"
 
+#include <algorithm>
+#include <cstdlib>
 #include <type_traits>
 
 #include "common/Assert.h"
@@ -39,6 +41,32 @@ auto BatchKeyViews(const EvaluationKey<word> &key, const std::vector<int> &digit
                                                     prime_offset * degree));
   }
   return views;
+}
+
+// Opt-in L2 batch-KS tiling budget (MiB) via CHEDDAR_W8_KS_L2_TILE_MB (0 = off;
+// e.g. 56 for SM_89 72 MiB L2). Keeps ModUp+accum working set L2-resident.
+size_t KsL2TileBudgetBytes() {
+  static const size_t bytes = []() -> size_t {
+    const char *env = std::getenv("CHEDDAR_W8_KS_L2_TILE_MB");
+    if (!env) return 0;
+    const int mb = std::atoi(env);
+    return mb > 0 ? (static_cast<size_t>(mb) << 20) : 0;
+  }();
+  return bytes;
+}
+
+size_t ComputeKsL2TileBatch(size_t total_B, int num_q, int num_aux,
+                            int active_digits, int degree, size_t word_bytes) {
+  const size_t budget = KsL2TileBudgetBytes();
+  if (budget == 0 || total_B <= 2 || active_digits <= 0) return total_B;
+  const size_t per_ct = static_cast<size_t>(active_digits + 2) *
+                        static_cast<size_t>(num_q + num_aux) *
+                        static_cast<size_t>(degree) * word_bytes;
+  if (per_ct == 0) return total_B;
+  size_t tile = budget / per_ct;
+  if (tile < 2) tile = 2;
+  if (tile > 2 && (tile & 1)) --tile;
+  return tile < total_B ? tile : total_B;
 }
 
 }  // namespace
@@ -674,10 +702,34 @@ void Context<word>::MultKeyBatch(std::vector<Ct *> &res,
     }
   }
 
+  const NPInfo np = cts[0]->GetNP();
+  {
+    const int num_q = np.GetNumQ();
+    int lvl = param_.NPToLevel(np);
+    const int num_aux = key.GetNP().num_aux_;
+    AdjustLevelForMultKey(lvl, num_q, num_aux);
+    const int po = (lvl == -1) ? 0 : (param_.GetMaxNumTer() - np.num_ter_);
+    const int padded = num_q + po;
+    const int beta = DivCeil(padded, num_aux);
+    int active = 0;
+    for (int i = 0; i < beta; ++i)
+      if (Min((i + 1) * num_aux, padded) > po) ++active;
+    const size_t tile = ComputeKsL2TileBatch(cts.size(), num_q, num_aux, active,
+                                             param_.degree_, sizeof(word));
+    if (tile < cts.size()) {
+      for (size_t off = 0; off < cts.size(); off += tile) {
+        const size_t n = std::min(tile, cts.size() - off);
+        std::vector<Ct *> sub_res(res.begin() + off, res.begin() + off + n);
+        std::vector<const Ct *> sub_cts(cts.begin() + off, cts.begin() + off + n);
+        MultKeyBatch(sub_res, sub_cts, key, permute_amount);
+      }
+      return;
+    }
+  }
+
   std::vector<Ct> accum;
   MultKeyNoModDownBatch(accum, cts, key, permute_amount);
 
-  const NPInfo np = cts[0]->GetNP();
   int level = param_.NPToLevel(np);
   AdjustLevelForMultKey(level, np.GetNumQ(), key.GetNP().num_aux_);
   const auto &switcher = level == -1 ? GetDtSModSwitchHandler()
@@ -1426,9 +1478,33 @@ void Context<word>::RelinearizeRescaleBatch(
       return;
     }
   }
+  const NPInfo r_np = cts[0]->GetNP();
+  {
+    const int num_q = r_np.GetNumQ();
+    int lvl = param_.NPToLevel(r_np);
+    const int num_aux = key.GetNP().num_aux_;
+    AdjustLevelForMultKey(lvl, num_q, num_aux);
+    const int po = (lvl == -1) ? 0 : (param_.GetMaxNumTer() - r_np.num_ter_);
+    const int padded = num_q + po;
+    const int beta = DivCeil(padded, num_aux);
+    int active = 0;
+    for (int i = 0; i < beta; ++i)
+      if (Min((i + 1) * num_aux, padded) > po) ++active;
+    const size_t tile = ComputeKsL2TileBatch(cts.size(), num_q, num_aux, active,
+                                             param_.degree_, sizeof(word));
+    if (tile < cts.size()) {
+      for (size_t off = 0; off < cts.size(); off += tile) {
+        const size_t n = std::min(tile, cts.size() - off);
+        std::vector<Ct *> sub_res(res.begin() + off, res.begin() + off + n);
+        std::vector<const Ct *> sub_cts(cts.begin() + off, cts.begin() + off + n);
+        RelinearizeRescaleBatch(sub_res, sub_cts, key);
+      }
+      return;
+    }
+  }
   std::vector<Ct> accum;
   MultKeyNoModDownBatch(accum, cts, key);
-  const int level = param_.NPToLevel(cts[0]->GetNP());
+  const int level = param_.NPToLevel(r_np);
   const NPInfo dst_np = param_.LevelToNP(level - 1);
   const auto &switcher = mod_switch_handlers_.at(level);
   std::vector<DvView<word>> views;
@@ -1652,7 +1728,12 @@ void Context<word>::HoistedRotBatch(
   }
 
   const size_t poly_bytes = size_t(np_accum.GetNumTotal()) * param_.degree_ * sizeof(word);
-  const size_t poly_limit = std::min<size_t>(32, (250u << 20) / poly_bytes);
+  const size_t l2_budget = KsL2TileBudgetBytes();
+  const size_t modup_bytes = B * active_digits.size() * poly_bytes;
+  const size_t accum_cap_bytes = l2_budget > 0
+      ? (l2_budget > modup_bytes ? (l2_budget - modup_bytes) : (2 * B * poly_bytes))
+      : (250ULL << 20);
+  const size_t poly_limit = std::min<size_t>(32, accum_cap_bytes / poly_bytes);
   // The 24g profile uses a 1536 or 2048 MiB async pool. Avoid growing
   // the per-level ModDown workspace across multiple steps in that pool.
   const char *pool_mb = std::getenv("CHEDDAR_ASYNC_POOL_MB");
