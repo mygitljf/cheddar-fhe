@@ -6,7 +6,7 @@
 namespace cheddar::kernel {
 
 template <int log_degree, int limb_tile>
-__global__ void FusedModSwitchNTTPhase1ModUpDigits(
+__global__ __maxnreg__(64) void FusedModSwitchNTTPhase1ModUpDigits(
     const uint32_t *primes, const int32_t *inv_primes, const uint32_t *twiddles,
     int tw_extra, int num_q,
     const __grid_constant__ ModUpDigitBatch<uint32_t> batch) {
@@ -17,6 +17,8 @@ __global__ void FusedModSwitchNTTPhase1ModUpDigits(
   constexpr int kPerThreadElems = 1 << kStageMerging;
   constexpr int kTailStages = (kNumStages - 1) % kStageMerging + 1;
   constexpr int kLogWarpBatching = Config::LogWarpBatching();
+  constexpr bool kUseSwiz = log_degree == 16 && kNumStages == 7 &&
+                            kStageMerging == 4 && kLogWarpBatching == 4;
   constexpr int threads = Config::BlockDim();
   constexpr int degree = 1 << log_degree;
   const int d = blockIdx.z;
@@ -58,18 +60,25 @@ __global__ void FusedModSwitchNTTPhase1ModUpDigits(
     int offset = ((4 * v) / columns) * (degree >> kNumStages) +
                  blockIdx.x * columns + ((4 * v) % columns);
     int64_t acc[limb_tile][4]{};
+    int4 values4 = *reinterpret_cast<const int4 *>(src + offset);
 #pragma unroll
     for (int j = 0; j < ModUpDigitBatch<word>::kMaxFusedSrcLen; ++j) {
       if (j >= len)
         break;
-      alignas(16) int32_t values[4];
-      basic::VectorizedMove<int32_t, 4>(values, src + j * degree + offset);
+      int4 next_values4 = values4;
+      if (j + 1 < len)
+        next_values4 = *reinterpret_cast<const int4 *>(
+            src + (j + 1) * degree + offset);
 #pragma unroll
       for (int k = 0; k < limb_tile; ++k) {
         const int32_t weight = weights[min(k, active - 1) * len + j];
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
-          acc[k][i] += basic::detail::__mult_wide(values[i], weight);
+          const int32_t value = i == 0   ? values4.x
+                                : i == 1 ? values4.y
+                                : i == 2 ? values4.z
+                                         : values4.w;
+          acc[k][i] += basic::detail::__mult_wide(value, weight);
           // Four centered products have magnitude strictly below q * 2^31.
           // The first potentially nontrivial normalization is after eight.
           if (j >= 7 && (j & 3) == 3) {
@@ -81,6 +90,7 @@ __global__ void FusedModSwitchNTTPhase1ModUpDigits(
           }
         }
       }
+      values4 = next_values4;
     }
 #pragma unroll
     for (int k = 0; k < limb_tile; ++k) {
@@ -101,8 +111,7 @@ __global__ void FusedModSwitchNTTPhase1ModUpDigits(
 #pragma unroll
     for (int i = 0; i < kPerThreadElems; ++i)
       local[i] = temp[k * tile_words + threadIdx.x + i * threads];
-    if (k > 0)
-      __syncthreads();
+    __syncthreads();
     const word prime = q[k];
     const int32_t inv_prime = inv_q[k];
     const int y = y_idx[k];
@@ -116,7 +125,11 @@ __global__ void FusedModSwitchNTTPhase1ModUpDigits(
     MultiRadixNTTFirst<word, kPerThreadElems, kTailStages>(local, tw_idx, w,
                                                            prime, inv_prime);
     for (int j = 0; j < kPerThreadElems; j++) {
-      temp[threadIdx.x + (j << sm_log_stride)] = local[j];
+      const int sm_idx = threadIdx.x + (j << sm_log_stride);
+      if constexpr (kUseSwiz)
+        temp[SwizNTT7(sm_idx)] = local[j];
+      else
+        temp[sm_idx] = local[j];
     }
     __syncthreads();
     sm_log_stride -= kTailStages;
@@ -129,7 +142,11 @@ __global__ void FusedModSwitchNTTPhase1ModUpDigits(
           ((threadIdx.x >> sm_log_stride) << (sm_log_stride + kStageMerging)) +
           (threadIdx.x & ((1 << sm_log_stride) - 1));
       for (int j = 0; j < kPerThreadElems; j++) {
-        local[j] = temp[sm_idx + (j << sm_log_stride)];
+        const int sm_offset = sm_idx + (j << sm_log_stride);
+        if constexpr (kUseSwiz)
+          local[j] = temp[SwizNTT7(sm_offset)];
+        else
+          local[j] = temp[sm_offset];
       }
 
       int tw_idx = final_tw_idx >> (kStageMerging * i);
@@ -138,7 +155,11 @@ __global__ void FusedModSwitchNTTPhase1ModUpDigits(
       if (i == 0)
         break;
       for (int j = 0; j < kPerThreadElems; j++) {
-        temp[sm_idx + (j << sm_log_stride)] = local[j];
+        const int sm_offset = sm_idx + (j << sm_log_stride);
+        if constexpr (kUseSwiz)
+          temp[SwizNTT7(sm_offset)] = local[j];
+        else
+          temp[sm_offset] = local[j];
       }
       __syncthreads();
       sm_log_stride -= kStageMerging;

@@ -7,6 +7,14 @@
 namespace cheddar {
 namespace kernel {
 
+__device__ __forceinline__ int SwizNTT9(const int idx) {
+  return idx ^ ((idx >> 3) & 0x1c) ^ ((idx >> 6) & 3);
+}
+
+__device__ __forceinline__ int SwizNTT7(const int idx) {
+  return idx ^ ((idx >> 4) & 0x10);
+}
+
 /**
  * @brief Compute a = a + bw, b = a - bw
  *

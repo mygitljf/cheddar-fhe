@@ -36,7 +36,8 @@ static_assert(sizeof(BSInlinePointers<uint32_t>) < 4096,
 
 template <typename word, int num_accum_padded>
 __global__ void BSFusedInlineKernel(
-    const BSInlinePointers<word> ptrs, int num_accum, int num_rotations,
+    const __grid_constant__ BSInlinePointers<word> ptrs, int num_accum,
+    int num_rotations,
     const word *primes, const make_signed_t<word> *inv_primes,
     int num_q_primes, const word *pseudo_b) {
   const size_t i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -74,6 +75,90 @@ __global__ void BSFusedInlineKernel(
     const size_t out = (size_t(limb) << log_degree) + dst;
     ptrs.dst_bx[rotation][out] = rb;
     ptrs.dst_ax[rotation][out] = ra;
+  }
+}
+
+__device__ __forceinline__ uint4 BSPermuteScatterLanes(uint4 v, uint32_t idx,
+                                                       uint32_t factor) {
+  const bool swap01 = idx & 1u;
+  const bool swap23 = swap01 ^ (((idx ^ factor) >> 1) & 1u);
+  const uint32_t lo0 = swap01 ? v.y : v.x;
+  const uint32_t lo1 = swap01 ? v.x : v.y;
+  const uint32_t hi0 = swap23 ? v.w : v.z;
+  const uint32_t hi1 = swap23 ? v.z : v.w;
+  const bool swap_pairs = idx & 2u;
+  return swap_pairs ? make_uint4(hi0, hi1, lo0, lo1)
+                    : make_uint4(lo0, lo1, hi0, hi1);
+}
+
+template <int num_accum_padded>
+__global__ void BSFusedInlineKernel4(
+    const __grid_constant__ BSInlinePointers<uint32_t> ptrs, int num_accum,
+    int num_rotations, const uint32_t *primes, const int32_t *inv_primes,
+    int num_q_primes, const uint32_t *pseudo_b) {
+  const size_t i = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
+  const int log_degree = cm_log_degree();
+  const int limb = i >> log_degree;
+  const uint32_t q = primes[limb];
+  const int32_t qi = inv_primes[limb];
+  uint4 modup[num_accum_padded] = {};
+#pragma unroll
+  for (int digit = 0; digit < num_accum_padded; ++digit) {
+    if (digit < num_accum) {
+      const uint32_t *digit_ptr = ptrs.modup[digit];
+      if (ptrs.use_original_slices)
+        digit_ptr = ptrs.original_slices.Select(ptrs.digit_offset + digit,
+                                                limb, digit_ptr);
+      modup[digit] = *reinterpret_cast<const uint4 *>(digit_ptr + i);
+    }
+  }
+  uint4 pseudo = {};
+  if (limb < num_q_primes)
+    pseudo = *reinterpret_cast<const uint4 *>(pseudo_b + i);
+  const uint32_t mask = (1u << log_degree) - 1;
+  const uint32_t rev0 = basic::BitReverse(i & mask, log_degree + 1) + 1;
+  for (int rotation = 0; rotation < num_rotations; ++rotation) {
+    uint32_t rb[4] = {}, ra[4] = {};
+    const size_t key_i =
+        i + (limb >= num_q_primes ? ptrs.key_extra[rotation] : 0);
+#pragma unroll
+    for (int digit = 0; digit < num_accum_padded; ++digit) {
+      if (digit >= num_accum) continue;
+      const uint4 kb = *reinterpret_cast<const uint4 *>(
+          ptrs.key_b[rotation][digit] + key_i);
+      const uint4 ka = *reinterpret_cast<const uint4 *>(
+          ptrs.key_a[rotation][digit] + key_i);
+#pragma unroll
+      for (int lane = 0; lane < 4; ++lane) {
+        const uint32_t m = lane == 0 ? modup[digit].x
+                           : lane == 1 ? modup[digit].y
+                           : lane == 2 ? modup[digit].z
+                                        : modup[digit].w;
+        const uint32_t b = lane == 0 ? kb.x : lane == 1 ? kb.y : lane == 2 ? kb.z : kb.w;
+        const uint32_t a = lane == 0 ? ka.x : lane == 1 ? ka.y : lane == 2 ? ka.z : ka.w;
+        rb[lane] = basic::Add(rb[lane], basic::MultMontgomery(m, b, q, qi), q);
+        ra[lane] = basic::Add(ra[lane], basic::MultMontgomery(m, a, q, qi), q);
+      }
+    }
+#pragma unroll
+    for (int lane = 0; lane < 4; ++lane) {
+      if (limb < num_q_primes) {
+        const uint32_t pseudo_value = lane == 0 ? pseudo.x
+                                      : lane == 1 ? pseudo.y
+                                      : lane == 2 ? pseudo.z
+                                                   : pseudo.w;
+        rb[lane] = basic::Add(rb[lane], pseudo_value, q);
+      }
+    }
+    const uint32_t dst0 = basic::BitReverse(
+        rev0 * ptrs.galois[rotation] - 1, log_degree + 1);
+    const size_t write_idx = (size_t(limb) << log_degree) + (dst0 & ~3u);
+    uint4 out_b = make_uint4(rb[0], rb[1], rb[2], rb[3]);
+    uint4 out_a = make_uint4(ra[0], ra[1], ra[2], ra[3]);
+    out_b = BSPermuteScatterLanes(out_b, dst0, ptrs.galois[rotation]);
+    out_a = BSPermuteScatterLanes(out_a, dst0, ptrs.galois[rotation]);
+    *reinterpret_cast<uint4 *>(ptrs.dst_bx[rotation] + write_idx) = out_b;
+    *reinterpret_cast<uint4 *>(ptrs.dst_ax[rotation] + write_idx) = out_a;
   }
 }
 
@@ -216,7 +301,8 @@ __device__ __forceinline__ word GSLoadPipelinePlaintext(
 // Montgomery multiplication and modular addition after every product.
 template <typename word, int num_bs_padded, int lookahead, int output_tile>
 __global__ void GSFusedPipelineKernel(
-    const GSInlinePointers<word> ptrs, int num_bs, int num_gs,
+    const __grid_constant__ GSInlinePointers<word> ptrs, int num_bs,
+    int num_gs,
     const word *primes, const make_signed_t<word> *inv_primes,
     int coefficient_offset = 0) {
   static_assert(lookahead >= 0 && lookahead <= 2);
