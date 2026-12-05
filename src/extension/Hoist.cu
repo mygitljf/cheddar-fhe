@@ -1233,13 +1233,12 @@ void HoistHandler<word>::FinishGiantStep(
 
   const bool use_original_slices = CanUseHoistOriginalSlices<word>(
       pt_level_, beta, prime_offset, num_p, degree, true);
-  const bool batch_modup_giants =
-      std::is_same_v<word, uint32_t> && use_original_slices &&
-      nonzero_gs_indices.size() >= 2;
-  const size_t chunk_cap = batch_modup_giants ? 4 : 1;
-  const bool need_scalar_modup =
-      !nonzero_gs_indices.empty() &&
-      (!batch_modup_giants || (nonzero_gs_indices.size() % chunk_cap == 1));
+  // Keep giant-step ModUp per-ciphertext so tmp_modup (~72 MB at high levels)
+  // stays hot in L2 cache directly into GiantStoredPermuteAdd4 without
+  // bloating peak VRAM or evicting earlier giant steps.
+  const bool batch_modup_giants = false;
+  const size_t chunk_cap = 1;
+  const bool need_scalar_modup = !nonzero_gs_indices.empty();
   if (nonzero_gs_indices.size() == 1) {
     tmp_moddown.resize(num_q * degree);
   }

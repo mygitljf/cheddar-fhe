@@ -30,7 +30,11 @@ struct alignas(sizeof(word) * width) Coefficients {
   word lane[width];
 
   __device__ static Coefficients Load(const word *ptr) {
-    return *reinterpret_cast<const Coefficients *>(ptr);
+    if constexpr (width == 1) {
+      return Coefficients{{basic::StreamingLoad(ptr)}};
+    } else {
+      return *reinterpret_cast<const Coefficients *>(ptr);
+    }
   }
   __device__ void Store(word *ptr) const {
     *reinterpret_cast<Coefficients *>(ptr) = *this;
@@ -40,8 +44,10 @@ struct alignas(sizeof(word) * width) Coefficients {
 template <typename word>
 constexpr int key_width = sizeof(word) == 4 ? 4 : 1;
 
+// Keep elem_width = 1 with __ldg (StreamingLoad) to preserve full SM occupancy
+// (256 blocks/limb) and avoid L1 cache pollution on low-level elementwise ops.
 template <typename word>
-constexpr int elem_width = sizeof(word) == 4 ? 4 : 1;
+constexpr int elem_width = 1;
 
 template <typename word, int width>
 __device__ __forceinline__ Coefficients<word, width> PermuteScatterLanes(

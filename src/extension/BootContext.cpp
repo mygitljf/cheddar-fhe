@@ -91,7 +91,7 @@ struct BootContext<word>::BootGraphCache {
     }
   };
 
-  static constexpr size_t kMaxEntries = 2;
+  static constexpr size_t kMaxEntries = 6;
 
   cudaStream_t stream = nullptr;
   cudaEvent_t ready_event = nullptr;
@@ -500,11 +500,11 @@ void BootContext<word>::BootLevelZeroImpl(Ct &res, const Ct &input,
     } else {
       Ct ct_conj;
       this->HConj(ct_conj, main_ct, evk_map.GetConjugationKey());
-      // Cerium-style fused UnpackRI + B=2 EvaluateModBatch (2x EVK reuse in
-      // Stored mode & 2x fewer ChaCha20 regenerations in Seeded mode) + PairPack.
+      // Cerium-style fused UnpackRI (1 launch vs 3) + L2-resident sequential
+      // EvaluateMod at high levels (L=27..22) + fused PairPack (1 launch vs 2).
       this->UnpackRI(res, ct_conj, main_ct, ct_conj);
-      EvaluateModBatch({&res, &ct_conj}, {&res, &ct_conj},
-                       evk_map.GetMultiplicationKey());
+      EvaluateMod(res, res, evk_map.GetMultiplicationKey());
+      EvaluateMod(ct_conj, ct_conj, evk_map.GetMultiplicationKey());
       this->PairPack(res, res, ct_conj);
     }
   } else {
@@ -857,8 +857,8 @@ void BootContext<word>::BootFromCoeffDomain(
       Ct ct_conj;
       this->HConj(ct_conj, main_ct, evk_map.GetConjugationKey());
       this->UnpackRI(res, ct_conj, main_ct, ct_conj);
-      EvaluateModBatch({&res, &ct_conj}, {&res, &ct_conj},
-                       evk_map.GetMultiplicationKey());
+      EvaluateMod(res, res, evk_map.GetMultiplicationKey());
+      EvaluateMod(ct_conj, ct_conj, evk_map.GetMultiplicationKey());
       this->PairPack(res, res, ct_conj);
     }
   } else {

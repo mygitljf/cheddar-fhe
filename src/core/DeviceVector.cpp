@@ -95,7 +95,7 @@ ScopedGraphCapture::~ScopedGraphCapture() {
 
 bool R1CudaGraphBootEnabled() {
   return ParseToggle(std::getenv("PRISMMOE_R1_CUDA_GRAPH_BOOT"),
-                     std::getenv("PRISMMOE_R1_CUDA_GRAPH"), false);
+                     std::getenv("PRISMMOE_R1_CUDA_GRAPH"), true);
 }
 
 bool R1CudaGraphPolyEnabled() {
