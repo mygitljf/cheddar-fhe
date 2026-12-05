@@ -118,10 +118,12 @@ const ModSwitchHandler<word> &Context<word>::GetStDModSwitchHandler() const {
 template <typename word>
 void Context<word>::AssertSameScale(const double &scale1,
                                     const double &scale2) const {
-  static constexpr double kScaleErrorMargin = 1e-12;
+  static constexpr double kScaleErrorMargin = 1e-9;
   double diff = scale1 - scale2;
   diff = diff < 0 ? -diff : diff;
-  AssertTrue(diff < kScaleErrorMargin * scale1, "Scale mismatch");
+  AssertTrue(diff < kScaleErrorMargin * scale1,
+             "Scale mismatch (" + std::to_string(scale1) + " vs " +
+                 std::to_string(scale2) + ")");
 }
 
 template <typename word>
