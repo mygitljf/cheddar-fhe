@@ -5,6 +5,7 @@
 #include "common/Assert.h"
 #include "common/CommonUtils.h"
 #include "common/PrimeUtils.h"
+#include "common/StreamContext.h"
 #include "extension/BootScale.h"
 
 namespace {
@@ -229,45 +230,34 @@ void BootContext<word>::ModUpToMax(Ct &res, const Ct &input,
   DvView<word> tmp_bx_view = tmp_bx.View(0);
   DvView<word> tmp_ax_view = tmp_ax.View(tmp_ax_num_aux * degree);
 
-  // TODO(jongmin.kim): We can remove some redundant NTT here.
-  // ModUpToMax(bx)
+  // Batched INTTAndMultConst (bx + ax in 1 launch) + ModUpToMaxPair (1 launch)
   NPInfo max_level_np = this->param_.LevelToNP(this->param_.max_level_);
-  this->ntt_handler_.INTTAndMultConst(res_bx_view, np,
-                                      working_ct->BxConstView(),
-                                      mod_max_intt_const_.ConstView(0));
-  this->elem_handler_.ModUpToMax(tmp_bx_view, res.BxConstView());
+  word *intt_dst[2] = {res_bx_view.data(), res_ax_view.data()};
+  const word *intt_src[2] = {working_ct->BxConstView().data(),
+                             working_ct->AxConstView().data()};
+  this->ntt_handler_.INTTAndMultConstBatch(
+      intt_dst, intt_src, 2, np, mod_max_intt_const_.ConstView(0), false,
+      ActiveStream());
+  this->elem_handler_.ModUpToMaxPair(tmp_bx_view, tmp_ax_view,
+                                     res.BxConstView(), res.AxConstView());
   this->ntt_handler_.NTT(tmp_bx_view, max_level_np, tmp_bx.ConstView(0), true);
-
-  // ModUpToMax(ax)
   max_level_np.num_aux_ = tmp_ax_num_aux;
-  this->ntt_handler_.INTTAndMultConst(res_ax_view, np,
-                                      working_ct->AxConstView(),
-                                      mod_max_intt_const_.ConstView(0));
-  this->elem_handler_.ModUpToMax(tmp_ax_view, res.AxConstView());
   this->ntt_handler_.NTT(tmp_ax_view, max_level_np,
                          tmp_ax.ConstView(tmp_ax_num_aux * degree), true);
 
   if (sse) {
-    // StD key-switch
+    // StD key-switch: fused PMult + tmp_bx*p_prod add (1 launch instead of 2)
     const auto &std_key = evk_map.GetSparseToDenseKey();
     const auto &std_mod_switcher = this->GetStDModSwitchHandler();
-    // MultKey
     Ct tmp_std(max_level_np);
     std::vector<DvView<word>> tmp_std_view = tmp_std.ViewVector();
-    this->elem_handler_.PMult(tmp_std_view, max_level_np,
-                              std_key.ConstViewVector(0),
-                              tmp_ax.ConstView(tmp_ax_num_aux * degree));
-
-    // PseudoModUp: tmp_std.bx_ += tmp_bx * p_prod
-    DvView<word> tmp_std_bx_view(tmp_std.bx_.data(), L * degree, 0);
-    std::vector<DvView<word>> caccum_res{tmp_std_bx_view};
-    std::vector<std::vector<DvConstView<word>>> caccum_input;
-    caccum_input.push_back(std::vector<DvConstView<word>>{tmp_bx.ConstView(0)});
-    caccum_input.push_back(
-        std::vector<DvConstView<word>>{tmp_std.BxConstView()});
+    NPInfo max_level_q_np = max_level_np;
+    max_level_q_np.num_aux_ = 0;
+    this->elem_handler_.PMultAddPProd(
+        tmp_std_view, max_level_np, std_key.ConstViewVector(0),
+        tmp_ax.ConstView(tmp_ax_num_aux * degree), tmp_bx.ConstView(0),
+        this->GetPProd(max_level_q_np));
     max_level_np.num_aux_ = 0;
-    this->elem_handler_.CAccum(caccum_res, max_level_np, caccum_input,
-                               {this->GetPProd(max_level_np)});
     // ModDown
     res.ModifyNP(max_level_np);
     DvView<word> final_bx_view = res.BxView();
@@ -277,7 +267,7 @@ void BootContext<word>::ModUpToMax(Ct &res, const Ct &input,
     const word *source_ptrs[2] = {tmp_std.BxConstView().data(),
                                   tmp_std.AxConstView().data()};
     std_mod_switcher.ModDownBatch(result_views, result_ptrs, source_ptrs, 2,
-                                  tmp_std.GetNP());
+                                  tmp_std.GetNP(), ActiveStream());
   } else {
     res.bx_ = std::move(tmp_bx);
     res.ax_ = std::move(tmp_ax);
@@ -308,6 +298,20 @@ void BootContext<word>::EvaluateMod(Ct &res, const Ct &input,
   this->AssertSameScale(input, eval_mod_->start_scale_);
   eval_mod_->Evaluate(GetContext(), res, input, mult_key);
   this->AssertSameScale(res, eval_mod_->end_scale_);
+}
+
+template <typename word>
+void BootContext<word>::EvaluateModBatch(const std::vector<Ct *> &res,
+                                         const std::vector<const Ct *> &inputs,
+                                         const Evk &mult_key) const {
+  AssertTrue(eval_mod_ != nullptr, "EvalMod not prepared");
+  for (const Ct *in : inputs) {
+    this->AssertSameScale(*in, eval_mod_->start_scale_);
+  }
+  eval_mod_->EvaluateBatch(GetContext(), res, inputs, mult_key);
+  for (const Ct *out : res) {
+    this->AssertSameScale(*out, eval_mod_->end_scale_);
+  }
 }
 
 template <typename word>
@@ -348,17 +352,18 @@ void BootContext<word>::Boot(Ct &res, const Ct &input,
   if (full_slot) {
     const bool remove_imaginary =
         boot_variant_.at(num_slots) == BootVariant::kImaginaryRemoving;
-    Ct ct_conj;
-    this->HConj(ct_conj, main_ct, evk_map.GetConjugationKey());
-    this->Add(res, main_ct, ct_conj);
-    EvaluateMod(res, res, evk_map.GetMultiplicationKey());
-    if (!remove_imaginary) {
-      // Preserve the complex boot path when both slot components are needed.
-      this->Sub(ct_conj, ct_conj, main_ct);
-      this->MultImaginaryUnit(ct_conj, ct_conj);
-      EvaluateMod(ct_conj, ct_conj, evk_map.GetMultiplicationKey());
-      this->MultImaginaryUnit(ct_conj, ct_conj);
-      this->Add(res, res, ct_conj);
+    if (remove_imaginary) {
+      this->HConjAdd(res, main_ct, main_ct, evk_map.GetConjugationKey());
+      EvaluateMod(res, res, evk_map.GetMultiplicationKey());
+    } else {
+      Ct ct_conj;
+      this->HConj(ct_conj, main_ct, evk_map.GetConjugationKey());
+      // Cerium-style fused UnpackRI + B=2 EvaluateModBatch (2x EVK reuse in
+      // Stored mode & 2x fewer ChaCha20 regenerations in Seeded mode) + PairPack.
+      this->UnpackRI(res, ct_conj, main_ct, ct_conj);
+      EvaluateModBatch({&res, &ct_conj}, {&res, &ct_conj},
+                       evk_map.GetMultiplicationKey());
+      this->PairPack(res, res, ct_conj);
     }
   } else {
     // Can merge real and imag part using extra slots
@@ -479,16 +484,16 @@ void BootContext<word>::BootFromCoeffDomain(
   if (full_slot) {
     const bool remove_imaginary =
         boot_variant_.at(num_slots) == BootVariant::kImaginaryRemoving;
-    Ct ct_conj;
-    this->HConj(ct_conj, main_ct, evk_map.GetConjugationKey());
-    this->Add(res, main_ct, ct_conj);
-    EvaluateMod(res, res, evk_map.GetMultiplicationKey());
-    if (!remove_imaginary) {
-      this->Sub(ct_conj, ct_conj, main_ct);
-      this->MultImaginaryUnit(ct_conj, ct_conj);
-      EvaluateMod(ct_conj, ct_conj, evk_map.GetMultiplicationKey());
-      this->MultImaginaryUnit(ct_conj, ct_conj);
-      this->Add(res, res, ct_conj);
+    if (remove_imaginary) {
+      this->HConjAdd(res, main_ct, main_ct, evk_map.GetConjugationKey());
+      EvaluateMod(res, res, evk_map.GetMultiplicationKey());
+    } else {
+      Ct ct_conj;
+      this->HConj(ct_conj, main_ct, evk_map.GetConjugationKey());
+      this->UnpackRI(res, ct_conj, main_ct, ct_conj);
+      EvaluateModBatch({&res, &ct_conj}, {&res, &ct_conj},
+                       evk_map.GetMultiplicationKey());
+      this->PairPack(res, res, ct_conj);
     }
   } else {
     this->HConjAdd(res, main_ct, main_ct, evk_map.GetConjugationKey());

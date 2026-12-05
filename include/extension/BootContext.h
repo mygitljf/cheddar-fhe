@@ -67,6 +67,9 @@ class BootContext : public Context<word>,
   void SlotToCoeff(Ct &res, int num_slots, const Ct &input,
                    const EvkMap<word> &evk_map, bool min_ks = false) const;
   void EvaluateMod(Ct &res, const Ct &input, const Evk &mult_key) const;
+  void EvaluateModBatch(const std::vector<Ct *> &res,
+                        const std::vector<const Ct *> &inputs,
+                        const Evk &mult_key) const;
 
   ContextPtr<word> GetContext();
   ConstContextPtr<word> GetContext() const;
