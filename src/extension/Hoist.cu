@@ -173,12 +173,11 @@ struct SeededBSPack {
 };
 static_assert(sizeof(SeededBSPack) < 2048, "SeededBSPack exceeds budget");
 
-template <int padded, bool use_original_slices = false>
 __launch_bounds__(128) __global__ void BSSeededKernel(
     int num_accum, int num_rotations, const uint32_t *primes,
     const int32_t *inv_primes, int num_q_primes,
     const uint32_t *input_bx_pseudo_modup,
-    const __grid_constant__ SeededBSPack pack) {
+    const __grid_constant__ SeededBSPack pack, bool use_original_slices) {
   const size_t t = blockIdx.x * blockDim.x + threadIdx.x;
   const int log_degree = cm_log_degree();
   const size_t i = (t / 32) * 256 + (t % 32);
@@ -187,12 +186,6 @@ __launch_bounds__(128) __global__ void BSSeededKernel(
   const int32_t qi = inv_primes[prime_index];
   const uint64_t mu = ~uint64_t{0} / q;
   const uint64_t limit = mu * q;
-  uint32_t pseudo[8] = {};
-  if (prime_index < num_q_primes) {
-#pragma unroll
-    for (int v = 0; v < 8; ++v)
-      pseudo[v] = basic::StreamingLoad(input_bx_pseudo_modup + i + v * 32);
-  }
   for (int k = 0; k < num_rotations; ++k) {
     uint32_t rb[8] = {};
     uint32_t ra[8] = {};
@@ -200,14 +193,13 @@ __launch_bounds__(128) __global__ void BSSeededKernel(
     const size_t absolute = key_i + size_t(pack.prime_offset) * (size_t(1) << log_degree);
     const uint32_t counter = static_cast<uint32_t>((absolute / 256) * 32 + absolute % 32);
 #pragma unroll 1
-    for (int j = 0; j < padded; ++j) {
-      if (j >= num_accum) break;
+    for (int j = 0; j < num_accum; ++j) {
       uint32_t random[8];
       seeded::Random8WithMu(random, pack.seeds[k], counter,
                             static_cast<uint32_t>(pack.digits[k] + j), q, mu,
                             limit);
       const uint32_t *digit = pack.mod_up[j];
-      if constexpr (use_original_slices) {
+      if (use_original_slices) {
         digit = pack.original_slices.Select(pack.digits[k] + j,
                                             prime_index, digit);
       }
@@ -223,8 +215,10 @@ __launch_bounds__(128) __global__ void BSSeededKernel(
     }
     if (prime_index < num_q_primes) {
 #pragma unroll
-      for (int v = 0; v < 8; ++v)
-        rb[v] = basic::Add(rb[v], pseudo[v], q);
+      for (int v = 0; v < 8; ++v) {
+        const uint32_t pv = basic::StreamingLoad(input_bx_pseudo_modup + i + v * 32);
+        rb[v] = basic::Add(rb[v], pv, q);
+      }
     }
     uint32_t *out_bx = pack.dst_bx[k];
     uint32_t *out_ax = pack.dst_ax[k];
@@ -668,38 +662,10 @@ void HoistHandler<word>::BSFusedKeyMult(
           for (int j = 0; j < num_accum; ++j)
             batch_pack.key_bx[k][j] = key_b_ptrs[r * num_accum + j];
         }
-        if (num_accum == 1 && original_slices != nullptr)
-          kernel::BSSeededKernel<1, true><<<coalesced_blocks, 128, 0, stream>>>(
-              num_accum, batch_rotations, primes, inv_primes, num_q_primes,
-              input_bx_pseudo_modup.data(), batch_pack);
-        else if (num_accum == 1)
-          kernel::BSSeededKernel<1><<<coalesced_blocks, 128, 0, stream>>>(
-              num_accum, batch_rotations, primes, inv_primes, num_q_primes,
-              input_bx_pseudo_modup.data(), batch_pack);
-        else if (num_accum <= 2 && original_slices != nullptr)
-          kernel::BSSeededKernel<2, true><<<coalesced_blocks, 128, 0, stream>>>(
-              num_accum, batch_rotations, primes, inv_primes, num_q_primes,
-              input_bx_pseudo_modup.data(), batch_pack);
-        else if (num_accum <= 2)
-          kernel::BSSeededKernel<2><<<coalesced_blocks, 128, 0, stream>>>(
-              num_accum, batch_rotations, primes, inv_primes, num_q_primes,
-              input_bx_pseudo_modup.data(), batch_pack);
-        else if (num_accum <= 4 && original_slices != nullptr)
-          kernel::BSSeededKernel<4, true><<<coalesced_blocks, 128, 0, stream>>>(
-              num_accum, batch_rotations, primes, inv_primes, num_q_primes,
-              input_bx_pseudo_modup.data(), batch_pack);
-        else if (num_accum <= 4)
-          kernel::BSSeededKernel<4><<<coalesced_blocks, 128, 0, stream>>>(
-              num_accum, batch_rotations, primes, inv_primes, num_q_primes,
-              input_bx_pseudo_modup.data(), batch_pack);
-        else if (original_slices != nullptr)
-          kernel::BSSeededKernel<5, true><<<coalesced_blocks, 128, 0, stream>>>(
-              num_accum, batch_rotations, primes, inv_primes, num_q_primes,
-              input_bx_pseudo_modup.data(), batch_pack);
-        else
-          kernel::BSSeededKernel<5><<<coalesced_blocks, 128, 0, stream>>>(
-              num_accum, batch_rotations, primes, inv_primes, num_q_primes,
-              input_bx_pseudo_modup.data(), batch_pack);
+        kernel::BSSeededKernel<<<coalesced_blocks, 128, 0, stream>>>(
+            num_accum, batch_rotations, primes, inv_primes, num_q_primes,
+            input_bx_pseudo_modup.data(), batch_pack,
+            original_slices != nullptr);
       }
       return;
     }
