@@ -303,10 +303,10 @@ class EvaluationKey : public Container<word> {
    */
   explicit EvaluationKey(const NPInfo &num_primes = NPInfo{}, int beta = 0);
 
-  EvaluationKey(EvaluationKey &&) = default;
-  EvaluationKey &operator=(EvaluationKey &&) = default;
+  EvaluationKey(EvaluationKey &&other) noexcept;
+  EvaluationKey &operator=(EvaluationKey &&other) noexcept;
 
-  virtual ~EvaluationKey() = default;
+  virtual ~EvaluationKey();
 
   std::vector<DeviceVector<word>> bx_;
   std::vector<DeviceVector<word>> ax_;
@@ -322,17 +322,32 @@ class EvaluationKey : public Container<word> {
   DeviceVector<uint32_t> bx_packed_meta_dv_;
   bool bx_packed_enabled_ = false;
 
+  // Hybrid Resident Hot-EVK Cache (INN-W2B-1A): lazily materialized ax_
+  // generated from seed_ via exact ChaCha12 (bit-identical to seeded regen).
+  // Owned via RAII so eviction/destruction automatically returns budget.
+  mutable std::vector<DeviceVector<word>> hot_ax_;
+  mutable uint32_t hot_hits_ = 0;
+  mutable size_t hot_bytes_ = 0;
+
   bool IsSeeded() const { return seeded_; }
   bool IsBxPacked() const { return bx_packed_enabled_ && !bx_packed_.empty(); }
+  bool HasHotAx() const { return !hot_ax_.empty(); }
+  bool HasResidentAx() const { return !ax_.empty() || !hot_ax_.empty(); }
+  const std::vector<DeviceVector<word>> &ResidentAx() const {
+    return !ax_.empty() ? ax_ : hot_ax_;
+  }
+  void ClearHotAx() const;
   const uint32_t *BxPackedMetaPtr() const {
     return IsBxPacked() ? bx_packed_meta_dv_.data() : nullptr;
   }
   const uint32_t *Seed() const { return seed_; }
   void SetSeed(const uint32_t seed[8]) {
+    ClearHotAx();
     for (int i = 0; i < 8; ++i) seed_[i] = seed[i];
     seeded_ = true;
   }
   void ClearSeed() {
+    ClearHotAx();
     seeded_ = false;
     for (auto &seed_word : seed_) seed_word = 0;
   }

@@ -65,16 +65,32 @@ class BootContext : public Context<word>,
   double GetCtSConst() const;
   double GetStCConst(BootVariant variant = BootVariant::kNormal) const;
   void ModUpToMax(Ct &res, const Ct &input, const EvkMap<word> &evk_map) const;
+  void ModUpToMaxBatch(std::vector<Ct *> &res,
+                       const std::vector<const Ct *> &inputs,
+                       const EvkMap<word> &evk_map) const;
   void CoeffToSlot(Ct &res, int num_slots, const Ct &input,
                    const EvkMap<word> &evk_map, bool min_ks = false) const;
+  void CoeffToSlotBatch(std::vector<Ct *> &res, int num_slots,
+                        const std::vector<const Ct *> &inputs,
+                        const EvkMap<word> &evk_map, bool min_ks = false) const;
   void SlotToCoeff(Ct &res, int num_slots, const Ct &input,
                    const EvkMap<word> &evk_map, bool min_ks = false) const;
+  void SlotToCoeffBatch(std::vector<Ct *> &res, int num_slots,
+                        const std::vector<const Ct *> &inputs,
+                        const EvkMap<word> &evk_map, bool min_ks = false) const;
   void EvaluateMod(Ct &res, const Ct &input, const Evk &mult_key) const;
   void EvaluateModBatch(const std::vector<Ct *> &res,
                         const std::vector<const Ct *> &inputs,
                         const Evk &mult_key) const;
+  void TraceBatch(std::vector<Ct *> &res, int start_rot_dist, int num_accum,
+                  const std::vector<const Ct *> &inputs,
+                  const EvkMap<word> &evk_map) const;
   void BootLevelZeroImpl(Ct &res, const Ct &input, const EvkMap<word> &evk_map,
                          bool min_ks) const;
+  void BootBatchLevelZeroImpl(std::vector<Ct *> &res,
+                              const std::vector<const Ct *> &inputs,
+                              const EvkMap<word> &evk_map,
+                              bool min_ks) const;
 
   ContextPtr<word> GetContext();
   ConstContextPtr<word> GetContext() const;

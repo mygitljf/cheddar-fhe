@@ -1,9 +1,82 @@
 #include "core/Container.h"
 
+#include <cuda_runtime_api.h>
+
+#include <atomic>
+#include <cstdlib>
+
 #include "common/Assert.h"
 #include "common/CommonUtils.h"
+#include "common/SeededKey.h"
 
 namespace cheddar {
+
+namespace {
+std::atomic<size_t> g_hot_evk_used_bytes{0};
+}  // namespace
+
+size_t HotEvkBudgetBytes() {
+  static const size_t budget = []() -> size_t {
+    const char *env = std::getenv("CHEDDAR_HOT_EVK_BUDGET_MB");
+    if (env != nullptr && env[0] != '\0') {
+      const long long mb = std::atoll(env);
+      return mb > 0 ? (static_cast<size_t>(mb) << 20) : 0u;
+    }
+    // Roofline default (INN-W2B-1A audit): on high-FLOP/BW GPUs (SM89/SM120),
+    // Seeded ChaCha12 ax regeneration hides behind bx DRAM reads; resident ax_
+    // doubles EVK DRAM traffic unless L2-resident. Keep opt-in via env.
+    return 0u;
+  }();
+  return budget;
+}
+
+size_t HotEvkMinFreeHeadroomBytes() {
+  static const size_t headroom = []() -> size_t {
+    const char *env = std::getenv("CHEDDAR_HOT_EVK_MIN_FREE_MB");
+    if (env != nullptr && env[0] != '\0') {
+      const long long mb = std::atoll(env);
+      return mb > 0 ? (static_cast<size_t>(mb) << 20) : 0u;
+    }
+    size_t free_b = 0, total_b = 0;
+    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess || total_b == 0) {
+      (void)cudaGetLastError();
+      return 3584ULL << 20;
+    }
+    if (total_b >= (40ULL << 30)) return 6144ULL << 20;
+    return 3584ULL << 20;
+  }();
+  return headroom;
+}
+
+size_t HotEvkUsedBytes() {
+  return g_hot_evk_used_bytes.load(std::memory_order_relaxed);
+}
+
+bool HotEvkTryReserveBytes(size_t bytes) {
+  const size_t budget = HotEvkBudgetBytes();
+  if (budget == 0 || bytes == 0) return false;
+  size_t cur = g_hot_evk_used_bytes.load(std::memory_order_relaxed);
+  while (cur + bytes <= budget) {
+    if (g_hot_evk_used_bytes.compare_exchange_weak(
+            cur, cur + bytes, std::memory_order_acq_rel,
+            std::memory_order_relaxed)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+void HotEvkReleaseBytes(size_t bytes) {
+  if (bytes == 0) return;
+  size_t cur = g_hot_evk_used_bytes.load(std::memory_order_relaxed);
+  while (true) {
+    const size_t next = (cur > bytes) ? (cur - bytes) : 0u;
+    if (g_hot_evk_used_bytes.compare_exchange_weak(
+            cur, next, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+      return;
+    }
+  }
+}
 
 template <typename word>
 Container<word>::Container(const NPInfo &num_primes /*= NPInfo{}*/)
@@ -40,7 +113,7 @@ NPInfo Constant<word>::GetNP() const {
 template <typename word>
 void Constant<word>::ModifyNP(const NPInfo &num_primes) {
   this->num_primes_ = num_primes;
-  cx_.resize(num_primes.GetNumTotal());
+  cx_.ResetSize(num_primes.GetNumTotal());
 }
 
 template <typename word>
@@ -68,12 +141,12 @@ bool Ciphertext<word>::HasRx() const {
 
 template <typename word>
 void Ciphertext<word>::PrepareRx() {
-  rx_.resize(bx_.size());
+  rx_.ResetSize(bx_.size());
 }
 
 template <typename word>
 void Ciphertext<word>::RemoveRx() {
-  rx_.resize(0);
+  rx_.ResetSize(0);
 }
 
 template <typename word>
@@ -93,10 +166,10 @@ void Ciphertext<word>::ModifyNP(const NPInfo &num_primes) {
   this->num_primes_ = num_primes;
   int new_size = num_primes.GetNumTotal() * Base::degree_;
 
-  bx_.resize(new_size);
-  ax_.resize(new_size);
+  bx_.ResetSize(new_size);
+  ax_.ResetSize(new_size);
   if (HasRx()) {
-    rx_.resize(new_size);
+    rx_.ResetSize(new_size);
   }
 }
 
@@ -194,7 +267,7 @@ NPInfo Plaintext<word>::GetNP() const {
 template <typename word>
 void Plaintext<word>::ModifyNP(const NPInfo &num_primes) {
   this->num_primes_ = num_primes;
-  mx_.resize(num_primes.GetNumTotal() * Base::degree_);
+  mx_.ResetSize(num_primes.GetNumTotal() * Base::degree_);
 }
 
 template <typename word>
@@ -232,6 +305,62 @@ EvaluationKey<word>::EvaluationKey(const NPInfo &num_primes /*= NPInfo{}*/,
     bx_.emplace_back(size);
     ax_.emplace_back(size);
   }
+}
+
+template <typename word>
+EvaluationKey<word>::EvaluationKey(EvaluationKey &&other) noexcept
+    : Base(std::move(other)),
+      bx_(std::move(other.bx_)),
+      ax_(std::move(other.ax_)),
+      seeded_(other.seeded_),
+      bx_packed_(std::move(other.bx_packed_)),
+      bx_packed_meta_host_(std::move(other.bx_packed_meta_host_)),
+      bx_packed_meta_dv_(std::move(other.bx_packed_meta_dv_)),
+      bx_packed_enabled_(other.bx_packed_enabled_),
+      hot_ax_(std::move(other.hot_ax_)),
+      hot_hits_(other.hot_hits_),
+      hot_bytes_(other.hot_bytes_) {
+  for (int i = 0; i < 8; ++i) seed_[i] = other.seed_[i];
+  other.hot_bytes_ = 0;
+  other.hot_hits_ = 0;
+  other.hot_ax_.clear();
+}
+
+template <typename word>
+EvaluationKey<word> &EvaluationKey<word>::operator=(
+    EvaluationKey &&other) noexcept {
+  if (this == &other) return *this;
+  ClearHotAx();
+  Base::operator=(std::move(other));
+  bx_ = std::move(other.bx_);
+  ax_ = std::move(other.ax_);
+  for (int i = 0; i < 8; ++i) seed_[i] = other.seed_[i];
+  seeded_ = other.seeded_;
+  bx_packed_ = std::move(other.bx_packed_);
+  bx_packed_meta_host_ = std::move(other.bx_packed_meta_host_);
+  bx_packed_meta_dv_ = std::move(other.bx_packed_meta_dv_);
+  bx_packed_enabled_ = other.bx_packed_enabled_;
+  hot_ax_ = std::move(other.hot_ax_);
+  hot_hits_ = other.hot_hits_;
+  hot_bytes_ = other.hot_bytes_;
+  other.hot_bytes_ = 0;
+  other.hot_hits_ = 0;
+  other.hot_ax_.clear();
+  return *this;
+}
+
+template <typename word>
+EvaluationKey<word>::~EvaluationKey() {
+  ClearHotAx();
+}
+
+template <typename word>
+void EvaluationKey<word>::ClearHotAx() const {
+  if (hot_bytes_ > 0) {
+    HotEvkReleaseBytes(hot_bytes_);
+    hot_bytes_ = 0;
+  }
+  hot_ax_.clear();
 }
 
 template <typename word>
@@ -294,6 +423,7 @@ NPInfo EvaluationKey<word>::GetNP() const {
 template <typename word>
 void EvaluationKey<word>::ModifyNP(const NPInfo &num_primes) {
   AssertTrue(!bx_packed_enabled_, "ModifyNP is not supported on packed EVK");
+  ClearHotAx();
   this->num_primes_ = num_primes;
   int beta = GetBeta();
   int new_size = num_primes.GetNumTotal() * Base::degree_;

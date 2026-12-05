@@ -100,7 +100,7 @@ bool R1CudaGraphBootEnabled() {
 
 bool R1CudaGraphPolyEnabled() {
   return ParseToggle(std::getenv("PRISMMOE_R1_CUDA_GRAPH_POLY"),
-                     std::getenv("PRISMMOE_R1_CUDA_GRAPH"), false);
+                     std::getenv("PRISMMOE_R1_CUDA_GRAPH"), true);
 }
 
 template <typename word>
@@ -167,8 +167,37 @@ DeviceVector<word>::DeviceVector(int size /*= 0*/,
 
 template <typename word>
 void DeviceVector<word>::resize(int size) {
+  AssertTrue(size >= 0, "DeviceVector::resize: size must be non-negative");
+  const std::size_t new_size = static_cast<std::size_t>(size);
   const cudaStream_t target =
       IsGraphCapturing() ? ActiveStream() : this->stream().value();
+  if (new_size == this->size() &&
+      (!IsGraphCapturing() || this->stream().value() == target)) {
+    return;
+  }
+  if (this->size() == 0 && new_size > this->capacity()) {
+    // Avoid RMM device_buffer::resize's unconditional 0-byte cudaMemcpyAsync.
+    *this = DeviceVector<word>(size, target);
+    return;
+  }
+  this->resize(size, target);
+}
+
+template <typename word>
+void DeviceVector<word>::ResetSize(int size) {
+  AssertTrue(size >= 0, "DeviceVector::ResetSize: size must be non-negative");
+  const std::size_t new_size = static_cast<std::size_t>(size);
+  const cudaStream_t target =
+      IsGraphCapturing() ? ActiveStream() : this->stream().value();
+  if (new_size == this->size() &&
+      (!IsGraphCapturing() || this->stream().value() == target)) {
+    return;
+  }
+  if (new_size > this->capacity()) {
+    // Discard old contents without issuing a wasted D2D cudaMemcpyAsync.
+    *this = DeviceVector<word>(size, target);
+    return;
+  }
   this->resize(size, target);
 }
 
@@ -201,7 +230,8 @@ DvConstView<word> DeviceVector<word>::ConstView(
 
 template <typename word>
 void CopyHostToDevice(DeviceVector<word> &dst, const HostVector<word> &src) {
-  dst.resize(src.size());
+  dst.ResetSize(src.size());
+  if (src.size() == 0) return;
   cudaMemcpyAsync(dst.data(), src.data(), src.size() * sizeof(word),
                   cudaMemcpyHostToDevice, dst.stream());
 }
@@ -209,6 +239,7 @@ void CopyHostToDevice(DeviceVector<word> &dst, const HostVector<word> &src) {
 template <typename word>
 void CopyDeviceToHost(HostVector<word> &dst, const DeviceVector<word> &src) {
   dst.resize(src.size());
+  if (src.size() == 0) return;
   cudaMemcpyAsync(dst.data(), src.data(), src.size() * sizeof(word),
                   cudaMemcpyDeviceToHost, src.stream());
 }
@@ -216,10 +247,11 @@ void CopyDeviceToHost(HostVector<word> &dst, const DeviceVector<word> &src) {
 template <typename word>
 void CopyDeviceToDevice(DeviceVector<word> &dst,
                         const DeviceVector<word> &src) {
+  if (src.data() == dst.data() && dst.size() == src.size()) return;
   if (dst.size() != src.size()) {
-    dst.resize(src.size());
+    dst.ResetSize(src.size());
   }
-  if (src.data() == dst.data()) return;
+  if (src.size() == 0 || src.data() == dst.data()) return;
   const cudaStream_t stream =
       IsGraphCapturing() ? ActiveStream() : dst.stream().value();
   if (!IsGraphCapturing()) {

@@ -1,8 +1,10 @@
 #include "extension/EvalPoly.h"
 
+#include <array>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <memory>
 #include <vector>
 
@@ -45,6 +47,11 @@ uint64_t PolyFingerprintEvk(const cheddar::EvaluationKey<word> &evk) {
     PolyMixHash(h, reinterpret_cast<uintptr_t>(v.data()));
     PolyMixHash(h, static_cast<uint64_t>(v.size()));
   }
+  PolyMixHash(h, static_cast<uint64_t>(evk.HasHotAx() ? 1 : 0));
+  for (const auto &v : evk.hot_ax_) {
+    PolyMixHash(h, reinterpret_cast<uintptr_t>(v.data()));
+    PolyMixHash(h, static_cast<uint64_t>(v.size()));
+  }
   if (evk.IsSeeded() && evk.Seed() != nullptr) {
     for (int i = 0; i < 8; ++i)
       PolyMixHash(h, static_cast<uint64_t>(evk.Seed()[i]));
@@ -52,11 +59,44 @@ uint64_t PolyFingerprintEvk(const cheddar::EvaluationKey<word> &evk) {
   return h;
 }
 
+inline uint64_t PolyDoubleToBits(double v) {
+  uint64_t bits = 0;
+  std::memcpy(&bits, &v, sizeof(bits));
+  return bits;
+}
+
 int PolyGraphWarmupThreshold() {
   const char *v = std::getenv("PRISMMOE_R1_CUDA_GRAPH_POLY_WARMUP");
-  if (v == nullptr || v[0] == '\0') return 0;
+  if (v == nullptr || v[0] == '\0') return 1;
   const int n = std::atoi(v);
   return n > 0 ? n : 0;
+}
+
+size_t PolyGraphMaxEntries() {
+  static const size_t cap = []() -> size_t {
+    const char *v = std::getenv("CHEDDAR_POLY_GRAPH_MAX_ENTRIES");
+    if (v != nullptr && v[0] != '\0') {
+      const int n = std::atoi(v);
+      return n > 0 ? static_cast<size_t>(n) : 0u;
+    }
+    return 16u;
+  }();
+  return cap;
+}
+
+int PolyGraphMaxDegree() {
+  static const int cap = []() -> int {
+    const char *v = std::getenv("CHEDDAR_POLY_GRAPH_MAX_DEG");
+    if (v != nullptr && v[0] != '\0') {
+      const int n = std::atoi(v);
+      return n > 0 ? n : 0;
+    }
+    // Cap at deg<=63 by default: deg<=31 (p2/attn/SiLU) replays across all
+    // layers (-38..58 ms/L), whereas deg>=127 (waist) has per-layer scales
+    // and large graph pools (+43 ms/L & +550 MiB VRAM).
+    return 63;
+  }();
+  return cap;
 }
 
 template <typename T>
@@ -1111,7 +1151,8 @@ EvalPoly<word>::EvalPoly(const std::vector<double> &coefficients,
       input_level_{input_level},
       input_scale_{input_scale},
       target_scale_{target_scale},
-      basis_map_(input_level, input_scale, type_, chebyshev) {}
+      basis_map_{std::make_shared<BasisMap<word>>(input_level, input_scale,
+                                                  type_, chebyshev)} {}
 
 template <typename word>
 EvalPolyType EvalPoly<word>::DetermineType() {
@@ -1227,37 +1268,62 @@ void EvalPoly<word>::Compile(ConstContextPtr<word> context) {
 
   for (int deg : required_base_degrees) {
     if (deg == 0 || deg == 1) continue;
-    basis_map_.AddBase(context, deg);
+    basis_map_->AddBase(context, deg);
   }
 
   // Actual compilation of the tree
   int target_level = input_level_ - level_consumption;
   target_level_ = target_level;
-  tree_root_->Compile(context, basis_map_, target_level, target_scale_);
+  tree_root_->Compile(context, *basis_map_, target_level, target_scale_);
 }
 
 template <typename word>
 struct EvalPoly<word>::PolyGraphCache {
+  static constexpr size_t kMaxBatch = 8;
+
   struct Key {
     int batch_size = 0;
     int num_slots = 0;
+    int input_level = 0;
+    int target_level = 0;
+    bool chebyshev = false;
+    uint64_t input_scale_bits = 0;
+    uint64_t target_scale_bits = 0;
     uint64_t evk_fingerprint = 0;
+    std::vector<uint64_t> coeff_bits;
+
     bool operator==(const Key &o) const {
       return batch_size == o.batch_size && num_slots == o.num_slots &&
-             evk_fingerprint == o.evk_fingerprint;
+             input_level == o.input_level && target_level == o.target_level &&
+             chebyshev == o.chebyshev &&
+             input_scale_bits == o.input_scale_bits &&
+             target_scale_bits == o.target_scale_bits &&
+             evk_fingerprint == o.evk_fingerprint &&
+             coeff_bits == o.coeff_bits;
     }
     bool operator<(const Key &o) const {
       if (batch_size != o.batch_size) return batch_size < o.batch_size;
       if (num_slots != o.num_slots) return num_slots < o.num_slots;
-      return evk_fingerprint < o.evk_fingerprint;
+      if (input_level != o.input_level) return input_level < o.input_level;
+      if (target_level != o.target_level) return target_level < o.target_level;
+      if (chebyshev != o.chebyshev) return chebyshev < o.chebyshev;
+      if (input_scale_bits != o.input_scale_bits)
+        return input_scale_bits < o.input_scale_bits;
+      if (target_scale_bits != o.target_scale_bits)
+        return target_scale_bits < o.target_scale_bits;
+      if (evk_fingerprint != o.evk_fingerprint)
+        return evk_fingerprint < o.evk_fingerprint;
+      return coeff_bits < o.coeff_bits;
     }
   };
 
   struct Entry {
     Key key;
     cudaGraphExec_t exec = nullptr;
-    std::vector<Ciphertext<word>> stage_in;
-    std::vector<Ciphertext<word>> stage_out;
+    // Pin BasisMap and EvalPolyNode so baked constant device pointers remain
+    // valid even after shim::clear_poly_cache() destroys the EvalPoly wrapper.
+    std::shared_ptr<BasisMap<word>> pinned_basis;
+    std::shared_ptr<EvalPolyNode<word>> pinned_root;
     NPInfo in_np{0, 0, 0};
     NPInfo out_np{0, 0, 0};
     size_t in_bytes = 0;
@@ -1267,16 +1333,22 @@ struct EvalPoly<word>::PolyGraphCache {
         (void)cudaGraphExecDestroy(exec);
         exec = nullptr;
       }
+      pinned_root.reset();
+      pinned_basis.reset();
     }
   };
-
-  static constexpr size_t kMaxEntries = 2;
 
   cudaStream_t stream = nullptr;
   cudaEvent_t ready_event = nullptr;
   cudaEvent_t in_copied_event = nullptr;
   cudaEvent_t res_ready_event = nullptr;
   cudaEvent_t done_event = nullptr;
+  // Single shared fixed-address in-place staging buffer across all cached
+  // EvalPoly graphs (capacity = max_level_ Q limbs; in_bytes > out_bytes).
+  std::vector<Ciphertext<word>> stage_buf;
+  std::array<word *, kMaxBatch> stage_bx_ptr{};
+  std::array<word *, kMaxBatch> stage_ax_ptr{};
+  int stage_cap_primes = 0;
   std::vector<std::unique_ptr<Entry>> entries;
   std::map<Key, int> seen_calls;
   bool disabled = false;
@@ -1297,6 +1369,20 @@ struct EvalPoly<word>::PolyGraphCache {
     return true;
   }
 
+  bool EnsureStageBuffers(ConstContextPtr<word> context) {
+    if (!stage_buf.empty()) return true;
+    const NPInfo max_q_np = context->param_.LevelToNP(context->param_.max_level_);
+    stage_cap_primes = max_q_np.GetNumTotal();
+    stage_buf.resize(kMaxBatch);
+    for (size_t i = 0; i < kMaxBatch; ++i) {
+      stage_buf[i].RemoveRx();
+      stage_buf[i].ModifyNP(max_q_np);
+      stage_bx_ptr[i] = stage_buf[i].BxView().data();
+      stage_ax_ptr[i] = stage_buf[i].AxView().data();
+    }
+    return true;
+  }
+
   void ClearEntries() {
     if (stream != nullptr) {
       (void)cudaStreamSynchronize(stream);
@@ -1310,6 +1396,10 @@ struct EvalPoly<word>::PolyGraphCache {
 
   void DestroyResources() {
     ClearEntries();
+    stage_buf.clear();
+    stage_bx_ptr.fill(nullptr);
+    stage_ax_ptr.fill(nullptr);
+    stage_cap_primes = 0;
     if (done_event != nullptr) {
       (void)cudaEventDestroy(done_event);
       done_event = nullptr;
@@ -1339,9 +1429,7 @@ template <typename word>
 EvalPoly<word>::EvalPoly(EvalPoly &&) noexcept = default;
 
 template <typename word>
-EvalPoly<word>::~EvalPoly() {
-  ClearGraphCache();
-}
+EvalPoly<word>::~EvalPoly() = default;
 
 template <typename word>
 void EvalPoly<word>::ClearGraphCache() const {
@@ -1359,7 +1447,7 @@ void EvalPoly<word>::EvaluateImpl(ConstContextPtr<word> context, Ct &res,
   context->Copy(input_tmp, input);
   basis.try_emplace(1, std::move(input_tmp));
 
-  basis_map_.Evaluate(context, basis, mult_key);
+  basis_map_->Evaluate(context, basis, mult_key);
   tree_root_->Evaluate(context, res, basis, mult_key);
   // To avoid double calculation errors, manually set target scale
   context->AssertSameScale(res, target_scale_);
@@ -1379,7 +1467,7 @@ void EvalPoly<word>::EvaluateBatchImpl(ConstContextPtr<word> context,
     basis.lanes[i].try_emplace(1, std::move(copy));
   }
   tree_root_->CountBasisUses(basis.uses);
-  basis_map_.EvaluateBatch(context, basis, mult_key);
+  basis_map_->EvaluateBatch(context, basis, mult_key);
   tree_root_->EvaluateBatch(context, res, basis, mult_key);
   for (auto *ct : res) {
     context->AssertSameScale(*ct, target_scale_);
@@ -1394,13 +1482,19 @@ bool EvalPoly<word>::TryEvaluateWithGraph(
   if constexpr (!std::is_same_v<word, uint32_t>) {
     return false;
   } else {
-    if (IsGraphCapturing() || !R1CudaGraphPolyEnabled() || inputs.empty() ||
-        inputs.size() > 8) {
+    const size_t max_entries = PolyGraphMaxEntries();
+    const int max_deg = PolyGraphMaxDegree();
+    if (max_entries == 0 || (max_deg > 0 && GetPolyDegree() > max_deg) ||
+        IsGraphCapturing() || !R1CudaGraphPolyEnabled() ||
+        inputs.empty() || inputs.size() > PolyGraphCache::kMaxBatch) {
       return false;
     }
     const int num_slots = inputs[0]->GetNumSlots();
     const NPInfo in_np = context->param_.LevelToNP(input_level_);
     const NPInfo out_np = context->param_.LevelToNP(target_level_);
+    if (out_np.GetNumTotal() > in_np.GetNumTotal()) {
+      return false;
+    }
     for (const Ct *in : inputs) {
       if (in->GetNumSlots() != num_slots || !(in->GetNP() == in_np) ||
           in->HasRx()) {
@@ -1408,20 +1502,38 @@ bool EvalPoly<word>::TryEvaluateWithGraph(
       }
     }
 
-    if (!graph_cache_) {
-      graph_cache_ = std::make_unique<PolyGraphCache>();
+    if (!context->shared_poly_graph_cache_) {
+      context->shared_poly_graph_cache_ = std::make_shared<PolyGraphCache>();
     }
-    auto &cache = *graph_cache_;
+    auto *cache_ptr =
+        static_cast<PolyGraphCache *>(context->shared_poly_graph_cache_.get());
+    auto &cache = *cache_ptr;
     if (!cache.EnsureInitialized()) return false;
+    if (!cache.EnsureStageBuffers(context)) return false;
+    if (in_np.GetNumTotal() > cache.stage_cap_primes) return false;
 
-    const typename PolyGraphCache::Key key{
-        static_cast<int>(inputs.size()), num_slots,
-        PolyFingerprintEvk(mult_key)};
+    context->MaybePromoteHotEvk(mult_key, /*priority=*/true);
+    typename PolyGraphCache::Key key;
+    key.batch_size = static_cast<int>(inputs.size());
+    key.num_slots = num_slots;
+    key.input_level = input_level_;
+    key.target_level = target_level_;
+    key.chebyshev = chebyshev_;
+    key.input_scale_bits = PolyDoubleToBits(input_scale_);
+    key.target_scale_bits = PolyDoubleToBits(target_scale_);
+    key.evk_fingerprint = PolyFingerprintEvk(mult_key);
+    key.coeff_bits.resize(coefficients_.size());
+    for (size_t i = 0; i < coefficients_.size(); ++i) {
+      key.coeff_bits[i] = PolyDoubleToBits(coefficients_[i]);
+    }
 
     typename PolyGraphCache::Entry *hit = nullptr;
-    for (auto &e : cache.entries) {
-      if (e->key == key) {
-        hit = e.get();
+    for (auto it = cache.entries.begin(); it != cache.entries.end(); ++it) {
+      if ((*it)->key == key) {
+        hit = it->get();
+        if (std::next(it) != cache.entries.end()) {
+          std::rotate(it, std::next(it), cache.entries.end());
+        }
         break;
       }
     }
@@ -1433,7 +1545,7 @@ bool EvalPoly<word>::TryEvaluateWithGraph(
 
     const size_t B = inputs.size();
     if (hit == nullptr) {
-      if (cache.entries.size() >= PolyGraphCache::kMaxEntries) {
+      while (cache.entries.size() >= max_entries) {
         (void)cudaStreamSynchronize(cache.stream);
         cache.entries.erase(cache.entries.begin());
         int device = 0;
@@ -1443,26 +1555,28 @@ bool EvalPoly<word>::TryEvaluateWithGraph(
       }
       auto entry = std::make_unique<typename PolyGraphCache::Entry>();
       entry->key = key;
+      entry->pinned_basis = basis_map_;
+      entry->pinned_root = tree_root_;
       entry->in_np = in_np;
       entry->out_np = out_np;
       entry->in_bytes = static_cast<size_t>(in_np.GetNumTotal()) *
                         context->param_.degree_ * sizeof(word);
       entry->out_bytes = static_cast<size_t>(out_np.GetNumTotal()) *
                          context->param_.degree_ * sizeof(word);
-      entry->stage_in.resize(B);
-      entry->stage_out.resize(B);
-      for (size_t i = 0; i < B; ++i) {
-        entry->stage_in[i].RemoveRx();
-        entry->stage_in[i].ModifyNP(in_np);
-        entry->stage_in[i].SetNumSlots(num_slots);
-        entry->stage_in[i].SetScale(input_scale_);
-        entry->stage_out[i].RemoveRx();
-        entry->stage_out[i].ModifyNP(out_np);
-        entry->stage_out[i].SetNumSlots(num_slots);
-        entry->stage_out[i].SetScale(target_scale_);
-      }
 
+      // Ensure prior replay on cache.stream completes before re-configuring
+      // shared stage_buf metadata for capture.
+      (void)cudaStreamSynchronize(cache.stream);
       (void)cudaStreamSynchronize(cudaStreamLegacy);
+      for (size_t i = 0; i < B; ++i) {
+        cache.stage_buf[i].RemoveRx();
+        cache.stage_buf[i].ModifyNP(in_np);
+        cache.stage_buf[i].SetNumSlots(num_slots);
+        cache.stage_buf[i].SetScale(input_scale_);
+        AssertTrue(cache.stage_buf[i].BxView().data() == cache.stage_bx_ptr[i] &&
+                       cache.stage_buf[i].AxView().data() == cache.stage_ax_ptr[i],
+                   "PolyGraph: shared stage buffer pointer relocated");
+      }
 
       cudaGraph_t graph = nullptr;
       bool ok = (cudaStreamBeginCapture(
@@ -1474,24 +1588,24 @@ bool EvalPoly<word>::TryEvaluateWithGraph(
           try {
             std::vector<Ct> local_res(B);
             if (B == 1) {
-              EvaluateImpl(context, local_res[0], entry->stage_in[0], mult_key);
+              EvaluateImpl(context, local_res[0], cache.stage_buf[0], mult_key);
             } else {
               std::vector<Ct *> local_dst(B);
               std::vector<const Ct *> local_src(B);
               for (size_t i = 0; i < B; ++i) {
                 local_dst[i] = &local_res[i];
-                local_src[i] = &entry->stage_in[i];
+                local_src[i] = &cache.stage_buf[i];
               }
               EvaluateBatchImpl(context, local_dst, local_src, mult_key);
             }
             for (size_t i = 0; i < B; ++i) {
               AssertTrue(local_res[i].GetNP() == out_np && !local_res[i].HasRx(),
                          "PolyGraph: unexpected output NP");
-              if (cudaMemcpyAsync(entry->stage_out[i].BxView().data(),
+              if (cudaMemcpyAsync(cache.stage_bx_ptr[i],
                                   local_res[i].BxConstView().data(),
                                   entry->out_bytes, cudaMemcpyDeviceToDevice,
                                   cache.stream) != cudaSuccess ||
-                  cudaMemcpyAsync(entry->stage_out[i].AxView().data(),
+                  cudaMemcpyAsync(cache.stage_ax_ptr[i],
                                   local_res[i].AxConstView().data(),
                                   entry->out_bytes, cudaMemcpyDeviceToDevice,
                                   cache.stream) != cudaSuccess) {
@@ -1524,10 +1638,10 @@ bool EvalPoly<word>::TryEvaluateWithGraph(
           cache.entries.push_back(std::move(entry));
           if (std::getenv("PRISMMOE_R1_GRAPH_TRACE") != nullptr) {
             std::fprintf(stderr,
-                         "[r1-graph] EvalPoly captured deg=%d B=%zu slots=%d "
-                         "in_lvl=%d out_lvl=%d\n",
+                         "[r1-graph] SharedPoly captured deg=%d B=%zu slots=%d "
+                         "in_lvl=%d out_lvl=%d cache=%zu/%zu\n",
                          GetPolyDegree(), B, num_slots, input_level_,
-                         target_level_);
+                         target_level_, cache.entries.size(), max_entries);
           }
         } else {
           (void)cudaGetLastError();
@@ -1537,7 +1651,7 @@ bool EvalPoly<word>::TryEvaluateWithGraph(
       if (!ok) {
         if (std::getenv("PRISMMOE_R1_GRAPH_TRACE") != nullptr) {
           std::fprintf(stderr,
-                       "[r1-graph] EvalPoly capture failed; falling back to eager\n");
+                       "[r1-graph] SharedPoly capture failed; falling back to eager\n");
         }
         cache.disabled = true;
         return false;
@@ -1561,12 +1675,12 @@ bool EvalPoly<word>::TryEvaluateWithGraph(
         cudaStreamWaitEvent(cache.stream, cache.ready_event, 0) == cudaSuccess,
         "PolyGraph: ready_event wait failed");
     for (size_t i = 0; i < B; ++i) {
-      AssertTrue(cudaMemcpyAsync(hit->stage_in[i].BxView().data(),
+      AssertTrue(cudaMemcpyAsync(cache.stage_bx_ptr[i],
                                  inputs[i]->BxConstView().data(), hit->in_bytes,
                                  cudaMemcpyDeviceToDevice,
                                  cache.stream) == cudaSuccess,
                  "PolyGraph: stage_in bx copy failed");
-      AssertTrue(cudaMemcpyAsync(hit->stage_in[i].AxView().data(),
+      AssertTrue(cudaMemcpyAsync(cache.stage_ax_ptr[i],
                                  inputs[i]->AxConstView().data(), hit->in_bytes,
                                  cudaMemcpyDeviceToDevice,
                                  cache.stream) == cudaSuccess,
@@ -1597,12 +1711,12 @@ bool EvalPoly<word>::TryEvaluateWithGraph(
                "PolyGraph: res_ready_event wait failed");
     for (size_t i = 0; i < B; ++i) {
       AssertTrue(cudaMemcpyAsync(res[i]->BxView().data(),
-                                 hit->stage_out[i].BxConstView().data(),
+                                 cache.stage_bx_ptr[i],
                                  hit->out_bytes, cudaMemcpyDeviceToDevice,
                                  cache.stream) == cudaSuccess,
                  "PolyGraph: stage_out bx copy failed");
       AssertTrue(cudaMemcpyAsync(res[i]->AxView().data(),
-                                 hit->stage_out[i].AxConstView().data(),
+                                 cache.stage_ax_ptr[i],
                                  hit->out_bytes, cudaMemcpyDeviceToDevice,
                                  cache.stream) == cudaSuccess,
                  "PolyGraph: stage_out ax copy failed");
@@ -1667,7 +1781,7 @@ double EvalPoly<word>::PlainEvaluate(double input) const {
   std::map<int, double> basis;
   basis.try_emplace(0, 1);
   basis.try_emplace(1, input);
-  basis_map_.PlainEvaluate(basis);
+  basis_map_->PlainEvaluate(basis);
   return tree_root_->PlainEvaluate(basis);
 }
 

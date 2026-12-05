@@ -907,6 +907,10 @@ void NTTHandler<word>::INTT(DvView<word> &dst, const NPInfo &np,
   // Phase 1
   const cudaStream_t stream = ActiveStream();
   int block_dim = GetBlockDim(NTTType::INTT, Phase::Phase1);
+  if (log_degree == 16 && block_dim == 64 &&
+      std::is_same_v<word, uint32_t> && FusedModDownEnabled()) {
+    block_dim = 128;
+  }
   int stage_merging = GetStageMerging(NTTType::INTT, Phase::Phase1);
   dim3 grid_dim(param_.degree_ / (1 << stage_merging) / block_dim,
                 num_total_primes);
@@ -978,6 +982,10 @@ void NTTHandler<word>::INTTAndMultConst(DvView<word> &dst, const NPInfo &np,
   // Phase 1
   const cudaStream_t stream = ActiveStream();
   int block_dim = GetBlockDim(NTTType::INTT, Phase::Phase1);
+  if (log_degree == 16 && block_dim == 64 &&
+      std::is_same_v<word, uint32_t> && FusedModDownEnabled()) {
+    block_dim = 128;
+  }
   int stage_merging = GetStageMerging(NTTType::INTT, Phase::Phase1);
   dim3 grid_dim(param_.degree_ / (1 << stage_merging) / block_dim,
                 num_total_primes);
@@ -1224,12 +1232,27 @@ void NTTHandler<word>::NTTForModUpDigits(const ModUpDigitBatch<word> &batch,
     if (log_degree != j) return;
     if constexpr (std::is_same_v<word, uint32_t> && j == 16 && kFuseMontgomery) {
       if (fuse_conversion) {
-        constexpr int limbs = 2;
-        dim3 tiled_grid(grid_dim.x, DivCeil(max_dst_len, limbs), grid_dim.z);
-        const int bytes = limbs * (shared_mem_size + max_src_len * sizeof(word));
-        kernel::FusedModSwitchNTTPhase1ModUpDigits<j, limbs>
-            <<<tiled_grid, block_dim, bytes, stream>>>(
-                primes, inv_primes, tw_ptr, main_left, num_q_primes, batch);
+        static const int modup_tile = []() -> int {
+          const char *v = std::getenv("CHEDDAR_FUSED_MODUP_TILE");
+          if (!v || v[0] == '\0') return 4;
+          const int t = std::atoi(v);
+          return (t == 2 || t == 3 || t == 4) ? t : 4;
+        }();
+        auto launch_modup = [&](auto limbs_tag) {
+          constexpr int limbs = decltype(limbs_tag)::value;
+          dim3 tiled_grid(grid_dim.x, DivCeil(max_dst_len, limbs), grid_dim.z);
+          const int bytes = limbs * (shared_mem_size + max_src_len * sizeof(word));
+          kernel::FusedModSwitchNTTPhase1ModUpDigits<j, limbs>
+              <<<tiled_grid, block_dim, bytes, stream>>>(
+                  primes, inv_primes, tw_ptr, main_left, num_q_primes, batch);
+        };
+        if (modup_tile == 4 && max_dst_len >= 4) {
+          launch_modup(std::integral_constant<int, 4>{});
+        } else if (modup_tile >= 3 && max_dst_len >= 3) {
+          launch_modup(std::integral_constant<int, 3>{});
+        } else {
+          launch_modup(std::integral_constant<int, 2>{});
+        }
         return;
       }
     }
@@ -1350,11 +1373,19 @@ void NTTHandler<word>::NTTForModDown(
   shared_mem_size = block_dim * (1 << stage_merging) * sizeof(word);
   constexpr_for<min_log_degree_, max_log_degree_ + 1>([&](auto j) {
     if (log_degree != j) return;
-    kernel::NTTPhase2ForModDown<word, j>
-        <<<grid_dim, block_dim, shared_mem_size, stream>>>(
-            dst_ptr, primes, inv_primes, tw_ptr, tw_msb_ptr, src2_start,
-            src2_end, dst_ptr, src2_ptr, inv_p_prod.data(),
-            src2_padding.data());
+    if constexpr (j == 16 && std::is_same_v<word, uint32_t>) {
+      kernel::NTTPhase2ForModDown<word, j, true>
+          <<<grid_dim, block_dim, shared_mem_size, stream>>>(
+              dst_ptr, primes, inv_primes, tw_ptr, tw_msb_ptr, src2_start,
+              src2_end, dst_ptr, src2_ptr, inv_p_prod.data(),
+              src2_padding.data());
+    } else {
+      kernel::NTTPhase2ForModDown<word, j>
+          <<<grid_dim, block_dim, shared_mem_size, stream>>>(
+              dst_ptr, primes, inv_primes, tw_ptr, tw_msb_ptr, src2_start,
+              src2_end, dst_ptr, src2_ptr, inv_p_prod.data(),
+              src2_padding.data());
+    }
   });
 }
 

@@ -60,6 +60,12 @@ class EvalSpecialFFT {
                    const EvkMap<word> &evk_map, bool min_ks = false) const;
   void EvaluateStC(ConstContextPtr<word> context, Ct &res, const Ct &input,
                    const EvkMap<word> &evk_map, bool min_ks = false) const;
+  void EvaluateCtSBatch(ConstContextPtr<word> context, std::vector<Ct *> &res,
+                        const std::vector<const Ct *> &inputs,
+                        const EvkMap<word> &evk_map, bool min_ks = false) const;
+  void EvaluateStCBatch(ConstContextPtr<word> context, std::vector<Ct *> &res,
+                        const std::vector<const Ct *> &inputs,
+                        const EvkMap<word> &evk_map, bool min_ks = false) const;
 };
 
 }  // namespace cheddar

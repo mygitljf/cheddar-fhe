@@ -99,6 +99,15 @@ class DeviceVector : public rmm::device_uvector<word> {
   void resize(int size);
 
   /**
+   * @brief Resize the DeviceVector without preserving existing contents on
+   * reallocation, avoiding unnecessary device-to-device copies when the buffer
+   * is about to be overwritten.
+   *
+   * @param size The new size of the DeviceVector.
+   */
+  void ResetSize(int size);
+
+  /**
    * @brief Add zero padding to the back of the DeviceVector.
    *
    * @param size The size to be added. New size = old size + size.

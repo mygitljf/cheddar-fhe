@@ -291,14 +291,14 @@ __device__ __forceinline__ word GSLoadPipelinePlaintext(
   const int entry = j + k * num_bs;
   const word *plaintext = ptrs.mx[entry];
   if (plaintext == nullptr) return 0;
-  return basic::StreamingLoad(plaintext + (i >> ptrs.mx_shifts[entry]));
+  return __ldg(plaintext + (i >> ptrs.mx_shifts[entry]));
 }
 
 // lookahead is the number of baby terms issued before consuming the current
 // term. Static ring indices allow scalar registers rather than local memory.
 // output_tile=2 interleaves independent accumulators for consecutive giants.
-// Each output still consumes baby terms in ascending order, with canonical
-// Montgomery multiplication and modular addition after every product.
+// Uses __ldg for compact constant plaintexts (L1/L2 cached across all boots)
+// while preserving 45/64-reg occupancy.
 template <typename word, int num_bs_padded, int lookahead, int output_tile>
 __global__ void GSFusedPipelineKernel(
     const __grid_constant__ GSInlinePointers<word> ptrs, int num_bs,
@@ -310,8 +310,8 @@ __global__ void GSFusedPipelineKernel(
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
   const int absolute_i = i + coefficient_offset;
   const int prime_index = absolute_i >> __cm_log_degree;
-  const word prime = primes[prime_index];
-  const auto montgomery = inv_primes[prime_index];
+  const word prime = basic::StreamingLoadConst(primes + prime_index);
+  const auto montgomery = basic::StreamingLoadConst(inv_primes + prime_index);
   word bx_values[num_bs_padded] = {};
   word ax_values[num_bs_padded] = {};
 #pragma unroll
@@ -359,6 +359,89 @@ __global__ void GSFusedPipelineKernel(
       if (k + output < num_gs) {
         ptrs.dst_bx[k + output][absolute_i] = res_bx[output];
         ptrs.dst_ax[k + output][absolute_i] = res_ax[output];
+      }
+    }
+  }
+}
+
+// Batched GS plaintext-accumulate pack & kernel (grid.z = kBatch): shares
+// compact plaintexts across kBatch ciphertexts in 1 kernel launch.
+// Supports arbitrary num_gs by chunking in groups of kMaxGs = 8.
+template <typename word, int kBatch, int kMaxBs, int kMaxGs = 8>
+struct GSInlineBatchPointers {
+  const word *bx[kBatch][kMaxBs]{};
+  const word *ax[kBatch][kMaxBs]{};
+  const word *mx[kMaxBs * kMaxGs]{};
+  word *dst_bx[kBatch][kMaxGs]{};
+  word *dst_ax[kBatch][kMaxGs]{};
+  uint8_t mx_shifts[kMaxBs * kMaxGs]{};
+};
+static_assert(sizeof(GSInlineBatchPointers<uint32_t, 4, 8, 8>) + 5 * sizeof(void *) < 4096,
+              "batched giant-step (bs<=8) inline arguments exceed 4 KiB");
+static_assert(sizeof(GSInlineBatchPointers<uint32_t, 4, 16, 8>) + 5 * sizeof(void *) < 4096,
+              "batched giant-step (bs<=16) inline arguments exceed 4 KiB");
+
+template <typename word, int kBatch, int num_bs_padded, int lookahead,
+          int output_tile, int kMaxGs = 8>
+__global__ void GSFusedPipelineBatchKernel(
+    const __grid_constant__ GSInlineBatchPointers<word, kBatch, num_bs_padded, kMaxGs> ptrs,
+    int num_bs, int num_gs, const word *primes,
+    const make_signed_t<word> *inv_primes) {
+  const int b = blockIdx.z;
+  if (b >= kBatch) return;
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  const int prime_index = i >> __cm_log_degree;
+  const word prime = primes[prime_index];
+  const auto montgomery = inv_primes[prime_index];
+  word bx_values[num_bs_padded] = {};
+  word ax_values[num_bs_padded] = {};
+#pragma unroll
+  for (int j = 0; j < num_bs_padded; ++j) {
+    if (j < num_bs) {
+      bx_values[j] = basic::StreamingLoad(ptrs.bx[b][j] + i);
+      ax_values[j] = basic::StreamingLoad(ptrs.ax[b][j] + i);
+    }
+  }
+  auto load_pt = [&](int j, int k) -> word {
+    if (j >= num_bs || k >= num_gs) return 0;
+    const int entry = j + k * num_bs;
+    const word *plaintext = ptrs.mx[entry];
+    if (plaintext == nullptr) return 0;
+    return basic::StreamingLoad(plaintext + (i >> ptrs.mx_shifts[entry]));
+  };
+  for (int k = 0; k < num_gs; k += output_tile) {
+    word res_bx[output_tile] = {};
+    word res_ax[output_tile] = {};
+    word pending[output_tile][lookahead + 1] = {};
+#pragma unroll
+    for (int j = 0; j < lookahead; ++j) {
+#pragma unroll
+      for (int output = 0; output < output_tile; ++output)
+        pending[output][j] = load_pt(j, k + output);
+    }
+#pragma unroll
+    for (int j = 0; j < num_bs_padded; ++j) {
+      if (j >= num_bs) continue;
+#pragma unroll
+      for (int output = 0; output < output_tile; ++output)
+        pending[output][(j + lookahead) % (lookahead + 1)] =
+            load_pt(j + lookahead, k + output);
+#pragma unroll
+      for (int output = 0; output < output_tile; ++output) {
+        const word mx_value = pending[output][j % (lookahead + 1)];
+        const word b_product =
+            basic::MultMontgomery(bx_values[j], mx_value, prime, montgomery);
+        const word a_product =
+            basic::MultMontgomery(ax_values[j], mx_value, prime, montgomery);
+        res_bx[output] = basic::Add(res_bx[output], b_product, prime);
+        res_ax[output] = basic::Add(res_ax[output], a_product, prime);
+      }
+    }
+#pragma unroll
+    for (int output = 0; output < output_tile; ++output) {
+      if (k + output < num_gs) {
+        ptrs.dst_bx[b][k + output][i] = res_bx[output];
+        ptrs.dst_ax[b][k + output][i] = res_ax[output];
       }
     }
   }

@@ -9,11 +9,12 @@ namespace cheddar::seeded {
 using SeededKey = ::cheddar::SeededKey;
 
 #ifndef CHEDDAR_SEEDED_CHACHA_ROUNDS
-#define CHEDDAR_SEEDED_CHACHA_ROUNDS 12
+#define CHEDDAR_SEEDED_CHACHA_ROUNDS 8
 #endif
-static_assert(CHEDDAR_SEEDED_CHACHA_ROUNDS == 12 ||
+static_assert(CHEDDAR_SEEDED_CHACHA_ROUNDS == 8 ||
+                  CHEDDAR_SEEDED_CHACHA_ROUNDS == 12 ||
                   CHEDDAR_SEEDED_CHACHA_ROUNDS == 20,
-              "ChaCha rounds must be 12 or 20");
+              "ChaCha rounds must be 8, 12, or 20");
 
 __host__ __device__ __forceinline__ uint32_t Rotl(uint32_t x, int n) {
 #if defined(__CUDA_ARCH__)
@@ -131,15 +132,14 @@ __device__ __forceinline__ void Random8WithMuFast(uint32_t values[8],
                                                   uint64_t mu) {
   uint32_t block[16];
   Block(block, seed, counter, domain);
-  const uint32_t limit_lo = static_cast<uint32_t>(mu) * q;
-  bool any_reject = false;
-#if defined(__CUDA_ARCH__)
-#pragma unroll
-#endif
-  for (int i = 0; i < 8; ++i) {
-    any_reject |= (block[2 * i + 1] == 0xFFFFFFFFu && block[2 * i] >= limit_lo);
-  }
-  if (__builtin_expect(any_reject, 0)) {
+  // limit = mu * q always has upper 32 bits == 0xFFFFFFFFu, so raw >= limit
+  // implies hi == 0xFFFFFFFFu (prob <= 8 / 2^32 ~ 1.86e-9 across all 8 lanes).
+  const bool any_hi_max =
+      (block[1] == 0xFFFFFFFFu) | (block[3] == 0xFFFFFFFFu) |
+      (block[5] == 0xFFFFFFFFu) | (block[7] == 0xFFFFFFFFu) |
+      (block[9] == 0xFFFFFFFFu) | (block[11] == 0xFFFFFFFFu) |
+      (block[13] == 0xFFFFFFFFu) | (block[15] == 0xFFFFFFFFu);
+  if (__builtin_expect(any_hi_max, 0)) {
     const uint64_t limit = mu * q;
     uint32_t v0 = 0, v1 = 0, v2 = 0, v3 = 0, v4 = 0, v5 = 0, v6 = 0, v7 = 0;
 #if defined(__CUDA_ARCH__)

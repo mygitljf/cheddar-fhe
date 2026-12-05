@@ -97,6 +97,14 @@ class Context {
   DeviceVector<word> p_prod_;
   DeviceVector<word> p_prod_dts_;
   std::vector<Const> level_down_consts_;
+  // Persistent reusable KeySwitch ModUp scratch arena (eliminates ~12k+
+  // cudaMallocFromPoolAsync / cudaFreeAsync calls per layer; torn down before
+  // memory_pool_).
+  mutable DeviceVector<word> ks_modup_arena_;
+  mutable DeviceVector<word> ks_accum_arena_;
+  // Persistent bounded LRU CUDA Graph cache for EvalPoly (declared last so it
+  // tears down before memory_pool_).
+  mutable std::shared_ptr<void> shared_poly_graph_cache_;
 
   /**
    * @brief Copy a ciphertext to another ciphertext. Falls back to nop if the
@@ -383,7 +391,8 @@ class Context {
 
   void MultKeyBatch(std::vector<Ct *> &res,
                     const std::vector<const Ct *> &cts,
-                    const Evk &key, int permute_amount = 0) const;
+                    const Evk &key, int permute_amount = 0,
+                    bool add_identity = false) const;
 
   void HoistRotateSum(Ct &res, const Ct &a, const EvkMap<word> &keys,
                       const std::vector<int> &rotations, bool add_input = true) const;
@@ -429,6 +438,12 @@ class Context {
    * @param conj_key conjugation key
    */
   void HConj(Ct &res, const Ct &a, const Evk &conj_key) const;
+  void HConjBatch(std::vector<Ct *> &res, const std::vector<const Ct *> &cts,
+                  const Evk &conj_key) const;
+  void HRotAddBatch(std::vector<Ct *> &res, const std::vector<const Ct *> &cts,
+                    const Evk &rot_key, int rot_dist) const;
+  void HConjAddBatch(std::vector<Ct *> &res, const std::vector<const Ct *> &cts,
+                     const Evk &conj_key) const;
 
   /**
    * @brief Mult + (Relinearize or RelinearizeRescale)
@@ -514,7 +529,13 @@ class Context {
                         bool add_identity = false) const;
   void MultKeyNoModDownBatch(std::vector<Ct> &accum,
                              const std::vector<const Ct *> &cts,
-                             const Evk &key, int permute_amount = 0) const;
+                             const Evk &key, int permute_amount = 0,
+                             bool add_identity = false) const;
+
+  // Hybrid Hot-EVK cache promotion (INN-W2B-1A): lazily materializes ax_ for
+  // frequently reused seeded EVKs within CHEDDAR_HOT_EVK_BUDGET_MB while
+  // preserving strict VRAM headroom and 100% bit-exactness with ChaCha12.
+  bool MaybePromoteHotEvk(const Evk &key, bool priority = false) const;
 };
 
 template <typename word>

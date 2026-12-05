@@ -52,10 +52,34 @@ uint64_t FingerprintEvk(const cheddar::EvaluationKey<word> &evk) {
     MixHash(h, reinterpret_cast<uintptr_t>(v.data()));
     MixHash(h, static_cast<uint64_t>(v.size()));
   }
+  MixHash(h, static_cast<uint64_t>(evk.HasHotAx() ? 1 : 0));
+  for (const auto &v : evk.hot_ax_) {
+    MixHash(h, reinterpret_cast<uintptr_t>(v.data()));
+    MixHash(h, static_cast<uint64_t>(v.size()));
+  }
   if (evk.IsSeeded() && evk.Seed() != nullptr) {
     for (int i = 0; i < 8; ++i) MixHash(h, static_cast<uint64_t>(evk.Seed()[i]));
   }
   return h;
+}
+
+int BootEvalModBatchWidth() {
+  static const int w = []() -> int {
+    const char *v = std::getenv("CHEDDAR_BOOT_EVALMOD_BATCH");
+    if (!v || v[0] == '\0') return 1;
+    const int n = std::atoi(v);
+    return n >= 1 ? n : 1;
+  }();
+  return w;
+}
+
+bool BootBatchGraphEnabled() {
+  static const bool enabled = []() -> bool {
+    const char *v = std::getenv("CHEDDAR_BOOT_BATCH_GRAPH");
+    if (!v || v[0] == '\0') return false;
+    return std::atoi(v) != 0;
+  }();
+  return enabled;
 }
 
 }  // namespace
@@ -65,6 +89,7 @@ namespace cheddar {
 template <typename word>
 struct BootContext<word>::BootGraphCache {
   struct Key {
+    int batch_size = 1;
     int input_num_slots = 0;
     int num_slots = 0;
     int num_main = 0;
@@ -72,7 +97,8 @@ struct BootContext<word>::BootGraphCache {
     bool min_ks = false;
     uint64_t evk_fingerprint = 0;
     bool operator==(const Key &o) const {
-      return input_num_slots == o.input_num_slots &&
+      return batch_size == o.batch_size &&
+             input_num_slots == o.input_num_slots &&
              num_slots == o.num_slots && num_main == o.num_main &&
              num_ter == o.num_ter && min_ks == o.min_ks &&
              evk_fingerprint == o.evk_fingerprint;
@@ -82,8 +108,9 @@ struct BootContext<word>::BootGraphCache {
   struct Entry {
     Key key;
     cudaGraphExec_t exec = nullptr;
-    Ciphertext<word> stage_in;
-    Ciphertext<word> stage_out;
+    bool uses_shared_stage = false;
+    std::vector<Ciphertext<word>> own_stage_in;
+    std::vector<Ciphertext<word>> own_stage_out;
     NPInfo in_np{0, 0, 0};
     NPInfo out_np{0, 0, 0};
     size_t in_bytes = 0;
@@ -97,16 +124,44 @@ struct BootContext<word>::BootGraphCache {
     }
   };
 
-  static constexpr size_t kMaxEntries = 6;
+  static constexpr size_t kMaxEntries = 12;
+  static constexpr size_t kMaxSharedBatch = 8;
 
   cudaStream_t stream = nullptr;
   cudaEvent_t ready_event = nullptr;
   cudaEvent_t in_copied_event = nullptr;
   cudaEvent_t res_ready_event = nullptr;
   cudaEvent_t done_event = nullptr;
+  std::vector<Ciphertext<word>> shared_stage_in;
+  std::vector<Ciphertext<word>> shared_stage_out;
+  NPInfo shared_in_np{0, 0, 0};
+  NPInfo shared_out_np{0, 0, 0};
+  bool shared_stage_ready = false;
   std::vector<std::unique_ptr<Entry>> entries;
   std::map<std::pair<int, bool>, std::vector<int>> required_rot_cache;
   bool disabled = false;
+
+  void EnsureSharedStage(const NPInfo &in_np, const NPInfo &out_np) {
+    if (shared_stage_ready) return;
+    shared_stage_in.resize(kMaxSharedBatch);
+    shared_stage_out.resize(kMaxSharedBatch);
+    for (size_t i = 0; i < kMaxSharedBatch; ++i) {
+      shared_stage_in[i].RemoveRx();
+      shared_stage_in[i].ModifyNP(in_np);
+      shared_stage_out[i].RemoveRx();
+      shared_stage_out[i].ModifyNP(out_np);
+    }
+    shared_in_np = in_np;
+    shared_out_np = out_np;
+    shared_stage_ready = true;
+  }
+
+  std::vector<Ciphertext<word>> &StageIn(Entry &e) {
+    return e.uses_shared_stage ? shared_stage_in : e.own_stage_in;
+  }
+  std::vector<Ciphertext<word>> &StageOut(Entry &e) {
+    return e.uses_shared_stage ? shared_stage_out : e.own_stage_out;
+  }
 
   bool EnsureInitialized() {
     if (disabled) return false;
@@ -129,6 +184,9 @@ struct BootContext<word>::BootGraphCache {
       (void)cudaStreamSynchronize(stream);
     }
     entries.clear();
+    shared_stage_in.clear();
+    shared_stage_out.clear();
+    shared_stage_ready = false;
     int device = 0;
     if (cudaGetDevice(&device) == cudaSuccess) {
       (void)cudaDeviceGraphMemTrim(device);
@@ -431,6 +489,123 @@ void BootContext<word>::ModUpToMax(Ct &res, const Ct &input,
 }
 
 template <typename word>
+void BootContext<word>::ModUpToMaxBatch(std::vector<Ct *> &res,
+                                        const std::vector<const Ct *> &inputs,
+                                        const EvkMap<word> &evk_map) const {
+  const size_t B = inputs.size();
+  AssertTrue(res.size() == B && B > 0, "ModUpToMaxBatch: size mismatch");
+  if (B == 1) {
+    ModUpToMax(*res[0], *inputs[0], evk_map);
+    return;
+  }
+  const int L = this->param_.L_;
+  const int alpha = this->param_.alpha_;
+  const int degree = this->param_.degree_;
+  NPInfo np = this->param_.LevelToNP(-1);
+  for (size_t b = 0; b < B; ++b) {
+    AssertTrue(inputs[b]->GetNP() == np && !inputs[b]->HasRx(),
+               "ModUpToMaxBatch: invalid input");
+    res[b]->RemoveRx();
+    res[b]->ModifyNP(np);
+    res[b]->SetNumSlots(inputs[b]->GetNumSlots());
+    res[b]->SetScale(inputs[b]->GetScale());
+  }
+
+  const bool sse = this->param_.IsUsingSparseSecretEncapsulation();
+  std::vector<const Ct *> working(B, nullptr);
+  if (sse) {
+    const auto &dts_key = evk_map.GetDenseToSparseKey();
+    this->MultKeyBatch(res, inputs, dts_key);
+    for (size_t b = 0; b < B; ++b) working[b] = res[b];
+  } else {
+    for (size_t b = 0; b < B; ++b) working[b] = inputs[b];
+  }
+
+  const int tmp_ax_num_aux = sse ? alpha : 0;
+  std::vector<Dv> tmp_bx;
+  std::vector<Dv> tmp_ax;
+  tmp_bx.reserve(B);
+  tmp_ax.reserve(B);
+  std::vector<word *> intt_dst(2 * B);
+  std::vector<const word *> intt_src(2 * B);
+  for (size_t b = 0; b < B; ++b) {
+    tmp_bx.emplace_back(L * degree);
+    tmp_ax.emplace_back((L + tmp_ax_num_aux) * degree);
+    intt_dst[2 * b] = res[b]->BxView().data();
+    intt_dst[2 * b + 1] = res[b]->AxView().data();
+    intt_src[2 * b] = working[b]->BxConstView().data();
+    intt_src[2 * b + 1] = working[b]->AxConstView().data();
+  }
+  this->ntt_handler_.INTTAndMultConstBatch(
+      intt_dst.data(), intt_src.data(), static_cast<int>(2 * B), np,
+      mod_max_intt_const_.ConstView(0), false, ActiveStream());
+
+  NPInfo max_level_np_q = this->param_.LevelToNP(this->param_.max_level_);
+  NPInfo max_level_np_qp = max_level_np_q;
+  max_level_np_qp.num_aux_ = tmp_ax_num_aux;
+  for (size_t b = 0; b < B; ++b) {
+    DvView<word> bx_v = tmp_bx[b].View(0);
+    DvView<word> ax_v = tmp_ax[b].View(tmp_ax_num_aux * degree);
+    this->elem_handler_.ModUpToMaxPair(bx_v, ax_v, res[b]->BxConstView(),
+                                       res[b]->AxConstView());
+    this->ntt_handler_.NTT(bx_v, max_level_np_q, tmp_bx[b].ConstView(0), true);
+    this->ntt_handler_.NTT(ax_v, max_level_np_qp,
+                           tmp_ax[b].ConstView(tmp_ax_num_aux * degree), true);
+  }
+
+  if (sse) {
+    const auto &std_key = evk_map.GetSparseToDenseKey();
+    const auto &std_mod_switcher = this->GetStDModSwitchHandler();
+    std::vector<Ct> tmp_std(B);
+    std::vector<std::vector<DvView<word>>> tmp_std_views(B);
+    std::vector<DvConstView<word>> pt_views;
+    std::vector<DvConstView<word>> orig_bx_views;
+    pt_views.reserve(B);
+    orig_bx_views.reserve(B);
+    for (size_t b = 0; b < B; ++b) {
+      tmp_std[b].ModifyNP(max_level_np_qp);
+      tmp_std_views[b] = tmp_std[b].ViewVector();
+      pt_views.push_back(tmp_ax[b].ConstView(tmp_ax_num_aux * degree));
+      orig_bx_views.push_back(tmp_bx[b].ConstView(0));
+    }
+    this->elem_handler_.PMultAddPProdBatch(
+        tmp_std_views, max_level_np_qp, std_key.ConstViewVector(0), pt_views,
+        orig_bx_views, this->GetPProd(max_level_np_q));
+
+    // Free tmp_bx / tmp_ax before ModDownBatch to minimize peak VRAM.
+    tmp_bx.clear();
+    tmp_ax.clear();
+
+    std::vector<DvView<word>> md_views;
+    std::vector<word *> md_dst;
+    std::vector<const word *> md_src;
+    md_views.reserve(2 * B);
+    md_dst.reserve(2 * B);
+    md_src.reserve(2 * B);
+    for (size_t b = 0; b < B; ++b) {
+      res[b]->ModifyNP(max_level_np_q);
+      auto bx = res[b]->BxView();
+      auto ax = res[b]->AxView();
+      md_views.push_back(bx);
+      md_views.push_back(ax);
+      md_dst.push_back(bx.data());
+      md_dst.push_back(ax.data());
+      md_src.push_back(tmp_std[b].BxConstView().data());
+      md_src.push_back(tmp_std[b].AxConstView().data());
+    }
+    std_mod_switcher.ModDownBatch(md_views.data(), md_dst.data(), md_src.data(),
+                                  static_cast<int>(2 * B), max_level_np_qp,
+                                  ActiveStream());
+  } else {
+    for (size_t b = 0; b < B; ++b) {
+      res[b]->bx_ = std::move(tmp_bx[b]);
+      res[b]->ax_ = std::move(tmp_ax[b]);
+      res[b]->ModifyNP(max_level_np_q);
+    }
+  }
+}
+
+template <typename word>
 void BootContext<word>::CoeffToSlot(Ct &res, int num_slots, const Ct &input,
                                     const EvkMap<word> &evk_map,
                                     bool min_ks /*= false*/) const {
@@ -439,11 +614,29 @@ void BootContext<word>::CoeffToSlot(Ct &res, int num_slots, const Ct &input,
 }
 
 template <typename word>
+void BootContext<word>::CoeffToSlotBatch(std::vector<Ct *> &res, int num_slots,
+                                         const std::vector<const Ct *> &inputs,
+                                         const EvkMap<word> &evk_map,
+                                         bool min_ks /*= false*/) const {
+  eval_fft_.at(num_slots).EvaluateCtSBatch(GetContext(), res, inputs, evk_map,
+                                           min_ks);
+}
+
+template <typename word>
 void BootContext<word>::SlotToCoeff(Ct &res, int num_slots, const Ct &input,
                                     const EvkMap<word> &evk_map,
                                     bool min_ks /*= false*/) const {
   eval_fft_.at(num_slots).EvaluateStC(GetContext(), res, input, evk_map,
                                       min_ks);
+}
+
+template <typename word>
+void BootContext<word>::SlotToCoeffBatch(std::vector<Ct *> &res, int num_slots,
+                                         const std::vector<const Ct *> &inputs,
+                                         const EvkMap<word> &evk_map,
+                                         bool min_ks /*= false*/) const {
+  eval_fft_.at(num_slots).EvaluateStCBatch(GetContext(), res, inputs, evk_map,
+                                           min_ks);
 }
 
 template <typename word>
@@ -506,11 +699,15 @@ void BootContext<word>::BootLevelZeroImpl(Ct &res, const Ct &input,
     } else {
       Ct ct_conj;
       this->HConj(ct_conj, main_ct, evk_map.GetConjugationKey());
-      // Cerium-style fused UnpackRI (1 launch vs 3) + L2-resident sequential
-      // EvaluateMod at high levels (L=27..22) + fused PairPack (1 launch vs 2).
       this->UnpackRI(res, ct_conj, main_ct, ct_conj);
-      EvaluateMod(res, res, evk_map.GetMultiplicationKey());
-      EvaluateMod(ct_conj, ct_conj, evk_map.GetMultiplicationKey());
+      if (BootEvalModBatchWidth() >= 2) {
+        std::vector<Ct *> em_dst{&res, &ct_conj};
+        std::vector<const Ct *> em_src{&res, &ct_conj};
+        EvaluateModBatch(em_dst, em_src, evk_map.GetMultiplicationKey());
+      } else {
+        EvaluateMod(res, res, evk_map.GetMultiplicationKey());
+        EvaluateMod(ct_conj, ct_conj, evk_map.GetMultiplicationKey());
+      }
       this->PairPack(res, res, ct_conj);
     }
   } else {
@@ -533,6 +730,114 @@ void BootContext<word>::BootLevelZeroImpl(Ct &res, const Ct &input,
   res.SetNumSlots(input_num_slots);
   double final_scale = this->param_.GetScale(boot_param_.GetEndLevel());
   res.SetScale(final_scale);
+}
+
+template <typename word>
+void BootContext<word>::BootBatchLevelZeroImpl(
+    std::vector<Ct *> &res, const std::vector<const Ct *> &inputs,
+    const EvkMap<word> &evk_map, bool min_ks) const {
+  const size_t B = inputs.size();
+  AssertTrue(res.size() == B && B > 0, "BootBatchLevelZeroImpl: size mismatch");
+  if (B == 1) {
+    BootLevelZeroImpl(*res[0], *inputs[0], evk_map, min_ks);
+    return;
+  }
+  const int half_degree = this->param_.degree_ / 2;
+  const int input_num_slots = inputs[0]->GetNumSlots();
+  const int num_slots = GetBootEnabledNumSlots(input_num_slots);
+  const bool full_slot = (num_slots == half_degree);
+  const NPInfo min_np = this->param_.LevelToNP(-1);
+
+  // 0. Scale up (at L=-1, 2 limbs).
+  std::vector<Ct> main_cts(B);
+  std::vector<Ct *> main_ptrs(B);
+  std::vector<const Ct *> main_cptrs(B);
+  for (size_t b = 0; b < B; ++b) {
+    AssertTrue(min_np.IsSubsetOf(inputs[b]->GetNP()),
+               "BootBatch: Invalid input NP");
+    this->MultUnsafe(main_cts[b], *inputs[b], scaleup_const_, -1);
+    main_ptrs[b] = &main_cts[b];
+    main_cptrs[b] = &main_cts[b];
+  }
+
+  // 1. Batched ModUpToMax (DtS + INTTBatch + StD PMultAddPProdBatch + ModDownBatch).
+  ModUpToMaxBatch(main_ptrs, main_cptrs, evk_map);
+
+  // 2. Batched Trace.
+  for (size_t b = 0; b < B; ++b) main_cts[b].SetNumSlots(half_degree);
+  TraceBatch(main_ptrs, num_slots, (half_degree / num_slots), main_cptrs,
+             evk_map);
+  for (size_t b = 0; b < B; ++b) main_cts[b].SetNumSlots(num_slots);
+
+  // 3. Batched CtS (HoistHandler::EvaluateBatch amortizing baby & giant EVKs).
+  CoeffToSlotBatch(main_ptrs, num_slots, main_cptrs, evk_map, min_ks);
+
+  // 4. Batched HConj + UnpackRI + EvalModBatch + PairPack.
+  for (size_t b = 0; b < B; ++b) main_cts[b].SetScale(eval_mod_->start_scale_);
+  const size_t em_chunk = static_cast<size_t>(BootEvalModBatchWidth());
+  if (full_slot) {
+    const bool remove_imaginary =
+        boot_variant_.at(num_slots) == BootVariant::kImaginaryRemoving;
+    if (remove_imaginary) {
+      this->HConjAddBatch(res, main_cptrs, evk_map.GetConjugationKey());
+      main_cts.clear();
+      for (size_t off = 0; off < B; off += em_chunk) {
+        const size_t n = std::min(em_chunk, B - off);
+        std::vector<Ct *> sub_dst(res.begin() + off, res.begin() + off + n);
+        std::vector<const Ct *> sub_src(sub_dst.begin(), sub_dst.end());
+        EvaluateModBatch(sub_dst, sub_src, evk_map.GetMultiplicationKey());
+      }
+    } else {
+      std::vector<Ct> conj_cts(B);
+      std::vector<Ct *> conj_ptrs(B);
+      for (size_t b = 0; b < B; ++b) conj_ptrs[b] = &conj_cts[b];
+      this->HConjBatch(conj_ptrs, main_cptrs, evk_map.GetConjugationKey());
+      std::vector<const Ct *> conj_cptrs(conj_ptrs.begin(), conj_ptrs.end());
+      this->UnpackRIBatch(res, conj_ptrs, main_cptrs, conj_cptrs);
+      main_cts.clear();
+
+      std::vector<Ct *> all_em_dst;
+      all_em_dst.reserve(2 * B);
+      for (size_t b = 0; b < B; ++b) {
+        all_em_dst.push_back(res[b]);
+        all_em_dst.push_back(&conj_cts[b]);
+      }
+      for (size_t off = 0; off < all_em_dst.size(); off += em_chunk) {
+        const size_t n = std::min(em_chunk, all_em_dst.size() - off);
+        std::vector<Ct *> sub_dst(all_em_dst.begin() + off,
+                                  all_em_dst.begin() + off + n);
+        std::vector<const Ct *> sub_src(sub_dst.begin(), sub_dst.end());
+        EvaluateModBatch(sub_dst, sub_src, evk_map.GetMultiplicationKey());
+      }
+      for (size_t b = 0; b < B; ++b) {
+        this->PairPack(*res[b], *res[b], conj_cts[b]);
+      }
+    }
+  } else {
+    this->HConjAddBatch(res, main_cptrs, evk_map.GetConjugationKey());
+    main_cts.clear();
+    for (size_t off = 0; off < B; off += em_chunk) {
+      const size_t n = std::min(em_chunk, B - off);
+      std::vector<Ct *> sub_dst(res.begin() + off, res.begin() + off + n);
+      std::vector<const Ct *> sub_src(sub_dst.begin(), sub_dst.end());
+      EvaluateModBatch(sub_dst, sub_src, evk_map.GetMultiplicationKey());
+    }
+  }
+
+  // 5. Batched StC.
+  std::vector<const Ct *> res_cptrs(res.begin(), res.end());
+  SlotToCoeffBatch(res, num_slots, res_cptrs, evk_map, min_ks);
+
+  if (boot_variant_.at(num_slots) == BootVariant::kImaginaryRemoving) {
+    res_cptrs.assign(res.begin(), res.end());
+    this->HConjAddBatch(res, res_cptrs, evk_map.GetConjugationKey());
+  }
+
+  const double final_scale = this->param_.GetScale(boot_param_.GetEndLevel());
+  for (size_t b = 0; b < B; ++b) {
+    res[b]->SetNumSlots(input_num_slots);
+    res[b]->SetScale(final_scale);
+  }
 }
 
 template <typename word>
@@ -572,6 +877,23 @@ void BootContext<word>::Boot(Ct &res, const Ct &input,
             rot_indices.push_back(rot_idx);
           }
         }
+        // Proactively promote Boot EVKs into the Hybrid Hot-EVK cache before
+        // fingerprinting / CUDA Graph capture so the captured graph executes
+        // zero-ChaCha coalesced Hot kernels (BSHotKernel, GiantHot, PAccumHot).
+        this->MaybePromoteHotEvk(evk_map.GetMultiplicationKey(),
+                                 /*priority=*/true);
+        this->MaybePromoteHotEvk(evk_map.GetConjugationKey(),
+                                 /*priority=*/true);
+        if (this->param_.IsUsingSparseSecretEncapsulation()) {
+          this->MaybePromoteHotEvk(evk_map.GetDenseToSparseKey(),
+                                   /*priority=*/true);
+          this->MaybePromoteHotEvk(evk_map.GetSparseToDenseKey(),
+                                   /*priority=*/true);
+        }
+        for (int rot_idx : rot_indices) {
+          this->MaybePromoteHotEvk(evk_map.GetRotationKey(rot_idx),
+                                   /*priority=*/true);
+        }
         uint64_t evk_fp = 0xcbf29ce484222325ULL;
         MixHash(evk_fp, FingerprintEvk(evk_map.GetMultiplicationKey()));
         MixHash(evk_fp, FingerprintEvk(evk_map.GetConjugationKey()));
@@ -585,8 +907,8 @@ void BootContext<word>::Boot(Ct &res, const Ct &input,
         }
 
         typename BootGraphCache::Key key{
-            input_num_slots, num_slots, in_np.num_main_,
-            in_np.num_ter_,  min_ks,    evk_fp};
+            1, input_num_slots, num_slots, in_np.num_main_,
+            in_np.num_ter_, min_ks, evk_fp};
 
         typename BootGraphCache::Entry *hit = nullptr;
         for (auto &e : cache.entries) {
@@ -605,6 +927,7 @@ void BootContext<word>::Boot(Ct &res, const Ct &input,
               (void)cudaDeviceGraphMemTrim(device);
             }
           }
+          cache.EnsureSharedStage(in_np, out_np);
           auto entry = std::make_unique<typename BootGraphCache::Entry>();
           entry->key = key;
           entry->in_np = in_np;
@@ -614,14 +937,23 @@ void BootContext<word>::Boot(Ct &res, const Ct &input,
           entry->out_bytes = static_cast<size_t>(out_np.GetNumTotal()) *
                              this->param_.degree_ * sizeof(word);
           entry->out_scale = final_scale;
-          entry->stage_in.RemoveRx();
-          entry->stage_in.ModifyNP(in_np);
-          entry->stage_in.SetNumSlots(input_num_slots);
-          entry->stage_in.SetScale(input.GetScale());
-          entry->stage_out.RemoveRx();
-          entry->stage_out.ModifyNP(out_np);
-          entry->stage_out.SetNumSlots(input_num_slots);
-          entry->stage_out.SetScale(final_scale);
+          if (cache.shared_stage_ready && cache.shared_in_np == in_np &&
+              cache.shared_out_np == out_np) {
+            entry->uses_shared_stage = true;
+          } else {
+            entry->own_stage_in.resize(1);
+            entry->own_stage_out.resize(1);
+            entry->own_stage_in[0].RemoveRx();
+            entry->own_stage_in[0].ModifyNP(in_np);
+            entry->own_stage_out[0].RemoveRx();
+            entry->own_stage_out[0].ModifyNP(out_np);
+          }
+          auto &st_in = cache.StageIn(*entry)[0];
+          auto &st_out = cache.StageOut(*entry)[0];
+          st_in.SetNumSlots(input_num_slots);
+          st_in.SetScale(input.GetScale());
+          st_out.SetNumSlots(input_num_slots);
+          st_out.SetScale(final_scale);
 
           // Ensure async pool allocations for stage buffers settle before capture.
           (void)cudaStreamSynchronize(cudaStreamLegacy);
@@ -635,14 +967,14 @@ void BootContext<word>::Boot(Ct &res, const Ct &input,
               ScopedGraphCapture scope(cache.stream);
               try {
                 Ct local_res;
-                BootLevelZeroImpl(local_res, entry->stage_in, evk_map, min_ks);
+                BootLevelZeroImpl(local_res, st_in, evk_map, min_ks);
                 AssertTrue(local_res.GetNP() == out_np && !local_res.HasRx(),
                            "BootGraph: unexpected output NP");
-                if (cudaMemcpyAsync(entry->stage_out.BxView().data(),
+                if (cudaMemcpyAsync(st_out.BxView().data(),
                                     local_res.BxConstView().data(),
                                     entry->out_bytes, cudaMemcpyDeviceToDevice,
                                     cache.stream) != cudaSuccess ||
-                    cudaMemcpyAsync(entry->stage_out.AxView().data(),
+                    cudaMemcpyAsync(st_out.AxView().data(),
                                     local_res.AxConstView().data(),
                                     entry->out_bytes, cudaMemcpyDeviceToDevice,
                                     cache.stream) != cudaSuccess) {
@@ -673,7 +1005,7 @@ void BootContext<word>::Boot(Ct &res, const Ct &input,
               cache.entries.push_back(std::move(entry));
               if (std::getenv("PRISMMOE_R1_GRAPH_TRACE") != nullptr) {
                 std::fprintf(stderr,
-                             "[r1-graph] Boot captured slots=%d in_np=(%d,%d) "
+                             "[r1-graph] Boot captured B=1 slots=%d in_np=(%d,%d) "
                              "out_np=(%d,%d) min_ks=%d\n",
                              num_slots, in_np.num_main_, in_np.num_ter_,
                              out_np.num_main_, out_np.num_ter_,
@@ -696,6 +1028,8 @@ void BootContext<word>::Boot(Ct &res, const Ct &input,
           }
         }
 
+        auto &st_in = cache.StageIn(*hit)[0];
+        auto &st_out = cache.StageOut(*hit)[0];
         // Stream-ordered replay with zero host sync.
         AssertTrue(
             cudaEventRecord(cache.ready_event, cudaStreamLegacy) == cudaSuccess,
@@ -703,12 +1037,12 @@ void BootContext<word>::Boot(Ct &res, const Ct &input,
         AssertTrue(cudaStreamWaitEvent(cache.stream, cache.ready_event, 0) ==
                        cudaSuccess,
                    "BootGraph: ready_event wait failed");
-        AssertTrue(cudaMemcpyAsync(hit->stage_in.BxView().data(),
+        AssertTrue(cudaMemcpyAsync(st_in.BxView().data(),
                                    input.BxConstView().data(), hit->in_bytes,
                                    cudaMemcpyDeviceToDevice,
                                    cache.stream) == cudaSuccess,
                    "BootGraph: stage_in bx copy failed");
-        AssertTrue(cudaMemcpyAsync(hit->stage_in.AxView().data(),
+        AssertTrue(cudaMemcpyAsync(st_in.AxView().data(),
                                    input.AxConstView().data(), hit->in_bytes,
                                    cudaMemcpyDeviceToDevice,
                                    cache.stream) == cudaSuccess,
@@ -736,12 +1070,12 @@ void BootContext<word>::Boot(Ct &res, const Ct &input,
                        cudaSuccess,
                    "BootGraph: res_ready_event wait failed");
         AssertTrue(cudaMemcpyAsync(res.BxView().data(),
-                                   hit->stage_out.BxConstView().data(),
+                                   st_out.BxConstView().data(),
                                    hit->out_bytes, cudaMemcpyDeviceToDevice,
                                    cache.stream) == cudaSuccess,
                    "BootGraph: stage_out bx copy failed");
         AssertTrue(cudaMemcpyAsync(res.AxView().data(),
-                                   hit->stage_out.AxConstView().data(),
+                                   st_out.AxConstView().data(),
                                    hit->out_bytes, cudaMemcpyDeviceToDevice,
                                    cache.stream) == cudaSuccess,
                    "BootGraph: stage_out ax copy failed");
@@ -767,10 +1101,299 @@ void BootContext<word>::BootBatch(std::vector<Ct *> &res,
   AssertTrue(res.size() == inputs.size(), "BootBatch size mismatch");
   AssertTrue(inputs.size() >= 2 && inputs.size() <= 8,
              "BootBatch supports K in [2, 8]");
-  for (size_t i = 0; i < inputs.size(); ++i) {
+  const size_t B = inputs.size();
+  for (size_t i = 0; i < B; ++i) {
     AssertTrue(res[i] != nullptr && inputs[i] != nullptr,
                "BootBatch received a null ciphertext");
-    Boot(*res[i], *inputs[i], evk_map, min_ks);
+  }
+  auto serial_fallback = [&]() {
+    for (size_t i = 0; i < B; ++i) {
+      Boot(*res[i], *inputs[i], evk_map, min_ks);
+    }
+  };
+  if constexpr (!std::is_same_v<word, uint32_t>) {
+    serial_fallback();
+    return;
+  } else {
+    if (!BootBatchGraphEnabled()) {
+      serial_fallback();
+      return;
+    }
+    const int input_num_slots = inputs[0]->GetNumSlots();
+    const NPInfo first_np = inputs[0]->GetNP();
+    const double first_scale = inputs[0]->GetScale();
+    for (size_t i = 0; i < B; ++i) {
+      if (inputs[i]->HasRx() || inputs[i]->GetNP().num_aux_ != 0 ||
+          !(inputs[i]->GetNP() == first_np) ||
+          inputs[i]->GetNumSlots() != input_num_slots ||
+          inputs[i]->GetScale() != first_scale) {
+        serial_fallback();
+        return;
+      }
+    }
+    const int input_level = this->param_.NPToLevel(first_np);
+    if (input_level > 0) {
+      std::vector<Ct> down(B);
+      std::vector<const Ct *> down_ptrs(B);
+      for (size_t i = 0; i < B; ++i) {
+        this->LevelDown(down[i], *inputs[i], 0);
+        down_ptrs[i] = &down[i];
+      }
+      BootBatch(res, down_ptrs, evk_map, min_ks);
+      return;
+    }
+
+    const int num_slots = GetBootEnabledNumSlots(input_num_slots);
+    AssertTrue(eval_mod_ != nullptr, "EvalMod not prepared");
+
+    if (!IsGraphCapturing() && R1CudaGraphBootEnabled()) {
+      if (!graph_cache_) {
+        graph_cache_ = std::make_unique<BootGraphCache>();
+      }
+      auto &cache = *graph_cache_;
+      if (cache.EnsureInitialized()) {
+        const NPInfo in_np = first_np;
+        const NPInfo out_np = this->param_.LevelToNP(boot_param_.GetEndLevel());
+        const double final_scale = this->param_.GetScale(boot_param_.GetEndLevel());
+
+        auto &rot_indices = cache.required_rot_cache[{num_slots, min_ks}];
+        if (rot_indices.empty()) {
+          EvkRequest req;
+          AddRequiredRotations(req, num_slots, min_ks);
+          for (const auto &[rot_idx, _lvl] : req) {
+            rot_indices.push_back(rot_idx);
+          }
+        }
+        this->MaybePromoteHotEvk(evk_map.GetMultiplicationKey(), true);
+        this->MaybePromoteHotEvk(evk_map.GetConjugationKey(), true);
+        if (this->param_.IsUsingSparseSecretEncapsulation()) {
+          this->MaybePromoteHotEvk(evk_map.GetDenseToSparseKey(), true);
+          this->MaybePromoteHotEvk(evk_map.GetSparseToDenseKey(), true);
+        }
+        for (int rot_idx : rot_indices) {
+          this->MaybePromoteHotEvk(evk_map.GetRotationKey(rot_idx), true);
+        }
+        uint64_t evk_fp = 0xcbf29ce484222325ULL;
+        MixHash(evk_fp, FingerprintEvk(evk_map.GetMultiplicationKey()));
+        MixHash(evk_fp, FingerprintEvk(evk_map.GetConjugationKey()));
+        if (this->param_.IsUsingSparseSecretEncapsulation()) {
+          MixHash(evk_fp, FingerprintEvk(evk_map.GetDenseToSparseKey()));
+          MixHash(evk_fp, FingerprintEvk(evk_map.GetSparseToDenseKey()));
+        }
+        for (int rot_idx : rot_indices) {
+          MixHash(evk_fp, static_cast<uint64_t>(rot_idx));
+          MixHash(evk_fp, FingerprintEvk(evk_map.GetRotationKey(rot_idx)));
+        }
+
+        typename BootGraphCache::Key key{
+            static_cast<int>(B), input_num_slots, num_slots,
+            in_np.num_main_, in_np.num_ter_, min_ks, evk_fp};
+
+        typename BootGraphCache::Entry *hit = nullptr;
+        for (auto &e : cache.entries) {
+          if (e->key == key) {
+            hit = e.get();
+            break;
+          }
+        }
+
+        if (hit == nullptr) {
+          if (cache.entries.size() >= BootGraphCache::kMaxEntries) {
+            (void)cudaStreamSynchronize(cache.stream);
+            cache.entries.erase(cache.entries.begin());
+            int device = 0;
+            if (cudaGetDevice(&device) == cudaSuccess) {
+              (void)cudaDeviceGraphMemTrim(device);
+            }
+          }
+          cache.EnsureSharedStage(in_np, out_np);
+          auto entry = std::make_unique<typename BootGraphCache::Entry>();
+          entry->key = key;
+          entry->in_np = in_np;
+          entry->out_np = out_np;
+          entry->in_bytes = static_cast<size_t>(in_np.GetNumTotal()) *
+                            this->param_.degree_ * sizeof(word);
+          entry->out_bytes = static_cast<size_t>(out_np.GetNumTotal()) *
+                             this->param_.degree_ * sizeof(word);
+          entry->out_scale = final_scale;
+          if (cache.shared_stage_ready && cache.shared_in_np == in_np &&
+              cache.shared_out_np == out_np &&
+              B <= BootGraphCache::kMaxSharedBatch) {
+            entry->uses_shared_stage = true;
+          } else {
+            entry->own_stage_in.resize(B);
+            entry->own_stage_out.resize(B);
+            for (size_t i = 0; i < B; ++i) {
+              entry->own_stage_in[i].RemoveRx();
+              entry->own_stage_in[i].ModifyNP(in_np);
+              entry->own_stage_out[i].RemoveRx();
+              entry->own_stage_out[i].ModifyNP(out_np);
+            }
+          }
+          auto &st_in = cache.StageIn(*entry);
+          auto &st_out = cache.StageOut(*entry);
+          std::vector<const Ct *> st_in_ptrs(B);
+          for (size_t i = 0; i < B; ++i) {
+            st_in[i].SetNumSlots(input_num_slots);
+            st_in[i].SetScale(first_scale);
+            st_out[i].SetNumSlots(input_num_slots);
+            st_out[i].SetScale(final_scale);
+            st_in_ptrs[i] = &st_in[i];
+          }
+
+          (void)cudaStreamSynchronize(cudaStreamLegacy);
+
+          cudaGraph_t graph = nullptr;
+          bool ok = (cudaStreamBeginCapture(
+                         cache.stream, cudaStreamCaptureModeThreadLocal) ==
+                     cudaSuccess);
+          if (ok) {
+            {
+              ScopedGraphCapture scope(cache.stream);
+              try {
+                std::vector<Ct> local_res(B);
+                std::vector<Ct *> local_res_ptrs(B);
+                for (size_t i = 0; i < B; ++i) local_res_ptrs[i] = &local_res[i];
+                BootBatchLevelZeroImpl(local_res_ptrs, st_in_ptrs, evk_map,
+                                       min_ks);
+                for (size_t i = 0; i < B; ++i) {
+                  AssertTrue(
+                      local_res[i].GetNP() == out_np && !local_res[i].HasRx(),
+                      "BootBatchGraph: unexpected output NP");
+                  if (cudaMemcpyAsync(st_out[i].BxView().data(),
+                                      local_res[i].BxConstView().data(),
+                                      entry->out_bytes, cudaMemcpyDeviceToDevice,
+                                      cache.stream) != cudaSuccess ||
+                      cudaMemcpyAsync(st_out[i].AxView().data(),
+                                      local_res[i].AxConstView().data(),
+                                      entry->out_bytes, cudaMemcpyDeviceToDevice,
+                                      cache.stream) != cudaSuccess) {
+                    ok = false;
+                    break;
+                  }
+                }
+              } catch (...) {
+                ok = false;
+              }
+            }
+            cudaError_t end_err = cudaStreamEndCapture(cache.stream, &graph);
+            if (!ok || end_err != cudaSuccess || graph == nullptr) {
+              ok = false;
+              if (graph != nullptr) (void)cudaGraphDestroy(graph);
+              (void)cudaGetLastError();
+            }
+          } else {
+            (void)cudaGetLastError();
+          }
+
+          if (ok) {
+            cudaGraphExec_t exec = nullptr;
+            cudaError_t inst_err =
+                cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0);
+            (void)cudaGraphDestroy(graph);
+            if (inst_err == cudaSuccess && exec != nullptr) {
+              entry->exec = exec;
+              hit = entry.get();
+              cache.entries.push_back(std::move(entry));
+              if (std::getenv("PRISMMOE_R1_GRAPH_TRACE") != nullptr) {
+                std::fprintf(stderr,
+                             "[r1-graph] BootBatch captured B=%zu slots=%d "
+                             "in_np=(%d,%d) out_np=(%d,%d) min_ks=%d\n",
+                             B, num_slots, in_np.num_main_, in_np.num_ter_,
+                             out_np.num_main_, out_np.num_ter_,
+                             min_ks ? 1 : 0);
+              }
+            } else {
+              (void)cudaGetLastError();
+              ok = false;
+            }
+          }
+
+          if (!ok) {
+            if (std::getenv("PRISMMOE_R1_GRAPH_TRACE") != nullptr) {
+              std::fprintf(stderr,
+                           "[r1-graph] BootBatch capture failed; falling back\n");
+            }
+            BootBatchLevelZeroImpl(res, inputs, evk_map, min_ks);
+            return;
+          }
+        }
+
+        auto &st_in = cache.StageIn(*hit);
+        auto &st_out = cache.StageOut(*hit);
+        bool any_alias = false;
+        for (size_t i = 0; !any_alias && i < B; ++i) {
+          for (size_t j = 0; j < B; ++j) {
+            if (res[i] == inputs[j]) {
+              any_alias = true;
+              break;
+            }
+          }
+        }
+        AssertTrue(
+            cudaEventRecord(cache.ready_event, cudaStreamLegacy) == cudaSuccess,
+            "BootBatchGraph: ready_event record failed");
+        AssertTrue(cudaStreamWaitEvent(cache.stream, cache.ready_event, 0) ==
+                       cudaSuccess,
+                   "BootBatchGraph: ready_event wait failed");
+        for (size_t i = 0; i < B; ++i) {
+          AssertTrue(cudaMemcpyAsync(st_in[i].BxView().data(),
+                                     inputs[i]->BxConstView().data(),
+                                     hit->in_bytes, cudaMemcpyDeviceToDevice,
+                                     cache.stream) == cudaSuccess,
+                     "BootBatchGraph: stage_in bx copy failed");
+          AssertTrue(cudaMemcpyAsync(st_in[i].AxView().data(),
+                                     inputs[i]->AxConstView().data(),
+                                     hit->in_bytes, cudaMemcpyDeviceToDevice,
+                                     cache.stream) == cudaSuccess,
+                     "BootBatchGraph: stage_in ax copy failed");
+        }
+        if (any_alias) {
+          AssertTrue(cudaEventRecord(cache.in_copied_event, cache.stream) ==
+                         cudaSuccess,
+                     "BootBatchGraph: in_copied_event record failed");
+          AssertTrue(cudaStreamWaitEvent(cudaStreamLegacy,
+                                         cache.in_copied_event, 0) ==
+                         cudaSuccess,
+                     "BootBatchGraph: in_copied_event wait failed");
+        }
+        AssertTrue(cudaGraphLaunch(hit->exec, cache.stream) == cudaSuccess,
+                   "BootBatchGraph: cudaGraphLaunch failed");
+        for (size_t i = 0; i < B; ++i) {
+          res[i]->RemoveRx();
+          res[i]->ModifyNP(hit->out_np);
+          res[i]->SetNumSlots(input_num_slots);
+          res[i]->SetScale(hit->out_scale);
+        }
+        AssertTrue(cudaEventRecord(cache.res_ready_event, cudaStreamLegacy) ==
+                       cudaSuccess,
+                   "BootBatchGraph: res_ready_event record failed");
+        AssertTrue(cudaStreamWaitEvent(cache.stream, cache.res_ready_event, 0) ==
+                       cudaSuccess,
+                   "BootBatchGraph: res_ready_event wait failed");
+        for (size_t i = 0; i < B; ++i) {
+          AssertTrue(cudaMemcpyAsync(res[i]->BxView().data(),
+                                     st_out[i].BxConstView().data(),
+                                     hit->out_bytes, cudaMemcpyDeviceToDevice,
+                                     cache.stream) == cudaSuccess,
+                     "BootBatchGraph: stage_out bx copy failed");
+          AssertTrue(cudaMemcpyAsync(res[i]->AxView().data(),
+                                     st_out[i].AxConstView().data(),
+                                     hit->out_bytes, cudaMemcpyDeviceToDevice,
+                                     cache.stream) == cudaSuccess,
+                     "BootBatchGraph: stage_out ax copy failed");
+        }
+        AssertTrue(cudaEventRecord(cache.done_event, cache.stream) ==
+                       cudaSuccess,
+                   "BootBatchGraph: done_event record failed");
+        AssertTrue(cudaStreamWaitEvent(cudaStreamLegacy, cache.done_event, 0) ==
+                       cudaSuccess,
+                   "BootBatchGraph: done_event wait failed");
+        return;
+      }
+    }
+
+    BootBatchLevelZeroImpl(res, inputs, evk_map, min_ks);
   }
 }
 
@@ -907,6 +1530,39 @@ void BootContext<word>::Trace(Ct &res, int start_rot_dist, int num_accum,
     } else {
       // res += HRot(res, rot_idx)
       this->HRotAdd(res, res, res, evk, rot_idx);
+    }
+  }
+}
+
+template <typename word>
+void BootContext<word>::TraceBatch(std::vector<Ct *> &res, int start_rot_dist,
+                                   int num_accum,
+                                   const std::vector<const Ct *> &inputs,
+                                   const EvkMap<word> &evk_map) const {
+  const size_t B = inputs.size();
+  AssertTrue(res.size() == B && B > 0, "TraceBatch: size mismatch");
+  if (B == 1) {
+    Trace(*res[0], start_rot_dist, num_accum, *inputs[0], evk_map);
+    return;
+  }
+  const int num_slots = inputs[0]->GetNumSlots();
+  AssertTrue(IsPowOfTwo(num_accum), "Num accum must be power of 2");
+  const int log_num_accum = Log2Ceil(num_accum);
+  if (num_accum == 1) {
+    for (size_t b = 0; b < B; ++b) {
+      if (res[b] != inputs[b]) this->Copy(*res[b], *inputs[b]);
+    }
+    return;
+  }
+  for (int i = 0; i < log_num_accum; ++i) {
+    int rot_idx = (start_rot_dist * (1 << i)) % num_slots;
+    if (rot_idx < 0) rot_idx += num_slots;
+    const auto &evk = evk_map.GetRotationKey(rot_idx);
+    if (i == 0) {
+      this->HRotAddBatch(res, inputs, evk, rot_idx);
+    } else {
+      std::vector<const Ct *> cur(res.begin(), res.end());
+      this->HRotAddBatch(res, cur, evk, rot_idx);
     }
   }
 }

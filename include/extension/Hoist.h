@@ -131,6 +131,9 @@ class HoistHandler {
 
   void Evaluate(ConstContextPtr<word> context, Ct &res, const Ct &input,
                 const EvkMap<word> &evk_map, bool min_ks = false) const;
+  void EvaluateBatch(ConstContextPtr<word> context, std::vector<Ct *> &res,
+                     const std::vector<const Ct *> &inputs,
+                     const EvkMap<word> &evk_map, bool min_ks = false) const;
   void EvaluateBabyStep(ConstContextPtr<word> context, std::map<int, Ct> &bs,
                         const Ct &input, const EvkMap<word> &evk_map,
                         bool min_ks = false) const;

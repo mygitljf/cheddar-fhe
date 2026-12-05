@@ -203,7 +203,8 @@ class ElementWiseHandler {
       const std::vector<const word *> &identity_axs,
       const std::vector<int> &permute_amounts, int front_offset,
       bool add_input,
-      const std::vector<const uint32_t *> *bx_packed_metas = nullptr) const;
+      const std::vector<const uint32_t *> *bx_packed_metas = nullptr,
+      const std::vector<std::vector<const word *>> *key_ax_ptrs = nullptr) const;
   void CAccum(std::vector<DvView<word>> &dst, const NPInfo &np,
               const std::vector<std::vector<DvConstView<word>>> &ct_srcs,
               const std::vector<DvConstView<word>> &const_srcs,
@@ -312,11 +313,31 @@ class ElementWiseHandler {
                      const DvConstView<word> &pt_src,
                      const DvConstView<word> &orig_bx,
                      const DvConstView<word> &p_prod) const;
+  void PMultAddPProdBatch(std::vector<std::vector<DvView<word>>> &dsts,
+                          const NPInfo &np,
+                          const std::vector<DvConstView<word>> &key_src,
+                          const std::vector<DvConstView<word>> &pt_srcs,
+                          const std::vector<DvConstView<word>> &orig_bxs,
+                          const DvConstView<word> &p_prod) const;
 
   // PERSEUS-T2: regenerate one seeded EVK polynomial on the device.
   void FillSeededAx(DeviceVector<word> &dst, const NPInfo &np,
                     const uint32_t seed[8],
                     int digit) const;
+
+  // SMEM+Register double-reuse multi-step hoisted rotation (INN-W2B-4B):
+  // stages mod_up once in SMEM across up to 4 rotations and amortizes
+  // ChaCha8 + EVK bx reads across kBatch ciphertexts in 1 kernel launch.
+  void HoistedRotMultiStepSeeded(
+      std::vector<std::vector<std::vector<DvView<word>>>> &dsts,
+      const NPInfo &np,
+      const std::vector<std::vector<DvConstView<word>>> &key_bx_srcs,
+      const std::vector<std::array<uint32_t, 8>> &seeds,
+      const std::vector<int> &active_digits,
+      const std::vector<std::vector<DvConstView<word>>> &modup_srcs,
+      const std::vector<ModUpOriginalSlices<word>> *original_slices,
+      const word *p_prod, const std::vector<const word *> &orig_bxs,
+      const std::vector<int> &permute_amounts, int front_offset) const;
 
   // Exact lossless warp-bitpacker for seeded EVK non-random bx polynomials.
   void PackEvkBx(DeviceVector<uint32_t> &dst_packed,

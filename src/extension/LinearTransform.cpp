@@ -123,6 +123,15 @@ void LinearTransform<word>::Evaluate(ConstContextPtr<word> context, Ct &res,
   hoist_.Evaluate(context, res, input, evk_map, min_ks);
 }
 
+template <typename word>
+void LinearTransform<word>::EvaluateBatch(ConstContextPtr<word> context,
+                                          std::vector<Ct *> &res,
+                                          const std::vector<const Ct *> &inputs,
+                                          const EvkMap<word> &evk_map,
+                                          bool min_ks /*= false*/) const {
+  hoist_.EvaluateBatch(context, res, inputs, evk_map, min_ks);
+}
+
 template class LinearTransform<uint32_t>;
 template class LinearTransform<uint64_t>;
 

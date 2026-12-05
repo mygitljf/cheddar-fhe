@@ -220,7 +220,7 @@ class EvalPoly {
   double input_scale_;
   double target_scale_;
 
-  BasisMap<word> basis_map_;
+  std::shared_ptr<BasisMap<word>> basis_map_;
   std::shared_ptr<EvalPolyNode<word>> tree_root_ = nullptr;
 
   struct PolyGraphCache;

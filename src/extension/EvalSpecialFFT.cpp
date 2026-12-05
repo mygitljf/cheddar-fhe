@@ -414,6 +414,54 @@ void EvalSpecialFFT<word>::EvaluateStC(ConstContextPtr<word> context, Ct &res,
   res.SetNumSlots(num_slots_);
 }
 
+template <typename word>
+void EvalSpecialFFT<word>::EvaluateCtSBatch(
+    ConstContextPtr<word> context, std::vector<Ct *> &res,
+    const std::vector<const Ct *> &inputs, const EvkMap<word> &evk_map,
+    bool min_ks) const {
+  AssertTrue(res.size() == inputs.size(), "EvaluateCtSBatch: size mismatch");
+  if (res.empty()) return;
+  if (res.size() == 1) {
+    EvaluateCtS(context, *res[0], *inputs[0], evk_map, min_ks);
+    return;
+  }
+  const int num_cts_phases = static_cast<int>(cts_phases_.size());
+  cts_phases_.at(0).EvaluateBatch(context, res, inputs, evk_map, min_ks);
+  std::vector<const Ct *> cur(res.begin(), res.end());
+  for (int i = 1; i < num_cts_phases; ++i) {
+    cts_phases_.at(i).EvaluateBatch(context, res, cur, evk_map, min_ks);
+  }
+  if (!full_slot_) {
+    for (Ct *ct : res) ct->SetNumSlots(num_slots_ * 2);
+  }
+}
+
+template <typename word>
+void EvalSpecialFFT<word>::EvaluateStCBatch(
+    ConstContextPtr<word> context, std::vector<Ct *> &res,
+    const std::vector<const Ct *> &inputs, const EvkMap<word> &evk_map,
+    bool min_ks) const {
+  AssertTrue(res.size() == inputs.size(), "EvaluateStCBatch: size mismatch");
+  if (res.empty()) return;
+  if (res.size() == 1) {
+    EvaluateStC(context, *res[0], *inputs[0], evk_map, min_ks);
+    return;
+  }
+  const int num_stc_phases = static_cast<int>(stc_phases_.size());
+  stc_phases_.at(0).EvaluateBatch(context, res, inputs, evk_map, min_ks);
+  std::vector<const Ct *> cur(res.begin(), res.end());
+  for (int i = 1; i < num_stc_phases; ++i) {
+    stc_phases_.at(i).EvaluateBatch(context, res, cur, evk_map, min_ks);
+  }
+  if (!full_slot_) {
+    for (Ct *ct : res) ct->SetNumSlots(num_slots_ * 2);
+    cur.assign(res.begin(), res.end());
+    context->HRotAddBatch(res, cur, evk_map.GetRotationKey(num_slots_),
+                          num_slots_);
+  }
+  for (Ct *ct : res) ct->SetNumSlots(num_slots_);
+}
+
 template class EvalSpecialFFT<uint32_t>;
 template class EvalSpecialFFT<uint64_t>;
 
