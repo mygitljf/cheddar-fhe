@@ -300,6 +300,37 @@ class Context {
    */
   void MultImaginaryUnit(Ct &res, const Ct &a) const;
 
+  // Cerium-style fused complex & inline-constant / batched ciphertext ops.
+  void PairPack(Ct &res, const Ct &a, const Ct &b) const;
+  void UnpackRI(Ct &re, Ct &im, const Ct &z, const Ct &cj) const;
+  void UnpackRIBatch(std::vector<Ct *> &re, std::vector<Ct *> &im,
+                     const std::vector<const Ct *> &zs,
+                     const std::vector<const Ct *> &cjs) const;
+  void AddInlineConst(Ct &res, const Ct &a, double number) const;
+  void MultInlineConst(Ct &res, const Ct &a, double number,
+                       double const_scale) const;
+  void MultInlineConstBatch(std::vector<Ct *> &res,
+                            const std::vector<const Ct *> &cts,
+                            const std::vector<double> &numbers,
+                            const std::vector<int> &const_indices) const;
+  void AddInlineConstBatch(std::vector<Ct *> &res,
+                           const std::vector<const Ct *> &cts,
+                           const std::vector<double> &numbers,
+                           const std::vector<int> &const_indices) const;
+  void AffineInlineConstBatch(std::vector<Ct *> &res,
+                              const std::vector<const Ct *> &cts, double a,
+                              double b) const;
+  void DoubleSubOneInlineBatch(std::vector<Ct *> &res,
+                               const std::vector<const Ct *> &cts) const;
+  void SubMultInlineConst(Ct &res, const Ct &a, const Ct &b, double number,
+                          double const_scale) const;
+  void AddBatch(std::vector<Ct *> &res, const std::vector<const Ct *> &lhs,
+                const std::vector<const Ct *> &rhs) const;
+  void AddConstBatch(std::vector<Ct *> &res, const std::vector<const Ct *> &cts,
+                     const Const &b) const;
+  void MultConstBatch(std::vector<Ct *> &res,
+                      const std::vector<const Ct *> &cts, const Const &b) const;
+
   /**
    * @brief Perform rescaling on the ciphertext. Level will be reduced by 1.
    *
@@ -348,7 +379,7 @@ class Context {
    * @param key any evaluation key
    */
   void MultKey(Ct &res, const Ct &a, const Evk &key,
-               int permute_amount = 0) const;
+               int permute_amount = 0, bool add_identity = false) const;
 
   void MultKeyBatch(std::vector<Ct *> &res,
                     const std::vector<const Ct *> &cts,
@@ -479,7 +510,8 @@ class Context {
                         int permute_amount = 0, bool accumulate = false,
                         const word *identity_ax = nullptr) const;
   void MultKeyNoModDown(Ct &accum, const Ct &a, const Evk &key,
-                        int permute_amount = 0) const;
+                        int permute_amount = 0,
+                        bool add_identity = false) const;
   void MultKeyNoModDownBatch(std::vector<Ct> &accum,
                              const std::vector<const Ct *> &cts,
                              const Evk &key, int permute_amount = 0) const;

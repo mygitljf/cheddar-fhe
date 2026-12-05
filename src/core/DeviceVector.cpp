@@ -1,10 +1,107 @@
 #include "core/DeviceVector.h"
 
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 
 #include "common/Assert.h"
+#include "common/StreamContext.h"
 
 namespace cheddar {
+
+namespace {
+
+thread_local cudaStream_t g_active_stream = cudaStreamLegacy;
+thread_local bool g_graph_capturing = false;
+
+class GraphAsyncMemoryResource final : public rmm::mr::device_memory_resource {
+ public:
+  bool supports_streams() const noexcept override { return true; }
+  bool supports_get_mem_info() const noexcept override { return false; }
+
+ private:
+  void *do_allocate(std::size_t bytes, rmm::cuda_stream_view stream) override {
+    if (bytes == 0) return nullptr;
+    void *ptr = nullptr;
+    const cudaStream_t target =
+        stream.value() == cudaStreamLegacy ? ActiveStream() : stream.value();
+    const cudaError_t err = cudaMallocAsync(&ptr, bytes, target);
+    if (err != cudaSuccess) {
+      throw rmm::bad_alloc(std::string("GraphAsyncMemoryResource::do_allocate: ") +
+                           cudaGetErrorString(err));
+    }
+    return ptr;
+  }
+
+  void do_deallocate(void *p, std::size_t bytes,
+                     rmm::cuda_stream_view stream) override {
+    if (p == nullptr || bytes == 0) return;
+    const cudaStream_t target =
+        stream.value() == cudaStreamLegacy ? ActiveStream() : stream.value();
+    (void)cudaFreeAsync(p, target);
+  }
+
+  bool do_is_equal(const rmm::mr::device_memory_resource &other) const
+      noexcept override {
+    return this == &other;
+  }
+
+  std::pair<std::size_t, std::size_t> do_get_mem_info(
+      rmm::cuda_stream_view) const override {
+    return {0, 0};
+  }
+};
+
+bool ParseToggle(const char *specific, const char *fallback, bool default_on) {
+  if (specific != nullptr && specific[0] != '\0') {
+    return std::strcmp(specific, "0") != 0;
+  }
+  if (fallback != nullptr && fallback[0] != '\0') {
+    return std::strcmp(fallback, "0") != 0;
+  }
+  return default_on;
+}
+
+}  // namespace
+
+cudaStream_t ActiveStream() { return g_active_stream; }
+
+bool IsGraphCapturing() { return g_graph_capturing; }
+
+void SetGraphCaptureState(cudaStream_t stream, bool capturing) {
+  g_active_stream = stream;
+  g_graph_capturing = capturing;
+}
+
+rmm::mr::device_memory_resource *GetGraphAsyncMemoryResource() {
+  static GraphAsyncMemoryResource resource;
+  return &resource;
+}
+
+ScopedGraphCapture::ScopedGraphCapture(cudaStream_t capture_stream)
+    : prev_stream_(g_active_stream),
+      prev_capturing_(g_graph_capturing),
+      prev_mr_(rmm::mr::get_current_device_resource()) {
+  rmm::mr::set_current_device_resource(GetGraphAsyncMemoryResource());
+  g_active_stream = capture_stream;
+  g_graph_capturing = true;
+}
+
+ScopedGraphCapture::~ScopedGraphCapture() {
+  g_active_stream = prev_stream_;
+  g_graph_capturing = prev_capturing_;
+  rmm::mr::set_current_device_resource(prev_mr_);
+}
+
+bool R1CudaGraphBootEnabled() {
+  return ParseToggle(std::getenv("PRISMMOE_R1_CUDA_GRAPH_BOOT"),
+                     std::getenv("PRISMMOE_R1_CUDA_GRAPH"), false);
+}
+
+bool R1CudaGraphPolyEnabled() {
+  return ParseToggle(std::getenv("PRISMMOE_R1_CUDA_GRAPH_POLY"),
+                     std::getenv("PRISMMOE_R1_CUDA_GRAPH"), false);
+}
 
 template <typename word>
 DvView<word>::DvView(word *data, int size, int aux_size /*= 0*/)
@@ -66,11 +163,13 @@ DvConstView<word>::DvConstView(const DvView<word> &view)
 template <typename word>
 DeviceVector<word>::DeviceVector(int size /*= 0*/,
                                  cudaStream_t stream /*= cudaStreamLegacy*/)
-    : Base(size, stream) {}
+    : Base(size, ResolveStream(stream)) {}
 
 template <typename word>
 void DeviceVector<word>::resize(int size) {
-  this->resize(size, this->stream());
+  const cudaStream_t target =
+      IsGraphCapturing() ? ActiveStream() : this->stream().value();
+  this->resize(size, target);
 }
 
 template <typename word>
@@ -81,8 +180,9 @@ void DeviceVector<word>::ZeroExtend(int size) {
   if (size == 0) return;
   auto old_size = this->size();
   resize(old_size + size);
-  cudaMemsetAsync(this->data() + old_size, 0, size * sizeof(word),
-                  this->stream());
+  const cudaStream_t target =
+      IsGraphCapturing() ? ActiveStream() : this->stream().value();
+  cudaMemsetAsync(this->data() + old_size, 0, size * sizeof(word), target);
 }
 
 template <typename word>
@@ -116,12 +216,18 @@ void CopyDeviceToHost(HostVector<word> &dst, const DeviceVector<word> &src) {
 template <typename word>
 void CopyDeviceToDevice(DeviceVector<word> &dst,
                         const DeviceVector<word> &src) {
-  dst.resize(src.size());
-  CheckTrue(dst.stream() == src.stream(),
-            "CopyDeviceToDevice: Copying between different streams...");
+  if (dst.size() != src.size()) {
+    dst.resize(src.size());
+  }
   if (src.data() == dst.data()) return;
+  const cudaStream_t stream =
+      IsGraphCapturing() ? ActiveStream() : dst.stream().value();
+  if (!IsGraphCapturing()) {
+    CheckTrue(dst.stream() == src.stream(),
+              "CopyDeviceToDevice: Copying between different streams...");
+  }
   cudaMemcpyAsync(dst.data(), src.data(), src.size() * sizeof(word),
-                  cudaMemcpyDeviceToDevice, dst.stream());
+                  cudaMemcpyDeviceToDevice, stream);
 }
 
 // Explicit instantiation of the template classes

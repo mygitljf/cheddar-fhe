@@ -4,6 +4,7 @@
 #include <complex>
 #include <vector>
 
+#include "common/StreamContext.h"
 #include "core/Container.h"
 #include "core/NTT.h"
 #include "core/Parameter.h"
@@ -79,6 +80,10 @@ class Encoder {
    */
   void EncodeConstant(Constant<word> &constant, int level, double scale,
                       double number, int num_aux = 0) const;
+
+  // Encode a real constant directly into a host value struct (zero GPU alloc / H2D).
+  void EncodeConstantHost(InlineConst<word> &out, int level, double scale,
+                          double number, int num_aux = 0) const;
 
   /**
    * @brief Get the twiddle factor for a given index, which is used for special

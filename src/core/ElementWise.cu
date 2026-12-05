@@ -6,6 +6,7 @@
 #include "common/SeededKey.cuh"
 #include "common/PrimeUtils.h"
 #include "common/PtrList.h"
+#include "common/StreamContext.h"
 #include "core/ElementWise.h"
 
 namespace {
@@ -770,37 +771,32 @@ __global__ void Sum(OutputPtrList<word, num_poly> dst, const word *primes,
   static_assert((std::is_same_v<PtrLists, InputPtrList<word, num_poly>> && ...),
                 "Sum must have InputPtrList as the last source");
 
-  int log_degree = cm_log_degree();
-  int i = blockIdx.x * blockDim.x + threadIdx.x;
-  int prime_index = (i >> log_degree);
+  constexpr int width = elem_width<word>;
+  using Vec = Coefficients<word, width>;
+  const int log_degree = cm_log_degree();
+  const int i = (blockIdx.x * blockDim.x + threadIdx.x) * width;
+  const int prime_index = (i >> log_degree);
   const word prime = basic::StreamingLoadConst(primes + prime_index);
+  const bool aux_part = (prime_index >= num_q_primes);
 
-  word result[num_poly] = {0};
-  bool aux_part = (prime_index >= num_q_primes);
-
-  // We can use this lambda fold expression to expand the variadic template for
-  // any function
-  // int k = 0;
+  Vec result[num_poly]{};
   (
       [&] {
-        int src_index = i;
-        if (aux_part) {
-          src_index += srcs.extra_;
-        }
+        const int src_index = aux_part ? (i + srcs.extra_) : i;
 #pragma unroll
         for (int j = 0; j < num_poly; j++) {
-          const word src_value =
-              basic::StreamingLoad(srcs.ptrs_[j] + src_index);
-          result[j] = basic::Add(result[j], src_value, prime);
+          const Vec src_value = Vec::Load(srcs.ptrs_[j] + src_index);
+#pragma unroll
+          for (int l = 0; l < width; ++l) {
+            result[j].lane[l] = basic::Add(result[j].lane[l], src_value.lane[l], prime);
+          }
         }
-        // ++k;
       }(),
       ...);
 
-  // Store the result
 #pragma unroll
   for (int j = 0; j < num_poly; j++) {
-    dst.ptrs_[j][i] = result[j];
+    result[j].Store(dst.ptrs_[j] + i);
   }
 }
 
@@ -809,22 +805,26 @@ template <typename word, int num_poly>
 __global__ void Sub(OutputPtrList<word, num_poly> dst, const word *primes,
                     int num_q_primes, const InputPtrList<word, num_poly> src1,
                     const InputPtrList<word, num_poly> src2) {
-  int log_degree = cm_log_degree();
-  int i = blockIdx.x * blockDim.x + threadIdx.x;
-  int prime_index = (i >> log_degree);
+  constexpr int width = elem_width<word>;
+  using Vec = Coefficients<word, width>;
+  const int log_degree = cm_log_degree();
+  const int i = (blockIdx.x * blockDim.x + threadIdx.x) * width;
+  const int prime_index = (i >> log_degree);
   const word prime = basic::StreamingLoadConst(primes + prime_index);
-  int src1_index = i;
-  int src2_index = i;
-  if (prime_index >= num_q_primes) {
-    src1_index += src1.extra_;
-    src2_index += src2.extra_;
-  }
+  const bool aux_part = (prime_index >= num_q_primes);
+  const int src1_index = aux_part ? (i + src1.extra_) : i;
+  const int src2_index = aux_part ? (i + src2.extra_) : i;
 
 #pragma unroll
   for (int j = 0; j < num_poly; j++) {
-    const word src1_value = basic::StreamingLoad(src1.ptrs_[j] + src1_index);
-    const word src2_value = basic::StreamingLoad(src2.ptrs_[j] + src2_index);
-    dst.ptrs_[j][i] = basic::Sub(src1_value, src2_value, prime);
+    const Vec v1 = Vec::Load(src1.ptrs_[j] + src1_index);
+    const Vec v2 = Vec::Load(src2.ptrs_[j] + src2_index);
+    Vec out;
+#pragma unroll
+    for (int l = 0; l < width; ++l) {
+      out.lane[l] = basic::Sub(v1.lane[l], v2.lane[l], prime);
+    }
+    out.Store(dst.ptrs_[j] + i);
   }
 }
 
@@ -832,19 +832,23 @@ __global__ void Sub(OutputPtrList<word, num_poly> dst, const word *primes,
 template <typename word, int num_poly>
 __global__ void Neg(OutputPtrList<word, num_poly> dst, const word *primes,
                     int num_q_primes, const InputPtrList<word, num_poly> src) {
-  int log_degree = cm_log_degree();
-  int i = blockIdx.x * blockDim.x + threadIdx.x;
-  int prime_index = (i >> log_degree);
+  constexpr int width = elem_width<word>;
+  using Vec = Coefficients<word, width>;
+  const int log_degree = cm_log_degree();
+  const int i = (blockIdx.x * blockDim.x + threadIdx.x) * width;
+  const int prime_index = (i >> log_degree);
   const word prime = basic::StreamingLoadConst(primes + prime_index);
-  int src_index = i;
-  if (prime_index >= num_q_primes) {
-    src_index += src.extra_;
-  }
+  const int src_index = (prime_index >= num_q_primes) ? (i + src.extra_) : i;
 
 #pragma unroll
   for (int j = 0; j < num_poly; j++) {
-    const word src_value = basic::StreamingLoad(src.ptrs_[j] + src_index);
-    dst.ptrs_[j][i] = basic::Negate(src_value, prime);
+    const Vec v = Vec::Load(src.ptrs_[j] + src_index);
+    Vec out;
+#pragma unroll
+    for (int l = 0; l < width; ++l) {
+      out.lane[l] = basic::Negate(v.lane[l], prime);
+    }
+    out.Store(dst.ptrs_[j] + i);
   }
 }
 
@@ -881,29 +885,33 @@ __global__ void Mult(OutputPtrList<word, num_poly> dst, const word *primes,
   }
 }
 
-// dst = src - const_src;
+// dst = src + const_src;
 template <typename word, int num_poly>
 __global__ void AddConst(OutputPtrList<word, num_poly> dst, const word *primes,
                          int num_q_primes,
                          const InputPtrList<word, num_poly> src,
                          const InputPtrList<word, 1> const_src) {
-  int log_degree = cm_log_degree();
-  int i = blockIdx.x * blockDim.x + threadIdx.x;
-  int prime_index = (i >> log_degree);
+  constexpr int width = elem_width<word>;
+  using Vec = Coefficients<word, width>;
+  const int log_degree = cm_log_degree();
+  const int i = (blockIdx.x * blockDim.x + threadIdx.x) * width;
+  const int prime_index = (i >> log_degree);
   const word prime = basic::StreamingLoadConst(primes + prime_index);
-  int src_index = i;
-  int const_src_index = prime_index;
-  if (prime_index >= num_q_primes) {
-    src_index += src.extra_;
-    const_src_index += const_src.extra_;
-  }
+  const bool aux_part = (prime_index >= num_q_primes);
+  const int src_index = aux_part ? (i + src.extra_) : i;
+  const int const_src_index = aux_part ? (prime_index + const_src.extra_) : prime_index;
   const word const_src_value =
       basic::StreamingLoadConst(const_src.ptrs_[0] + const_src_index);
 
 #pragma unroll
   for (int j = 0; j < num_poly; j++) {
-    const word src_value = basic::StreamingLoad(src.ptrs_[j] + src_index);
-    dst.ptrs_[j][i] = basic::Add(src_value, const_src_value, prime);
+    const Vec v = Vec::Load(src.ptrs_[j] + src_index);
+    Vec out;
+#pragma unroll
+    for (int l = 0; l < width; ++l) {
+      out.lane[l] = basic::Add(v.lane[l], const_src_value, prime);
+    }
+    out.Store(dst.ptrs_[j] + i);
   }
 }
 
@@ -913,23 +921,27 @@ __global__ void SubConst(OutputPtrList<word, num_poly> dst, const word *primes,
                          int num_q_primes,
                          const InputPtrList<word, num_poly> src,
                          const InputPtrList<word, 1> const_src) {
-  int log_degree = cm_log_degree();
-  int i = blockIdx.x * blockDim.x + threadIdx.x;
-  int prime_index = (i >> log_degree);
+  constexpr int width = elem_width<word>;
+  using Vec = Coefficients<word, width>;
+  const int log_degree = cm_log_degree();
+  const int i = (blockIdx.x * blockDim.x + threadIdx.x) * width;
+  const int prime_index = (i >> log_degree);
   const word prime = basic::StreamingLoadConst(primes + prime_index);
-  int src_index = i;
-  int const_src_index = prime_index;
-  if (prime_index >= num_q_primes) {
-    src_index += src.extra_;
-    const_src_index += const_src.extra_;
-  }
+  const bool aux_part = (prime_index >= num_q_primes);
+  const int src_index = aux_part ? (i + src.extra_) : i;
+  const int const_src_index = aux_part ? (prime_index + const_src.extra_) : prime_index;
   const word const_src_value =
       basic::StreamingLoadConst(const_src.ptrs_[0] + const_src_index);
 
 #pragma unroll
   for (int j = 0; j < num_poly; j++) {
-    const word src_value = basic::StreamingLoad(src.ptrs_[j] + src_index);
-    dst.ptrs_[j][i] = basic::Sub(src_value, const_src_value, prime);
+    const Vec v = Vec::Load(src.ptrs_[j] + src_index);
+    Vec out;
+#pragma unroll
+    for (int l = 0; l < width; ++l) {
+      out.lane[l] = basic::Sub(v.lane[l], const_src_value, prime);
+    }
+    out.Store(dst.ptrs_[j] + i);
   }
 }
 
@@ -939,31 +951,36 @@ __global__ void SubOppositeConst(OutputPtrList<word, num_poly> dst,
                                  const word *primes, int num_q_primes,
                                  const InputPtrList<word, num_poly> src,
                                  const InputPtrList<word, 1> const_src) {
-  int log_degree = cm_log_degree();
-  int i = blockIdx.x * blockDim.x + threadIdx.x;
-  int prime_index = (i >> log_degree);
+  constexpr int width = elem_width<word>;
+  using Vec = Coefficients<word, width>;
+  const int log_degree = cm_log_degree();
+  const int i = (blockIdx.x * blockDim.x + threadIdx.x) * width;
+  const int prime_index = (i >> log_degree);
   const word prime = basic::StreamingLoadConst(primes + prime_index);
-  int src_index = i;
-  int const_src_index = prime_index;
-  if (prime_index >= num_q_primes) {
-    src_index += src.extra_;
-    const_src_index += const_src.extra_;
-  }
+  const bool aux_part = (prime_index >= num_q_primes);
+  const int src_index = aux_part ? (i + src.extra_) : i;
+  const int const_src_index = aux_part ? (prime_index + const_src.extra_) : prime_index;
   const word const_src_value =
       basic::StreamingLoadConst(const_src.ptrs_[0] + const_src_index);
 
 #pragma unroll
   for (int j = 0; j < num_poly; j++) {
-    const word src_value = basic::StreamingLoad(src.ptrs_[j] + src_index);
-    dst.ptrs_[j][i] = basic::Sub(const_src_value, src_value, prime);
+    const Vec v = Vec::Load(src.ptrs_[j] + src_index);
+    Vec out;
+#pragma unroll
+    for (int l = 0; l < width; ++l) {
+      out.lane[l] = basic::Sub(const_src_value, v.lane[l], prime);
+    }
+    out.Store(dst.ptrs_[j] + i);
   }
 }
 
-// CAccum/PAccum version without src0
-// PtrLists: CPAcuumInputPtrList
+// CAccum/PAccum version without src0 (optional fused c0 scalar add into dst[0])
+// PtrLists: CPAccumInputPtrList
 template <typename word, int num_poly, bool const_accum, typename... PtrLists>
 __global__ void CPAccum(OutputPtrList<word, num_poly> dst, const word *primes,
                         const make_signed_t<word> *inv_primes, int num_q_primes,
+                        const word *c0_ptr, int c0_extra,
                         const PtrLists... srcs) {
   static_assert(sizeof...(PtrLists) > 0,
                 "CPAccum must have at least one source");
@@ -972,72 +989,77 @@ __global__ void CPAccum(OutputPtrList<word, num_poly> dst, const word *primes,
       "CPAccum must have CPAccumInputPtrList as the last source");
 
   using signed_word = make_signed_t<word>;
-  int log_degree = cm_log_degree();
-  int i = blockIdx.x * blockDim.x + threadIdx.x;
-  int prime_index = (i >> log_degree);
+  constexpr int width = elem_width<word>;
+  using Vec = Coefficients<word, width>;
+  const int log_degree = cm_log_degree();
+  const int i = (blockIdx.x * blockDim.x + threadIdx.x) * width;
+  const int prime_index = (i >> log_degree);
   const word prime = basic::StreamingLoadConst(primes + prime_index);
   const signed_word inv_prime =
       basic::StreamingLoadConst(inv_primes + prime_index);
+  const bool aux_part = (prime_index >= num_q_primes);
 
-  word result[num_poly] = {0};
-  bool aux_part = (prime_index >= num_q_primes);
+  Vec result[num_poly]{};
+  if (c0_ptr != nullptr) {
+    const int c0_idx = aux_part ? (prime_index + c0_extra) : prime_index;
+    const word c0 = basic::StreamingLoadConst(c0_ptr + c0_idx);
+#pragma unroll
+    for (int l = 0; l < width; ++l) result[0].lane[l] = c0;
+  }
 
-  // We can use this lambda fold expression to expand the variadic template
-  // for any function
   (
       [&] {
-        int src_index = i;
-        int common_index;
-        // CAccum vs. PAccum
+        const int src_index = aux_part ? (i + srcs.extra_) : i;
         if constexpr (const_accum) {
-          common_index = prime_index;
-        } else {
-          common_index = i;
-        }
-        if (aux_part) {
-          src_index += srcs.extra_;
-          common_index += srcs.common_extra_;
-        }
-        word common_temp = 0;
-        // CAccum vs. PAccum
-        if constexpr (const_accum) {
-          common_temp =
+          const int common_index = aux_part ? (prime_index + srcs.common_extra_) : prime_index;
+          const word common_temp =
               basic::StreamingLoadConst(srcs.common_ptr_ + common_index);
+#pragma unroll
+          for (int j = 0; j < num_poly; j++) {
+            const Vec sv = Vec::Load(srcs.ptrs_[j] + src_index);
+#pragma unroll
+            for (int l = 0; l < width; ++l) {
+              const word mult =
+                  basic::MultMontgomery(common_temp, sv.lane[l], prime, inv_prime);
+              result[j].lane[l] = basic::Add(result[j].lane[l], mult, prime);
+            }
+          }
         } else {
+          int common_index = aux_part ? (i + srcs.common_extra_) : i;
           const word *common_ptr = srcs.common_ptr_;
           if (srcs.orig_ptr_ != nullptr &&
               prime_index >= srcs.orig_start_ && prime_index < srcs.orig_end_) {
             common_ptr = srcs.orig_ptr_;
             common_index = i;
           }
-          common_temp = basic::StreamingLoad(common_ptr + common_index);
-        }
-
+          const Vec cv = Vec::Load(common_ptr + common_index);
 #pragma unroll
-        for (int j = 0; j < num_poly; j++) {
-          const word src_value =
-              basic::StreamingLoad(srcs.ptrs_[j] + src_index);
-          word mult =
-              basic::MultMontgomery(common_temp, src_value, prime, inv_prime);
-          result[j] = basic::Add(result[j], mult, prime);
+          for (int j = 0; j < num_poly; j++) {
+            const Vec sv = Vec::Load(srcs.ptrs_[j] + src_index);
+#pragma unroll
+            for (int l = 0; l < width; ++l) {
+              const word mult =
+                  basic::MultMontgomery(cv.lane[l], sv.lane[l], prime, inv_prime);
+              result[j].lane[l] = basic::Add(result[j].lane[l], mult, prime);
+            }
+          }
         }
       }(),
       ...);
 
-// Store the result
 #pragma unroll
   for (int j = 0; j < num_poly; j++) {
-    dst.ptrs_[j][i] = result[j];
+    result[j].Store(dst.ptrs_[j] + i);
   }
 }
 
-// CAccum/PAccum version with src0
+// CAccum/PAccum version with src0 (optional fused c0 scalar add into dst[0])
 // PtrLists: CPAccumInputPtrList
 template <typename word, int num_poly, bool const_accum, typename... PtrLists>
 __global__ void CPAccumAdd(OutputPtrList<word, num_poly> dst,
                            const word *primes,
                            const make_signed_t<word> *inv_primes,
-                           int num_q_primes,
+                           int num_q_primes, const word *c0_ptr, int c0_extra,
                            const InputPtrList<word, num_poly> src0,
                            const PtrLists... srcs) {
   static_assert(sizeof...(PtrLists) > 0,
@@ -1047,72 +1069,74 @@ __global__ void CPAccumAdd(OutputPtrList<word, num_poly> dst,
       "CPAccumAdd must have CPAccumInputPtrList as the last source");
 
   using signed_word = make_signed_t<word>;
-  int log_degree = cm_log_degree();
-  int i = blockIdx.x * blockDim.x + threadIdx.x;
-  int prime_index = (i >> log_degree);
+  constexpr int width = elem_width<word>;
+  using Vec = Coefficients<word, width>;
+  const int log_degree = cm_log_degree();
+  const int i = (blockIdx.x * blockDim.x + threadIdx.x) * width;
+  const int prime_index = (i >> log_degree);
   const word prime = basic::StreamingLoadConst(primes + prime_index);
   const signed_word inv_prime =
       basic::StreamingLoadConst(inv_primes + prime_index);
+  const bool aux_part = (prime_index >= num_q_primes);
 
-  word result[num_poly] = {0};
-  bool aux_part = (prime_index >= num_q_primes);
-
-  // Only this part is different from the upper version
-  int src0_index = i;
-  if (aux_part) {
-    src0_index += src0.extra_;
-  }
+  Vec result[num_poly];
+  const int src0_index = aux_part ? (i + src0.extra_) : i;
 #pragma unroll
   for (int j = 0; j < num_poly; j++) {
-    result[j] = basic::StreamingLoad(src0.ptrs_[j] + src0_index);
+    result[j] = Vec::Load(src0.ptrs_[j] + src0_index);
+  }
+  if (c0_ptr != nullptr) {
+    const int c0_idx = aux_part ? (prime_index + c0_extra) : prime_index;
+    const word c0 = basic::StreamingLoadConst(c0_ptr + c0_idx);
+#pragma unroll
+    for (int l = 0; l < width; ++l) {
+      result[0].lane[l] = basic::Add(result[0].lane[l], c0, prime);
+    }
   }
 
-  // We can use this lambda fold expression to expand the variadic template
-  // for any function
   (
       [&] {
-        int src_index = i;
-        int common_index;
-        // CAccum vs. PAccum
+        const int src_index = aux_part ? (i + srcs.extra_) : i;
         if constexpr (const_accum) {
-          common_index = prime_index;
-        } else {
-          common_index = i;
-        }
-        if (aux_part) {
-          src_index += srcs.extra_;
-          common_index += srcs.common_extra_;
-        }
-        word common_temp = 0;
-        // CAccum vs. PAccum
-        if constexpr (const_accum) {
-          common_temp =
+          const int common_index = aux_part ? (prime_index + srcs.common_extra_) : prime_index;
+          const word common_temp =
               basic::StreamingLoadConst(srcs.common_ptr_ + common_index);
+#pragma unroll
+          for (int j = 0; j < num_poly; j++) {
+            const Vec sv = Vec::Load(srcs.ptrs_[j] + src_index);
+#pragma unroll
+            for (int l = 0; l < width; ++l) {
+              const word mult =
+                  basic::MultMontgomery(common_temp, sv.lane[l], prime, inv_prime);
+              result[j].lane[l] = basic::Add(result[j].lane[l], mult, prime);
+            }
+          }
         } else {
+          int common_index = aux_part ? (i + srcs.common_extra_) : i;
           const word *common_ptr = srcs.common_ptr_;
           if (srcs.orig_ptr_ != nullptr &&
               prime_index >= srcs.orig_start_ && prime_index < srcs.orig_end_) {
             common_ptr = srcs.orig_ptr_;
             common_index = i;
           }
-          common_temp = basic::StreamingLoad(common_ptr + common_index);
-        }
-
+          const Vec cv = Vec::Load(common_ptr + common_index);
 #pragma unroll
-        for (int j = 0; j < num_poly; j++) {
-          const word src_value =
-              basic::StreamingLoad(srcs.ptrs_[j] + src_index);
-          word mult =
-              basic::MultMontgomery(common_temp, src_value, prime, inv_prime);
-          result[j] = basic::Add(result[j], mult, prime);
+          for (int j = 0; j < num_poly; j++) {
+            const Vec sv = Vec::Load(srcs.ptrs_[j] + src_index);
+#pragma unroll
+            for (int l = 0; l < width; ++l) {
+              const word mult =
+                  basic::MultMontgomery(cv.lane[l], sv.lane[l], prime, inv_prime);
+              result[j].lane[l] = basic::Add(result[j].lane[l], mult, prime);
+            }
+          }
         }
       }(),
       ...);
 
-// Store the result
 #pragma unroll
   for (int j = 0; j < num_poly; j++) {
-    dst.ptrs_[j][i] = result[j];
+    result[j].Store(dst.ptrs_[j] + i);
   }
 }
 
@@ -1309,7 +1333,8 @@ __global__ void Tensor(OutputPtrList<word, 3> dst, const word *primes,
                        const make_signed_t<word> *inv_primes, int num_q_primes,
                        const InputPtrList<word, 2> src1,
                        const InputPtrList<word, 2> src2) {
-  TensorProduct<1>(dst, primes, inv_primes, num_q_primes, src1, src2);
+  TensorProduct<elem_width<word>>(dst, primes, inv_primes, num_q_primes, src1,
+                                  src2);
 }
 
 template <typename word>
@@ -1326,75 +1351,138 @@ __global__ void TensorBatch(const __grid_constant__ TensorBatchPointers<word> pt
   TensorProduct<elem_width<word>>(ptrs.dst[b], primes, inv_primes, num_q, ptrs.lhs[b], ptrs.rhs[b]);
 }
 
-// (dst_bx, dst_ax, dst_rx) = a * (x * y) + b.  The operands are represented
-// as (b, a) pairs and all values are loaded before writing, allowing dst to
-// alias either input.  Q includes terminal primes in PrismMoE, so this kernel
-// intentionally iterates over every Q limb and only excludes auxiliary limbs
-// at the host entry point.
-template <typename word>
-__global__ void TensorConstAdd(OutputPtrList<word, 3> dst, const word *primes,
-                               const make_signed_t<word> *inv_primes,
-                               InputPtrList<word, 2> x,
-                               InputPtrList<word, 2> y, const word *a,
-                               const word *b) {
+// Unified vectorized device helper for (a * x * y + b) and (a * x * y + b * z)
+// and (x * y + b * z) with optional a, b, z. All operands loaded before storing
+// so dst may safely alias x, y, or z.
+template <typename word, bool kHasA, bool kHasB, bool kHasZ>
+__device__ __forceinline__ void TensorAffineImpl(
+    OutputPtrList<word, 3> dst, const word *primes,
+    const make_signed_t<word> *inv_primes, InputPtrList<word, 2> x,
+    InputPtrList<word, 2> y, InputPtrList<word, 2> z, const word *a,
+    const word *b) {
   using signed_word = make_signed_t<word>;
-  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  constexpr int width = elem_width<word>;
+  using Vec = Coefficients<word, width>;
+  const int i = (blockIdx.x * blockDim.x + threadIdx.x) * width;
   const int limb = i >> cm_log_degree();
   const word prime = basic::StreamingLoadConst(primes + limb);
   const signed_word inv_prime =
       basic::StreamingLoadConst(inv_primes + limb);
-  const word factor = basic::StreamingLoadConst(a + limb);
-  const word addend = basic::StreamingLoadConst(b + limb);
+  const word factor = kHasA ? basic::StreamingLoadConst(a + limb) : word{0};
+  const word addend = kHasB ? basic::StreamingLoadConst(b + limb) : word{0};
 
-  const word xb = basic::StreamingLoad(x.ptrs_[0] + i);
-  const word xa = basic::StreamingLoad(x.ptrs_[1] + i);
-  const signed_word yb = basic::StreamingLoad(y.ptrs_[0] + i);
-  const signed_word ya = basic::StreamingLoad(y.ptrs_[1] + i);
-  const signed_word b1 = basic::Add(
-      word{0}, basic::MultMontgomery(factor, xb, prime, inv_prime), prime);
-  const signed_word a1 = basic::Add(
-      word{0}, basic::MultMontgomery(factor, xa, prime, inv_prime), prime);
-  const signed_word b1_plus_a1 = (b1 - prime) + a1;
-  const signed_word yb_plus_ya = (yb - prime) + ya;
-  auto wide = basic::detail::__mult_wide<signed_word>(b1_plus_a1,
-                                                       yb_plus_ya);
-  word ax = basic::ReduceMontgomery(wide, prime, inv_prime);
-  const word bx = basic::MultMontgomery<word>(b1, yb, prime, inv_prime);
-  const word rx = basic::MultMontgomery<word>(a1, ya, prime, inv_prime);
-  ax = basic::Sub(ax, bx, prime);
-  ax = basic::Sub(ax, rx, prime);
-  dst.ptrs_[0][i] = basic::Add(bx, addend, prime);
-  dst.ptrs_[1][i] = ax;
-  dst.ptrs_[2][i] = rx;
+  const Vec xb = Vec::Load(x.ptrs_[0] + i);
+  const Vec xa = Vec::Load(x.ptrs_[1] + i);
+  const Vec yb = Vec::Load(y.ptrs_[0] + i);
+  const Vec ya = Vec::Load(y.ptrs_[1] + i);
+  Vec zb{}, za{};
+  if constexpr (kHasZ && kHasB) {
+    zb = Vec::Load(z.ptrs_[0] + i);
+    za = Vec::Load(z.ptrs_[1] + i);
+  }
+
+  Vec rb, ra, rr;
+#pragma unroll
+  for (int l = 0; l < width; ++l) {
+    const word b1_u = kHasA
+                          ? basic::MultMontgomery(factor, xb.lane[l], prime, inv_prime)
+                          : xb.lane[l];
+    const word a1_u = kHasA
+                          ? basic::MultMontgomery(factor, xa.lane[l], prime, inv_prime)
+                          : xa.lane[l];
+    const signed_word b1 = static_cast<signed_word>(b1_u);
+    const signed_word a1 = static_cast<signed_word>(a1_u);
+    const signed_word ybl = static_cast<signed_word>(yb.lane[l]);
+    const signed_word yal = static_cast<signed_word>(ya.lane[l]);
+    const signed_word b1_plus_a1 = (b1 - static_cast<signed_word>(prime)) + a1;
+    const signed_word yb_plus_ya = (ybl - static_cast<signed_word>(prime)) + yal;
+    auto wide = basic::detail::__mult_wide<signed_word>(b1_plus_a1, yb_plus_ya);
+    word ax = basic::ReduceMontgomery(wide, prime, inv_prime);
+    word bx = basic::MultMontgomery<word>(b1_u, yb.lane[l], prime, inv_prime);
+    const word rx = basic::MultMontgomery<word>(a1_u, ya.lane[l], prime, inv_prime);
+    ax = basic::Sub(ax, bx, prime);
+    ax = basic::Sub(ax, rx, prime);
+    if constexpr (kHasB) {
+      if constexpr (kHasZ) {
+        bx = basic::Add(bx, basic::MultMontgomery(addend, zb.lane[l], prime, inv_prime), prime);
+        ax = basic::Add(ax, basic::MultMontgomery(addend, za.lane[l], prime, inv_prime), prime);
+      } else {
+        bx = basic::Add(bx, addend, prime);
+      }
+    }
+    rb.lane[l] = bx;
+    ra.lane[l] = ax;
+    rr.lane[l] = rx;
+  }
+  rb.Store(dst.ptrs_[0] + i);
+  ra.Store(dst.ptrs_[1] + i);
+  rr.Store(dst.ptrs_[2] + i);
 }
 
-// dst = src_1 - src_2;
-template <typename word /*, int num_poly = 2*/>
+template <typename word, bool kHasA, bool kHasB, bool kHasZ>
+__global__ void TensorAffineKernel(OutputPtrList<word, 3> dst,
+                                   const word *primes,
+                                   const make_signed_t<word> *inv_primes,
+                                   InputPtrList<word, 2> x,
+                                   InputPtrList<word, 2> y,
+                                   InputPtrList<word, 2> z, const word *a,
+                                   const word *b) {
+  TensorAffineImpl<word, kHasA, kHasB, kHasZ>(dst, primes, inv_primes, x, y, z,
+                                              a, b);
+}
+
+template <typename word>
+struct TensorAffineBatchParams {
+  OutputPtrList<word, 3> dst[16];
+  InputPtrList<word, 2> x[16];
+  InputPtrList<word, 2> y[16];
+  InputPtrList<word, 2> z[16];
+};
+static_assert(sizeof(TensorAffineBatchParams<uint32_t>) < 3500,
+              "TensorAffineBatchParams too large");
+static_assert(sizeof(TensorAffineBatchParams<uint64_t>) < 3500,
+              "TensorAffineBatchParams too large");
+
+template <typename word, bool kHasA, bool kHasB, bool kHasZ>
+__global__ void TensorAffineBatchKernel(
+    const __grid_constant__ TensorAffineBatchParams<word> params,
+    const word *primes, const make_signed_t<word> *inv_primes, const word *a,
+    const word *b) {
+  const int lane = blockIdx.z;
+  TensorAffineImpl<word, kHasA, kHasB, kHasZ>(
+      params.dst[lane], primes, inv_primes, params.x[lane], params.y[lane],
+      params.z[lane], a, b);
+}
+
+template <typename word>
 __global__ void TensorSquare(OutputPtrList<word, 3> dst, const word *primes,
                              const make_signed_t<word> *inv_primes,
                              int num_q_primes,
                              const InputPtrList<word, 2> src1) {
   using signed_word = make_signed_t<word>;
-  int log_degree = cm_log_degree();
-  int i = blockIdx.x * blockDim.x + threadIdx.x;
-  int prime_index = (i >> log_degree);
+  constexpr int width = elem_width<word>;
+  using Vec = Coefficients<word, width>;
+  const int log_degree = cm_log_degree();
+  const int i = (blockIdx.x * blockDim.x + threadIdx.x) * width;
+  const int prime_index = (i >> log_degree);
   const word prime = basic::StreamingLoadConst(primes + prime_index);
   const signed_word inv_prime =
       basic::StreamingLoadConst(inv_primes + prime_index);
-  int src1_index = i;
-  if (prime_index >= num_q_primes) {
-    src1_index += src1.extra_;
+  const int src1_index = (prime_index >= num_q_primes) ? (i + src1.extra_) : i;
+
+  const Vec b1 = Vec::Load(src1.ptrs_[0] + src1_index);
+  const Vec a1 = Vec::Load(src1.ptrs_[1] + src1_index);
+  Vec rb, ra, rr;
+#pragma unroll
+  for (int l = 0; l < width; ++l) {
+    rb.lane[l] = basic::MultMontgomery<word>(b1.lane[l], b1.lane[l], prime, inv_prime);
+    const word b1a1 = basic::MultMontgomery<word>(b1.lane[l], a1.lane[l], prime, inv_prime);
+    ra.lane[l] = basic::Add<word>(b1a1, b1a1, prime);
+    rr.lane[l] = basic::MultMontgomery<word>(a1.lane[l], a1.lane[l], prime, inv_prime);
   }
-
-  // Load everything first
-  word b1 = basic::StreamingLoad(src1.ptrs_[0] + src1_index);
-  word a1 = basic::StreamingLoad(src1.ptrs_[1] + src1_index);
-
-  // bx, ax, rx
-  dst.ptrs_[0][i] = basic::MultMontgomery<word>(b1, b1, prime, inv_prime);
-  word b1_times_a1 = basic::MultMontgomery<word>(b1, a1, prime, inv_prime);
-  dst.ptrs_[1][i] = basic::Add<word>(b1_times_a1, b1_times_a1, prime);
-  dst.ptrs_[2][i] = basic::MultMontgomery<word>(a1, a1, prime, inv_prime);
+  rb.Store(dst.ptrs_[0] + i);
+  ra.Store(dst.ptrs_[1] + i);
+  rr.Store(dst.ptrs_[2] + i);
 }
 
 // Special kernels for bootstrapping
@@ -1445,6 +1533,58 @@ __global__ void ModUpToMax2(word *dst, const word *primes, const word q0,
   dst[i] = reduced;
 }
 
+template <typename word>
+__global__ void ModUpToMaxPair1(word *dst_bx, word *dst_ax, const word *primes,
+                                int num_bx_primes, int num_ax_primes,
+                                const word q0, const word *src_bx,
+                                const word *src_ax) {
+  const int log_degree = cm_log_degree();
+  const int degree = 1 << log_degree;
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  const int prime_index = (i >> log_degree);
+  const bool is_ax = (blockIdx.z != 0);
+  const int limit = is_ax ? num_ax_primes : num_bx_primes;
+  if (prime_index >= limit) return;
+  const int degree_idx = i & (degree - 1);
+  const word prime = basic::StreamingLoadConst(primes + prime_index);
+  const word *src = is_ax ? src_ax : src_bx;
+  word *dst = is_ax ? dst_ax : dst_bx;
+  dst[i] = basic::StreamingLoad(src + degree_idx) % prime;
+}
+
+template <typename word>
+__global__ void ModUpToMaxPair2(word *dst_bx, word *dst_ax, const word *primes,
+                                int num_bx_primes, int num_ax_primes,
+                                const word q0, const word q1,
+                                const word *src_bx, const word *src_ax) {
+  using signed_word = make_signed_t<word>;
+  using signed_d_word = make_signed_double_word_t<word>;
+  const int log_degree = cm_log_degree();
+  const int degree = 1 << log_degree;
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  const int prime_index = (i >> log_degree);
+  const bool is_ax = (blockIdx.z != 0);
+  const int limit = is_ax ? num_ax_primes : num_bx_primes;
+  if (prime_index >= limit) return;
+  const int degree_idx = i & (degree - 1);
+  const word prime = basic::StreamingLoadConst(primes + prime_index);
+  const word *src = is_ax ? src_ax : src_bx;
+  word *dst = is_ax ? dst_ax : dst_bx;
+
+  const signed_d_word q_prod = basic::detail::__mult_wide(q0, q1);
+  const signed_d_word half_q_prod = (q_prod >> 1);
+  const word src0 = basic::StreamingLoad(src + degree_idx);
+  const word src1 = basic::StreamingLoad(src + degree_idx + degree);
+  signed_d_word res = basic::detail::__mult_wide(src0, q1) +
+                      basic::detail::__mult_wide(src1, q0);
+  if (res >= q_prod) res -= q_prod;
+  if (res > half_q_prod) res -= q_prod;
+  auto reduced =
+      static_cast<signed_word>(res % static_cast<signed_d_word>(prime));
+  if (reduced < 0) reduced += prime;
+  dst[i] = reduced;
+}
+
 template <typename word, int num_poly>
 __global__ void MultImaginaryUnit(OutputPtrList<word, num_poly> dst,
                                   const word *primes,
@@ -1452,32 +1592,608 @@ __global__ void MultImaginaryUnit(OutputPtrList<word, num_poly> dst,
                                   int num_q_primes,
                                   const InputPtrList<word, num_poly> src,
                                   const InputPtrList<word, 1> i_unit) {
-  int log_degree = cm_log_degree();
-  int half_degree = 1 << (log_degree - 1);
-  int i = blockIdx.x * blockDim.x + threadIdx.x;
-  int prime_index = (i >> log_degree);
+  constexpr int width = elem_width<word>;
+  using Vec = Coefficients<word, width>;
+  const int log_degree = cm_log_degree();
+  const int half_degree = 1 << (log_degree - 1);
+  const int i = (blockIdx.x * blockDim.x + threadIdx.x) * width;
+  const int prime_index = (i >> log_degree);
   const word prime = basic::StreamingLoadConst(primes + prime_index);
-  const word inv_prime = basic::StreamingLoadConst(inv_primes + prime_index);
+  const make_signed_t<word> inv_prime =
+      basic::StreamingLoadConst(inv_primes + prime_index);
 
-  int src_index = i;
-  int i_unit_index = prime_index << log_degree;
-  if (prime_index >= num_q_primes) {
-    i_unit_index += i_unit.extra_;
-    src_index += src.extra_;
-  }
+  const bool aux_part = (prime_index >= num_q_primes);
+  const int src_index = aux_part ? (i + src.extra_) : i;
+  const int i_unit_index =
+      (prime_index << log_degree) + (aux_part ? i_unit.extra_ : 0);
 
   word psi_n_over_2 =
-      basic::StreamingLoadConst(i_unit.ptrs_[0] + (prime_index << log_degree));
-  if (i & half_degree) {  // if (degree_idx >= half_degree)
+      basic::StreamingLoadConst(i_unit.ptrs_[0] + i_unit_index);
+  if (i & half_degree) {
     psi_n_over_2 = prime - psi_n_over_2;
   }
 
 #pragma unroll
   for (int j = 0; j < num_poly; j++) {
-    word src_value = basic::StreamingLoad(src.ptrs_[j] + src_index);
-    dst.ptrs_[j][i] =
-        basic::MultMontgomery(src_value, psi_n_over_2, prime, inv_prime);
+    const Vec sv = Vec::Load(src.ptrs_[j] + src_index);
+    Vec out;
+#pragma unroll
+    for (int l = 0; l < width; ++l) {
+      out.lane[l] = basic::MultMontgomery(sv.lane[l], psi_n_over_2, prime, inv_prime);
+    }
+    out.Store(dst.ptrs_[j] + i);
   }
+}
+
+// Fused complex PairPack: dst = a + i * b (aliasing-safe, uint4 vectorized).
+template <typename word, int num_poly>
+__global__ void PairPackKernel(OutputPtrList<word, num_poly> dst,
+                               const word *primes,
+                               const make_signed_t<word> *inv_primes,
+                               int num_q_primes,
+                               const InputPtrList<word, num_poly> a,
+                               const InputPtrList<word, num_poly> b,
+                               const InputPtrList<word, 1> i_unit) {
+  constexpr int width = elem_width<word>;
+  using Vec = Coefficients<word, width>;
+  const int log_degree = cm_log_degree();
+  const int half_degree = 1 << (log_degree - 1);
+  const int i = (blockIdx.x * blockDim.x + threadIdx.x) * width;
+  const int prime_index = (i >> log_degree);
+  const word prime = basic::StreamingLoadConst(primes + prime_index);
+  const make_signed_t<word> inv_prime =
+      basic::StreamingLoadConst(inv_primes + prime_index);
+  const bool aux_part = (prime_index >= num_q_primes);
+  const int a_idx = aux_part ? (i + a.extra_) : i;
+  const int b_idx = aux_part ? (i + b.extra_) : i;
+  const int iu_idx =
+      (prime_index << log_degree) + (aux_part ? i_unit.extra_ : 0);
+
+  word psi = basic::StreamingLoadConst(i_unit.ptrs_[0] + iu_idx);
+  if (i & half_degree) psi = prime - psi;
+
+#pragma unroll
+  for (int j = 0; j < num_poly; ++j) {
+    const Vec av = Vec::Load(a.ptrs_[j] + a_idx);
+    const Vec bv = Vec::Load(b.ptrs_[j] + b_idx);
+    Vec out;
+#pragma unroll
+    for (int l = 0; l < width; ++l) {
+      const word ib = basic::MultMontgomery(bv.lane[l], psi, prime, inv_prime);
+      out.lane[l] = basic::Add(av.lane[l], ib, prime);
+    }
+    out.Store(dst.ptrs_[j] + i);
+  }
+}
+
+// Fused complex UnpackRI: re = z + cj, im = i * (cj - z) (aliasing-safe).
+template <typename word, int num_poly>
+__device__ __forceinline__ void UnpackRIImpl(
+    OutputPtrList<word, num_poly> dst_re, OutputPtrList<word, num_poly> dst_im,
+    const word *primes, const make_signed_t<word> *inv_primes, int num_q_primes,
+    const InputPtrList<word, num_poly> z,
+    const InputPtrList<word, num_poly> cj,
+    const InputPtrList<word, 1> i_unit) {
+  constexpr int width = elem_width<word>;
+  using Vec = Coefficients<word, width>;
+  const int log_degree = cm_log_degree();
+  const int half_degree = 1 << (log_degree - 1);
+  const int i = (blockIdx.x * blockDim.x + threadIdx.x) * width;
+  const int prime_index = (i >> log_degree);
+  const word prime = basic::StreamingLoadConst(primes + prime_index);
+  const make_signed_t<word> inv_prime =
+      basic::StreamingLoadConst(inv_primes + prime_index);
+  const bool aux_part = (prime_index >= num_q_primes);
+  const int z_idx = aux_part ? (i + z.extra_) : i;
+  const int cj_idx = aux_part ? (i + cj.extra_) : i;
+  const int iu_idx =
+      (prime_index << log_degree) + (aux_part ? i_unit.extra_ : 0);
+
+  word psi = basic::StreamingLoadConst(i_unit.ptrs_[0] + iu_idx);
+  if (i & half_degree) psi = prime - psi;
+
+#pragma unroll
+  for (int j = 0; j < num_poly; ++j) {
+    const Vec zv = Vec::Load(z.ptrs_[j] + z_idx);
+    const Vec cv = Vec::Load(cj.ptrs_[j] + cj_idx);
+    Vec re, im;
+#pragma unroll
+    for (int l = 0; l < width; ++l) {
+      re.lane[l] = basic::Add(zv.lane[l], cv.lane[l], prime);
+      const word diff = basic::Sub(cv.lane[l], zv.lane[l], prime);
+      im.lane[l] = basic::MultMontgomery(diff, psi, prime, inv_prime);
+    }
+    re.Store(dst_re.ptrs_[j] + i);
+    im.Store(dst_im.ptrs_[j] + i);
+  }
+}
+
+template <typename word, int num_poly>
+__global__ void UnpackRIKernel(OutputPtrList<word, num_poly> dst_re,
+                               OutputPtrList<word, num_poly> dst_im,
+                               const word *primes,
+                               const make_signed_t<word> *inv_primes,
+                               int num_q_primes,
+                               const InputPtrList<word, num_poly> z,
+                               const InputPtrList<word, num_poly> cj,
+                               const InputPtrList<word, 1> i_unit) {
+  UnpackRIImpl<word, num_poly>(dst_re, dst_im, primes, inv_primes, num_q_primes,
+                               z, cj, i_unit);
+}
+
+template <typename word>
+struct UnpackRIBatchParams {
+  OutputPtrList<word, 2> dst_re[16];
+  OutputPtrList<word, 2> dst_im[16];
+  InputPtrList<word, 2> z[16];
+  InputPtrList<word, 2> cj[16];
+};
+static_assert(sizeof(UnpackRIBatchParams<uint32_t>) < 3500,
+              "UnpackRIBatchParams too large");
+
+template <typename word>
+__global__ void UnpackRIBatchKernel(
+    const __grid_constant__ UnpackRIBatchParams<word> params,
+    const word *primes, const make_signed_t<word> *inv_primes, int num_q_primes,
+    const InputPtrList<word, 1> i_unit) {
+  const int b = blockIdx.z;
+  UnpackRIImpl<word, 2>(params.dst_re[b], params.dst_im[b], primes, inv_primes,
+                        num_q_primes, params.z[b], params.cj[b], i_unit);
+}
+
+// Batched leaf CAccum (+ optional inplace + optional c0 scalar add into bx).
+template <typename word>
+struct CAccumBatchParams {
+  OutputPtrList<word, 2> dst[8];
+  InputPtrList<word, 2> src[8][8];
+  const word *const_ptr[8]{};
+  const word *c0_ptr = nullptr;
+  int num_terms = 0;
+  bool inplace = false;
+};
+static_assert(sizeof(CAccumBatchParams<uint32_t>) < 3500,
+              "CAccumBatchParams too large");
+static_assert(sizeof(CAccumBatchParams<uint64_t>) < 3500,
+              "CAccumBatchParams too large");
+
+template <typename word>
+__global__ void CAccumBatchKernel(
+    const __grid_constant__ CAccumBatchParams<word> params, const word *primes,
+    const make_signed_t<word> *inv_primes) {
+  using signed_word = make_signed_t<word>;
+  constexpr int width = elem_width<word>;
+  using Vec = Coefficients<word, width>;
+  const int b = blockIdx.z;
+  const int log_degree = cm_log_degree();
+  const int i = (blockIdx.x * blockDim.x + threadIdx.x) * width;
+  const int prime_index = (i >> log_degree);
+  const word prime = basic::StreamingLoadConst(primes + prime_index);
+  const signed_word inv_prime =
+      basic::StreamingLoadConst(inv_primes + prime_index);
+
+  Vec res0{}, res1{};
+  if (params.inplace) {
+    res0 = Vec::Load(params.dst[b].ptrs_[0] + i);
+    res1 = Vec::Load(params.dst[b].ptrs_[1] + i);
+  }
+  if (params.c0_ptr != nullptr) {
+    const word c0 = basic::StreamingLoadConst(params.c0_ptr + prime_index);
+#pragma unroll
+    for (int l = 0; l < width; ++l) {
+      res0.lane[l] = basic::Add(res0.lane[l], c0, prime);
+    }
+  }
+#pragma unroll 1
+  for (int t = 0; t < params.num_terms; ++t) {
+    const word c = basic::StreamingLoadConst(params.const_ptr[t] + prime_index);
+    const Vec s0 = Vec::Load(params.src[b][t].ptrs_[0] + i);
+    const Vec s1 = Vec::Load(params.src[b][t].ptrs_[1] + i);
+#pragma unroll
+    for (int l = 0; l < width; ++l) {
+      res0.lane[l] = basic::Add(
+          res0.lane[l], basic::MultMontgomery(c, s0.lane[l], prime, inv_prime),
+          prime);
+      res1.lane[l] = basic::Add(
+          res1.lane[l], basic::MultMontgomery(c, s1.lane[l], prime, inv_prime),
+          prime);
+    }
+  }
+  res0.Store(params.dst[b].ptrs_[0] + i);
+  res1.Store(params.dst[b].ptrs_[1] + i);
+}
+
+// Grid-z batched unary/binary 2-poly elementwise ops (up to 16 lanes).
+template <typename word>
+struct UnaryBatch2Params {
+  OutputPtrList<word, 2> dst[16];
+  InputPtrList<word, 2> src[16];
+};
+
+template <typename word>
+struct BinaryBatch2Params {
+  OutputPtrList<word, 2> dst[16];
+  InputPtrList<word, 2> lhs[16];
+  InputPtrList<word, 2> rhs[16];
+};
+
+template <typename word>
+struct MultiInlineConstBatchParams {
+  OutputPtrList<word, 2> dst[16];
+  InputPtrList<word, 2> src[16];
+  InlineConst<word> cs[4];
+  uint8_t c_idx[16]{};
+};
+static_assert(sizeof(MultiInlineConstBatchParams<uint32_t>) < 3500,
+              "MultiInlineConstBatchParams<uint32_t> too large");
+static_assert(sizeof(MultiInlineConstBatchParams<uint64_t>) < 3500,
+              "MultiInlineConstBatchParams<uint64_t> too large");
+
+template <typename word>
+__global__ void MultConstBatchKernel(
+    const __grid_constant__ UnaryBatch2Params<word> params, const word *primes,
+    const make_signed_t<word> *inv_primes, int num_q_primes,
+    const InputPtrList<word, 1> const_src) {
+  constexpr int width = elem_width<word>;
+  using Vec = Coefficients<word, width>;
+  const int b = blockIdx.z;
+  const int log_degree = cm_log_degree();
+  const int i = (blockIdx.x * blockDim.x + threadIdx.x) * width;
+  const int prime_index = (i >> log_degree);
+  const word prime = basic::StreamingLoadConst(primes + prime_index);
+  const make_signed_t<word> inv_prime =
+      basic::StreamingLoadConst(inv_primes + prime_index);
+  const bool aux_part = (prime_index >= num_q_primes);
+  const int c_idx = aux_part ? (prime_index + const_src.extra_) : prime_index;
+  const word c = basic::StreamingLoadConst(const_src.ptrs_[0] + c_idx);
+  const int src_idx = aux_part ? (i + params.src[b].extra_) : i;
+#pragma unroll
+  for (int j = 0; j < 2; ++j) {
+    const Vec sv = Vec::Load(params.src[b].ptrs_[j] + src_idx);
+    Vec out;
+#pragma unroll
+    for (int l = 0; l < width; ++l)
+      out.lane[l] = basic::MultMontgomery(c, sv.lane[l], prime, inv_prime);
+    out.Store(params.dst[b].ptrs_[j] + i);
+  }
+}
+
+template <typename word>
+__global__ void AddBatchKernel(
+    const __grid_constant__ BinaryBatch2Params<word> params, const word *primes,
+    int num_q_primes) {
+  constexpr int width = elem_width<word>;
+  using Vec = Coefficients<word, width>;
+  const int b = blockIdx.z;
+  const int log_degree = cm_log_degree();
+  const int i = (blockIdx.x * blockDim.x + threadIdx.x) * width;
+  const int prime_index = (i >> log_degree);
+  const word prime = basic::StreamingLoadConst(primes + prime_index);
+  const bool aux_part = (prime_index >= num_q_primes);
+  const int l_idx = aux_part ? (i + params.lhs[b].extra_) : i;
+  const int r_idx = aux_part ? (i + params.rhs[b].extra_) : i;
+#pragma unroll
+  for (int j = 0; j < 2; ++j) {
+    const Vec lv = Vec::Load(params.lhs[b].ptrs_[j] + l_idx);
+    const Vec rv = Vec::Load(params.rhs[b].ptrs_[j] + r_idx);
+    Vec out;
+#pragma unroll
+    for (int l = 0; l < width; ++l)
+      out.lane[l] = basic::Add(lv.lane[l], rv.lane[l], prime);
+    out.Store(params.dst[b].ptrs_[j] + i);
+  }
+}
+
+template <typename word>
+__global__ void AddConstBatchKernel(
+    const __grid_constant__ UnaryBatch2Params<word> params, const word *primes,
+    int num_q_primes, const InputPtrList<word, 1> const_src) {
+  constexpr int width = elem_width<word>;
+  using Vec = Coefficients<word, width>;
+  const int b = blockIdx.z;
+  const int log_degree = cm_log_degree();
+  const int i = (blockIdx.x * blockDim.x + threadIdx.x) * width;
+  const int prime_index = (i >> log_degree);
+  const word prime = basic::StreamingLoadConst(primes + prime_index);
+  const bool aux_part = (prime_index >= num_q_primes);
+  const int c_idx = aux_part ? (prime_index + const_src.extra_) : prime_index;
+  const word c = basic::StreamingLoadConst(const_src.ptrs_[0] + c_idx);
+  const int src_idx = aux_part ? (i + params.src[b].extra_) : i;
+  const Vec bx = Vec::Load(params.src[b].ptrs_[0] + src_idx);
+  Vec out_bx;
+#pragma unroll
+  for (int l = 0; l < width; ++l) out_bx.lane[l] = basic::Add(bx.lane[l], c, prime);
+  out_bx.Store(params.dst[b].ptrs_[0] + i);
+  if (params.dst[b].ptrs_[1] != params.src[b].ptrs_[1]) {
+    const Vec ax = Vec::Load(params.src[b].ptrs_[1] + src_idx);
+    ax.Store(params.dst[b].ptrs_[1] + i);
+  }
+}
+
+// Inline __grid_constant__ scalar constant kernels (ZERO alloc, ZERO H2D).
+template <typename word, int num_poly>
+__global__ void MultInlineConstKernel(OutputPtrList<word, num_poly> dst,
+                                      const word *primes,
+                                      const make_signed_t<word> *inv_primes,
+                                      int num_q_primes,
+                                      const InputPtrList<word, num_poly> src,
+                                      const __grid_constant__ InlineConst<word> c) {
+  constexpr int width = elem_width<word>;
+  using Vec = Coefficients<word, width>;
+  const int log_degree = cm_log_degree();
+  const int i = (blockIdx.x * blockDim.x + threadIdx.x) * width;
+  const int prime_index = (i >> log_degree);
+  const word prime = basic::StreamingLoadConst(primes + prime_index);
+  const make_signed_t<word> inv_prime =
+      basic::StreamingLoadConst(inv_primes + prime_index);
+  const word cv = c.vals[prime_index];
+  const int src_idx = (prime_index >= num_q_primes) ? (i + src.extra_) : i;
+#pragma unroll
+  for (int j = 0; j < num_poly; ++j) {
+    const Vec sv = Vec::Load(src.ptrs_[j] + src_idx);
+    Vec out;
+#pragma unroll
+    for (int l = 0; l < width; ++l)
+      out.lane[l] = basic::MultMontgomery(cv, sv.lane[l], prime, inv_prime);
+    out.Store(dst.ptrs_[j] + i);
+  }
+}
+
+template <typename word>
+__global__ void MultInlineConstBatchKernel(
+    const __grid_constant__ MultiInlineConstBatchParams<word> params,
+    const word *primes, const make_signed_t<word> *inv_primes,
+    int num_q_primes) {
+  constexpr int width = elem_width<word>;
+  using Vec = Coefficients<word, width>;
+  const int b = blockIdx.z;
+  const int log_degree = cm_log_degree();
+  const int i = (blockIdx.x * blockDim.x + threadIdx.x) * width;
+  const int prime_index = (i >> log_degree);
+  const word prime = basic::StreamingLoadConst(primes + prime_index);
+  const make_signed_t<word> inv_prime =
+      basic::StreamingLoadConst(inv_primes + prime_index);
+  const word cv = params.cs[params.c_idx[b]].vals[prime_index];
+  const int src_idx =
+      (prime_index >= num_q_primes) ? (i + params.src[b].extra_) : i;
+#pragma unroll
+  for (int j = 0; j < 2; ++j) {
+    const Vec sv = Vec::Load(params.src[b].ptrs_[j] + src_idx);
+    Vec out;
+#pragma unroll
+    for (int l = 0; l < width; ++l)
+      out.lane[l] = basic::MultMontgomery(cv, sv.lane[l], prime, inv_prime);
+    out.Store(params.dst[b].ptrs_[j] + i);
+  }
+}
+
+template <typename word, int num_poly, bool kCopyTail>
+__global__ void AddInlineConstKernel(OutputPtrList<word, num_poly> dst,
+                                     const word *primes, int num_q_primes,
+                                     const InputPtrList<word, num_poly> src,
+                                     const __grid_constant__ InlineConst<word> c) {
+  constexpr int width = elem_width<word>;
+  using Vec = Coefficients<word, width>;
+  const int log_degree = cm_log_degree();
+  const int i = (blockIdx.x * blockDim.x + threadIdx.x) * width;
+  const int prime_index = (i >> log_degree);
+  const word prime = basic::StreamingLoadConst(primes + prime_index);
+  const word cv = c.vals[prime_index];
+  const int src_idx = (prime_index >= num_q_primes) ? (i + src.extra_) : i;
+
+  const Vec bx = Vec::Load(src.ptrs_[0] + src_idx);
+  Vec out_bx;
+#pragma unroll
+  for (int l = 0; l < width; ++l) out_bx.lane[l] = basic::Add(bx.lane[l], cv, prime);
+  out_bx.Store(dst.ptrs_[0] + i);
+  if constexpr (kCopyTail) {
+#pragma unroll
+    for (int j = 1; j < num_poly; ++j) {
+      if (dst.ptrs_[j] != src.ptrs_[j]) {
+        const Vec tv = Vec::Load(src.ptrs_[j] + src_idx);
+        tv.Store(dst.ptrs_[j] + i);
+      }
+    }
+  }
+}
+
+template <typename word>
+__global__ void AddInlineConstBatchKernel(
+    const __grid_constant__ MultiInlineConstBatchParams<word> params,
+    const word *primes, int num_q_primes) {
+  constexpr int width = elem_width<word>;
+  using Vec = Coefficients<word, width>;
+  const int b = blockIdx.z;
+  const int log_degree = cm_log_degree();
+  const int i = (blockIdx.x * blockDim.x + threadIdx.x) * width;
+  const int prime_index = (i >> log_degree);
+  const word prime = basic::StreamingLoadConst(primes + prime_index);
+  const word cv = params.cs[params.c_idx[b]].vals[prime_index];
+  const int src_idx =
+      (prime_index >= num_q_primes) ? (i + params.src[b].extra_) : i;
+
+  const Vec bx = Vec::Load(params.src[b].ptrs_[0] + src_idx);
+  Vec out_bx;
+#pragma unroll
+  for (int l = 0; l < width; ++l) out_bx.lane[l] = basic::Add(bx.lane[l], cv, prime);
+  out_bx.Store(params.dst[b].ptrs_[0] + i);
+  if (params.dst[b].ptrs_[1] != params.src[b].ptrs_[1]) {
+    const Vec ax = Vec::Load(params.src[b].ptrs_[1] + src_idx);
+    ax.Store(params.dst[b].ptrs_[1] + i);
+  }
+}
+
+// Fused Affine: dst.bx = a * src.bx + b, dst.ax = a * src.ax (grid-z batched).
+template <typename word>
+__global__ void AffineInlineConstBatchKernel(
+    const __grid_constant__ UnaryBatch2Params<word> params, const word *primes,
+    const make_signed_t<word> *inv_primes, int num_q_primes,
+    const __grid_constant__ InlineConst<word> a,
+    const __grid_constant__ InlineConst<word> b_const) {
+  constexpr int width = elem_width<word>;
+  using Vec = Coefficients<word, width>;
+  const int lane = blockIdx.z;
+  const int log_degree = cm_log_degree();
+  const int i = (blockIdx.x * blockDim.x + threadIdx.x) * width;
+  const int prime_index = (i >> log_degree);
+  const word prime = basic::StreamingLoadConst(primes + prime_index);
+  const make_signed_t<word> inv_prime =
+      basic::StreamingLoadConst(inv_primes + prime_index);
+  const word av = a.vals[prime_index];
+  const word bv = b_const.vals[prime_index];
+  const int src_idx =
+      (prime_index >= num_q_primes) ? (i + params.src[lane].extra_) : i;
+
+  const Vec sbx = Vec::Load(params.src[lane].ptrs_[0] + src_idx);
+  const Vec sax = Vec::Load(params.src[lane].ptrs_[1] + src_idx);
+  Vec obx, oax;
+#pragma unroll
+  for (int l = 0; l < width; ++l) {
+    obx.lane[l] = basic::Add(
+        basic::MultMontgomery(av, sbx.lane[l], prime, inv_prime), bv, prime);
+    oax.lane[l] = basic::MultMontgomery(av, sax.lane[l], prime, inv_prime);
+  }
+  obx.Store(params.dst[lane].ptrs_[0] + i);
+  oax.Store(params.dst[lane].ptrs_[1] + i);
+}
+
+// Fused DoubleSubOne: dst.bx = (src.bx + src.bx) + neg_one, dst.ax = src.ax + src.ax
+template <typename word>
+__global__ void DoubleSubOneInlineBatchKernel(
+    const __grid_constant__ UnaryBatch2Params<word> params, const word *primes,
+    int num_q_primes, const __grid_constant__ InlineConst<word> neg_one) {
+  constexpr int width = elem_width<word>;
+  using Vec = Coefficients<word, width>;
+  const int lane = blockIdx.z;
+  const int log_degree = cm_log_degree();
+  const int i = (blockIdx.x * blockDim.x + threadIdx.x) * width;
+  const int prime_index = (i >> log_degree);
+  const word prime = basic::StreamingLoadConst(primes + prime_index);
+  const word c = neg_one.vals[prime_index];
+  const int src_idx =
+      (prime_index >= num_q_primes) ? (i + params.src[lane].extra_) : i;
+
+  const Vec sbx = Vec::Load(params.src[lane].ptrs_[0] + src_idx);
+  const Vec sax = Vec::Load(params.src[lane].ptrs_[1] + src_idx);
+  Vec obx, oax;
+#pragma unroll
+  for (int l = 0; l < width; ++l) {
+    const word dbl_b = basic::Add(sbx.lane[l], sbx.lane[l], prime);
+    obx.lane[l] = basic::Add(dbl_b, c, prime);
+    oax.lane[l] = basic::Add(sax.lane[l], sax.lane[l], prime);
+  }
+  obx.Store(params.dst[lane].ptrs_[0] + i);
+  oax.Store(params.dst[lane].ptrs_[1] + i);
+}
+
+// Fused SubMultInlineConst: dst = (a - b) * c (2-iter Boot residual).
+template <typename word, int num_poly>
+__global__ void SubMultInlineConstKernel(
+    OutputPtrList<word, num_poly> dst, const word *primes,
+    const make_signed_t<word> *inv_primes, int num_q_primes,
+    const InputPtrList<word, num_poly> a, const InputPtrList<word, num_poly> b,
+    const __grid_constant__ InlineConst<word> c) {
+  constexpr int width = elem_width<word>;
+  using Vec = Coefficients<word, width>;
+  const int log_degree = cm_log_degree();
+  const int i = (blockIdx.x * blockDim.x + threadIdx.x) * width;
+  const int prime_index = (i >> log_degree);
+  const word prime = basic::StreamingLoadConst(primes + prime_index);
+  const make_signed_t<word> inv_prime =
+      basic::StreamingLoadConst(inv_primes + prime_index);
+  const word cv = c.vals[prime_index];
+  const bool aux_part = (prime_index >= num_q_primes);
+  const int a_idx = aux_part ? (i + a.extra_) : i;
+  const int b_idx = aux_part ? (i + b.extra_) : i;
+#pragma unroll
+  for (int j = 0; j < num_poly; ++j) {
+    const Vec av = Vec::Load(a.ptrs_[j] + a_idx);
+    const Vec bv = Vec::Load(b.ptrs_[j] + b_idx);
+    Vec out;
+#pragma unroll
+    for (int l = 0; l < width; ++l) {
+      const word diff = basic::Sub(av.lane[l], bv.lane[l], prime);
+      out.lane[l] = basic::MultMontgomery(cv, diff, prime, inv_prime);
+    }
+    out.Store(dst.ptrs_[j] + i);
+  }
+}
+
+// Fused PseudoModUp + ZeroExtend: for limb < num_q write src*p_prod, else 0.
+template <typename word, int num_poly>
+__global__ void PseudoModUpZeroExtendKernel(
+    OutputPtrList<word, num_poly> dst, const word *primes,
+    const make_signed_t<word> *inv_primes, int num_q_primes,
+    const InputPtrList<word, num_poly> src, const word *p_prod) {
+  constexpr int width = elem_width<word>;
+  using Vec = Coefficients<word, width>;
+  const int log_degree = cm_log_degree();
+  const int i = (blockIdx.x * blockDim.x + threadIdx.x) * width;
+  const int prime_index = (i >> log_degree);
+  if (prime_index >= num_q_primes) {
+    Vec z{};
+#pragma unroll
+    for (int j = 0; j < num_poly; ++j) z.Store(dst.ptrs_[j] + i);
+    return;
+  }
+  const word prime = basic::StreamingLoadConst(primes + prime_index);
+  const make_signed_t<word> inv_prime =
+      basic::StreamingLoadConst(inv_primes + prime_index);
+  const word pp = basic::StreamingLoadConst(p_prod + prime_index);
+#pragma unroll
+  for (int j = 0; j < num_poly; ++j) {
+    const Vec sv = Vec::Load(src.ptrs_[j] + i);
+    Vec out;
+#pragma unroll
+    for (int l = 0; l < width; ++l)
+      out.lane[l] = basic::MultMontgomery(pp, sv.lane[l], prime, inv_prime);
+    out.Store(dst.ptrs_[j] + i);
+  }
+}
+
+// Fused PMult + PProd*orig_bx add for SSE ModUpToMax StD key-switch.
+template <typename word>
+__global__ void PMultAddPProdKernel(OutputPtrList<word, 2> dst,
+                                    const word *primes,
+                                    const make_signed_t<word> *inv_primes,
+                                    int num_q_primes,
+                                    const InputPtrList<word, 2> key_src,
+                                    const word *pt_src, int pt_extra,
+                                    const word *orig_bx, const word *p_prod) {
+  constexpr int width = elem_width<word>;
+  using Vec = Coefficients<word, width>;
+  const int log_degree = cm_log_degree();
+  const int i = (blockIdx.x * blockDim.x + threadIdx.x) * width;
+  const int prime_index = (i >> log_degree);
+  const word prime = basic::StreamingLoadConst(primes + prime_index);
+  const make_signed_t<word> inv_prime =
+      basic::StreamingLoadConst(inv_primes + prime_index);
+  const bool aux_part = (prime_index >= num_q_primes);
+  const int k_idx = aux_part ? (i + key_src.extra_) : i;
+  const int p_idx = aux_part ? (i + pt_extra) : i;
+
+  const Vec pv = Vec::Load(pt_src + p_idx);
+  const Vec kb = Vec::Load(key_src.ptrs_[0] + k_idx);
+  const Vec ka = Vec::Load(key_src.ptrs_[1] + k_idx);
+  Vec ob, oa;
+  if (!aux_part) {
+    const word pp = basic::StreamingLoadConst(p_prod + prime_index);
+    const Vec orig = Vec::Load(orig_bx + i);
+#pragma unroll
+    for (int l = 0; l < width; ++l) {
+      const word kb_p = basic::MultMontgomery(pv.lane[l], kb.lane[l], prime, inv_prime);
+      const word ob_p = basic::MultMontgomery(pp, orig.lane[l], prime, inv_prime);
+      ob.lane[l] = basic::Add(kb_p, ob_p, prime);
+      oa.lane[l] = basic::MultMontgomery(pv.lane[l], ka.lane[l], prime, inv_prime);
+    }
+  } else {
+#pragma unroll
+    for (int l = 0; l < width; ++l) {
+      ob.lane[l] = basic::MultMontgomery(pv.lane[l], kb.lane[l], prime, inv_prime);
+      oa.lane[l] = basic::MultMontgomery(pv.lane[l], ka.lane[l], prime, inv_prime);
+    }
+  }
+  ob.Store(dst.ptrs_[0] + i);
+  oa.Store(dst.ptrs_[1] + i);
 }
 
 }  // namespace kernel
@@ -1523,7 +2239,9 @@ void ElementWiseHandler<word>::Add(
   const word *primes = param_.GetPrimesPtr(np);
   int num_q_primes = np.GetNumQ();
   int q_size = num_q_primes * param_.degree_;
-  int grid_dim = np.GetNumTotal() * param_.degree_ / kernel_block_dim_;
+  int grid_dim = np.GetNumTotal() * param_.degree_ /
+                 (kernel_block_dim_ * kernel::elem_width<word>);
+  const cudaStream_t stream = ActiveStream();
 
   constexpr_for<1, max_num_poly_ + 1>([&](auto j) {
     if (num_poly != j) return;
@@ -1533,7 +2251,7 @@ void ElementWiseHandler<word>::Add(
     InputPtrList<word, j> src2_ptr_list(src2);
     src2_ptr_list.extra_ = src2.at(0).QSize() - q_size;
 
-    kernel::Sum<word, j><<<grid_dim, kernel_block_dim_>>>(
+    kernel::Sum<word, j><<<grid_dim, kernel_block_dim_, 0, stream>>>(
         dst_ptr_list, primes, num_q_primes, src1_ptr_list, src2_ptr_list);
   });
 }
@@ -1555,7 +2273,9 @@ void ElementWiseHandler<word>::Sub(
   const word *primes = param_.GetPrimesPtr(np);
   int num_q_primes = np.GetNumQ();
   int q_size = num_q_primes * param_.degree_;
-  int grid_dim = np.GetNumTotal() * param_.degree_ / kernel_block_dim_;
+  int grid_dim = np.GetNumTotal() * param_.degree_ /
+                 (kernel_block_dim_ * kernel::elem_width<word>);
+  const cudaStream_t stream = ActiveStream();
 
   constexpr_for<1, max_num_poly_ + 1>([&](auto j) {
     if (num_poly != j) return;
@@ -1565,7 +2285,7 @@ void ElementWiseHandler<word>::Sub(
     InputPtrList<word, j> src2_ptr_list(src2);
     src2_ptr_list.extra_ = src2.at(0).QSize() - q_size;
 
-    kernel::Sub<word, j><<<grid_dim, kernel_block_dim_>>>(
+    kernel::Sub<word, j><<<grid_dim, kernel_block_dim_, 0, stream>>>(
         dst_ptr_list, primes, num_q_primes, src1_ptr_list, src2_ptr_list);
   });
 }
@@ -1585,7 +2305,9 @@ void ElementWiseHandler<word>::Neg(
   const word *primes = param_.GetPrimesPtr(np);
   int num_q_primes = np.GetNumQ();
   int q_size = num_q_primes * param_.degree_;
-  int grid_dim = np.GetNumTotal() * param_.degree_ / kernel_block_dim_;
+  int grid_dim = np.GetNumTotal() * param_.degree_ /
+                 (kernel_block_dim_ * kernel::elem_width<word>);
+  const cudaStream_t stream = ActiveStream();
 
   constexpr_for<1, max_num_poly_ + 1>([&](auto j) {
     if (num_poly != j) return;
@@ -1593,7 +2315,7 @@ void ElementWiseHandler<word>::Neg(
     InputPtrList<word, j> src1_ptr_list(src1);
     src1_ptr_list.extra_ = src1.at(0).QSize() - q_size;
 
-    kernel::Neg<word, j><<<grid_dim, kernel_block_dim_>>>(
+    kernel::Neg<word, j><<<grid_dim, kernel_block_dim_, 0, stream>>>(
         dst_ptr_list, primes, num_q_primes, src1_ptr_list);
   });
 }
@@ -1617,6 +2339,7 @@ void ElementWiseHandler<word>::Mult(
   int num_q_primes = np.GetNumQ();
   int q_size = num_q_primes * param_.degree_;
   int grid_dim = np.GetNumTotal() * param_.degree_ / kernel_block_dim_;
+  const cudaStream_t stream = ActiveStream();
 
   constexpr_for<1, max_num_poly_ + 1>([&](auto j) {
     if (num_poly != j) return;
@@ -1626,9 +2349,10 @@ void ElementWiseHandler<word>::Mult(
     InputPtrList<word, j> src2_ptr_list(src2);
     src2_ptr_list.extra_ = src2.at(0).QSize() - q_size;
 
-    kernel::Mult<word, j><<<grid_dim / kernel::elem_width<word>, kernel_block_dim_>>>(
-        dst_ptr_list, primes, inv_primes, num_q_primes, src1_ptr_list,
-        src2_ptr_list);
+    kernel::Mult<word, j>
+        <<<grid_dim / kernel::elem_width<word>, kernel_block_dim_, 0, stream>>>(
+            dst_ptr_list, primes, inv_primes, num_q_primes, src1_ptr_list,
+            src2_ptr_list);
   });
 }
 
@@ -1656,7 +2380,9 @@ void ElementWiseHandler<word>::AddConst(
   const word *primes = param_.GetPrimesPtr(np);
   int num_q_primes = np.GetNumQ();
   int q_size = num_q_primes * param_.degree_;
-  int grid_dim = np.GetNumTotal() * param_.degree_ / kernel_block_dim_;
+  int grid_dim = np.GetNumTotal() * param_.degree_ /
+                 (kernel_block_dim_ * kernel::elem_width<word>);
+  const cudaStream_t stream = ActiveStream();
 
   constexpr_for<1, max_num_poly_ + 1>([&](auto j) {
     if (num_poly != j) return;
@@ -1666,7 +2392,7 @@ void ElementWiseHandler<word>::AddConst(
     InputPtrList<word, 1> src_const_ptr_list(src_const);
     src_const_ptr_list.extra_ = src_const.QSize() - num_q_primes;
 
-    kernel::AddConst<word, j><<<grid_dim, kernel_block_dim_>>>(
+    kernel::AddConst<word, j><<<grid_dim, kernel_block_dim_, 0, stream>>>(
         dst_ptr_list, primes, num_q_primes, src1_ptr_list, src_const_ptr_list);
   });
 }
@@ -1687,7 +2413,9 @@ void ElementWiseHandler<word>::SubConst(
   const word *primes = param_.GetPrimesPtr(np);
   int num_q_primes = np.GetNumQ();
   int q_size = num_q_primes * param_.degree_;
-  int grid_dim = np.GetNumTotal() * param_.degree_ / kernel_block_dim_;
+  int grid_dim = np.GetNumTotal() * param_.degree_ /
+                 (kernel_block_dim_ * kernel::elem_width<word>);
+  const cudaStream_t stream = ActiveStream();
 
   constexpr_for<1, max_num_poly_ + 1>([&](auto j) {
     if (num_poly != j) return;
@@ -1697,7 +2425,7 @@ void ElementWiseHandler<word>::SubConst(
     InputPtrList<word, 1> src_const_ptr_list(src_const);
     src_const_ptr_list.extra_ = src_const.QSize() - num_q_primes;
 
-    kernel::SubConst<word, j><<<grid_dim, kernel_block_dim_>>>(
+    kernel::SubConst<word, j><<<grid_dim, kernel_block_dim_, 0, stream>>>(
         dst_ptr_list, primes, num_q_primes, src1_ptr_list, src_const_ptr_list);
   });
 }
@@ -1718,7 +2446,9 @@ void ElementWiseHandler<word>::SubOppositeConst(
   const word *primes = param_.GetPrimesPtr(np);
   int num_q_primes = np.GetNumQ();
   int q_size = num_q_primes * param_.degree_;
-  int grid_dim = np.GetNumTotal() * param_.degree_ / kernel_block_dim_;
+  int grid_dim = np.GetNumTotal() * param_.degree_ /
+                 (kernel_block_dim_ * kernel::elem_width<word>);
+  const cudaStream_t stream = ActiveStream();
 
   constexpr_for<1, max_num_poly_ + 1>([&](auto j) {
     if (num_poly != j) return;
@@ -1728,7 +2458,7 @@ void ElementWiseHandler<word>::SubOppositeConst(
     InputPtrList<word, 1> src_const_ptr_list(src_const);
     src_const_ptr_list.extra_ = src_const.QSize() - num_q_primes;
 
-    kernel::SubOppositeConst<word, j><<<grid_dim, kernel_block_dim_>>>(
+    kernel::SubOppositeConst<word, j><<<grid_dim, kernel_block_dim_, 0, stream>>>(
         dst_ptr_list, primes, num_q_primes, src1_ptr_list, src_const_ptr_list);
   });
 }
@@ -1748,23 +2478,7 @@ void ElementWiseHandler<word>::TensorConstAdd(
     const std::vector<DvConstView<word>> &y,
     const DvConstView<word> &a, const DvConstView<word> &b,
     cudaStream_t stream) const {
-  AssertTrue(np.num_aux_ == 0,
-             "TensorConstAdd: auxiliary-prime limbs are unsupported");
-  AssertTrue(dst.size() == 3 && x.size() == 2 && y.size() == 2,
-             "TensorConstAdd: invalid component count");
-  AssertNPMatch(dst, np);
-  const int words = np.GetNumQ() * param_.degree_;
-  for (const auto &input : x)
-    AssertTrue(input.QSize() >= words, "TensorConstAdd: short x");
-  for (const auto &input : y)
-    AssertTrue(input.QSize() >= words, "TensorConstAdd: short y");
-  AssertTrue(a.QSize() == np.GetNumQ() && b.QSize() == np.GetNumQ(),
-             "TensorConstAdd: constant size mismatch");
-  const int grid_dim = (words + kernel_block_dim_ - 1) / kernel_block_dim_;
-  kernel::TensorConstAdd<word><<<grid_dim, kernel_block_dim_, 0, stream>>>(
-      OutputPtrList<word, 3>(dst), param_.GetPrimesPtr(np),
-      param_.GetInvPrimesPtr(np), InputPtrList<word, 2>(x),
-      InputPtrList<word, 2>(y), a.data(), b.data());
+  TensorConstAddZ(dst, np, x, y, nullptr, &a, &b, stream);
 }
 
 template <typename word>
@@ -1773,7 +2487,6 @@ void ElementWiseHandler<word>::Tensor(
     const std::vector<DvConstView<word>> &src1,
     const std::vector<DvConstView<word>> &src2) const {
   // Check the size of the vectors
-  int num_poly = dst.size();
   AssertTrue(dst.size() == 3 && src1.size() == 2 && src2.size() == 2,
              "Tensor: Invalid number of polynomials");
   AssertNPMatch(dst, np);
@@ -1782,7 +2495,9 @@ void ElementWiseHandler<word>::Tensor(
   const make_signed_t<word> *inv_primes = param_.GetInvPrimesPtr(np);
   int num_q_primes = np.GetNumQ();
   int q_size = num_q_primes * param_.degree_;
-  int grid_dim = np.GetNumTotal() * param_.degree_ / kernel_block_dim_;
+  int grid_dim = np.GetNumTotal() * param_.degree_ /
+                 (kernel_block_dim_ * kernel::elem_width<word>);
+  const cudaStream_t stream = ActiveStream();
 
   OutputPtrList<word, 3> dst_ptr_list(dst);
   InputPtrList<word, 2> src1_ptr_list(src1);
@@ -1790,12 +2505,12 @@ void ElementWiseHandler<word>::Tensor(
 
   if (src1.at(0).data() == src2.at(0).data() &&
       src1.at(1).data() == src2.at(1).data()) {
-    kernel::TensorSquare<word><<<grid_dim, kernel_block_dim_>>>(
+    kernel::TensorSquare<word><<<grid_dim, kernel_block_dim_, 0, stream>>>(
         dst_ptr_list, primes, inv_primes, num_q_primes, src1_ptr_list);
   } else {
     InputPtrList<word, 2> src2_ptr_list(src2);
     src2_ptr_list.extra_ = src2.at(0).QSize() - q_size;
-    kernel::Tensor<word><<<grid_dim, kernel_block_dim_>>>(
+    kernel::Tensor<word><<<grid_dim, kernel_block_dim_, 0, stream>>>(
         dst_ptr_list, primes, inv_primes, num_q_primes, src1_ptr_list,
         src2_ptr_list);
   }
@@ -1812,6 +2527,7 @@ void ElementWiseHandler<word>::TensorBatch(
   const int q_size = num_q * param_.degree_;
   const int blocks = np.GetNumTotal() * param_.degree_ /
                      (kernel_block_dim_ * kernel::elem_width<word>);
+  const cudaStream_t stream = ActiveStream();
   for (size_t base = 0; base < dst.size(); base += 16) {
     const int count = std::min<size_t>(16, dst.size() - base);
     kernel::TensorBatchPointers<word> ptrs{};
@@ -1824,7 +2540,7 @@ void ElementWiseHandler<word>::TensorBatch(
       ptrs.lhs[b].extra_ = lhs[i][0].QSize() - q_size;
       ptrs.rhs[b].extra_ = rhs[i][0].QSize() - q_size;
     }
-    kernel::TensorBatch<<<dim3(blocks, 1, count), kernel_block_dim_>>>(
+    kernel::TensorBatch<<<dim3(blocks, 1, count), kernel_block_dim_, 0, stream>>>(
         ptrs, param_.GetPrimesPtr(np), param_.GetInvPrimesPtr(np), num_q);
   }
 }
@@ -1870,7 +2586,7 @@ void ElementWiseHandler<word>::Permute(
     src1_ptr_list.extra_ = src1.at(0).QSize() - q_size;
     src1_ptr_list.galois_factor_ = galois_factor;
 
-    kernel::Permute<word, j><<<grid_dim, kernel_block_dim_>>>(
+    kernel::Permute<word, j><<<grid_dim, kernel_block_dim_, 0, ActiveStream()>>>(
         dst_ptr_list, num_q_primes, src1_ptr_list);
   });
 }
@@ -2011,6 +2727,7 @@ void ElementWiseHandler<word>::PermuteAccumWorker(
           PermuteAmountToGaloisFactor(permute_amounts.at(i));
     }
 
+    const cudaStream_t stream = ActiveStream();
     if (has_extra_ct) {
       InputPtrList<word, j> extra_ct(srcs.back());
       extra_ct.extra_ = srcs.back().at(0).QSize() - q_size;
@@ -2018,44 +2735,44 @@ void ElementWiseHandler<word>::PermuteAccumWorker(
       // Hard-coded kernel launch
       switch (num_accum) {
         case 1:
-          kernel::PermuteAccumAdd<word, j><<<grid_dim, kernel_block_dim_>>>(
+          kernel::PermuteAccumAdd<word, j><<<grid_dim, kernel_block_dim_, 0, stream>>>(
               dst_ptr_list, primes, num_q_primes, extra_ct, src_ptr_list[0]);
           break;
         case 2:
-          kernel::PermuteAccumAdd<word, j><<<grid_dim, kernel_block_dim_>>>(
+          kernel::PermuteAccumAdd<word, j><<<grid_dim, kernel_block_dim_, 0, stream>>>(
               dst_ptr_list, primes, num_q_primes, extra_ct, src_ptr_list[0],
               src_ptr_list[1]);
           break;
         case 3:
-          kernel::PermuteAccumAdd<word, j><<<grid_dim, kernel_block_dim_>>>(
+          kernel::PermuteAccumAdd<word, j><<<grid_dim, kernel_block_dim_, 0, stream>>>(
               dst_ptr_list, primes, num_q_primes, extra_ct, src_ptr_list[0],
               src_ptr_list[1], src_ptr_list[2]);
           break;
         case 4:
-          kernel::PermuteAccumAdd<word, j><<<grid_dim, kernel_block_dim_>>>(
+          kernel::PermuteAccumAdd<word, j><<<grid_dim, kernel_block_dim_, 0, stream>>>(
               dst_ptr_list, primes, num_q_primes, extra_ct, src_ptr_list[0],
               src_ptr_list[1], src_ptr_list[2], src_ptr_list[3]);
           break;
         case 5:
-          kernel::PermuteAccumAdd<word, j><<<grid_dim, kernel_block_dim_>>>(
+          kernel::PermuteAccumAdd<word, j><<<grid_dim, kernel_block_dim_, 0, stream>>>(
               dst_ptr_list, primes, num_q_primes, extra_ct, src_ptr_list[0],
               src_ptr_list[1], src_ptr_list[2], src_ptr_list[3],
               src_ptr_list[4]);
           break;
         case 6:
-          kernel::PermuteAccumAdd<word, j><<<grid_dim, kernel_block_dim_>>>(
+          kernel::PermuteAccumAdd<word, j><<<grid_dim, kernel_block_dim_, 0, stream>>>(
               dst_ptr_list, primes, num_q_primes, extra_ct, src_ptr_list[0],
               src_ptr_list[1], src_ptr_list[2], src_ptr_list[3],
               src_ptr_list[4], src_ptr_list[5]);
           break;
         case 7:
-          kernel::PermuteAccumAdd<word, j><<<grid_dim, kernel_block_dim_>>>(
+          kernel::PermuteAccumAdd<word, j><<<grid_dim, kernel_block_dim_, 0, stream>>>(
               dst_ptr_list, primes, num_q_primes, extra_ct, src_ptr_list[0],
               src_ptr_list[1], src_ptr_list[2], src_ptr_list[3],
               src_ptr_list[4], src_ptr_list[5], src_ptr_list[6]);
           break;
         case 8:
-          kernel::PermuteAccumAdd<word, j><<<grid_dim, kernel_block_dim_>>>(
+          kernel::PermuteAccumAdd<word, j><<<grid_dim, kernel_block_dim_, 0, stream>>>(
               dst_ptr_list, primes, num_q_primes, extra_ct, src_ptr_list[0],
               src_ptr_list[1], src_ptr_list[2], src_ptr_list[3],
               src_ptr_list[4], src_ptr_list[5], src_ptr_list[6],
@@ -2069,44 +2786,44 @@ void ElementWiseHandler<word>::PermuteAccumWorker(
       // Hard-coded kernel launch
       switch (num_accum) {
         case 1:
-          kernel::PermuteAccum<word, j><<<grid_dim, kernel_block_dim_>>>(
+          kernel::PermuteAccum<word, j><<<grid_dim, kernel_block_dim_, 0, stream>>>(
               dst_ptr_list, primes, num_q_primes, src_ptr_list[0]);
           break;
         case 2:
-          kernel::PermuteAccum<word, j><<<grid_dim, kernel_block_dim_>>>(
+          kernel::PermuteAccum<word, j><<<grid_dim, kernel_block_dim_, 0, stream>>>(
               dst_ptr_list, primes, num_q_primes, src_ptr_list[0],
               src_ptr_list[1]);
           break;
         case 3:
-          kernel::PermuteAccum<word, j><<<grid_dim, kernel_block_dim_>>>(
+          kernel::PermuteAccum<word, j><<<grid_dim, kernel_block_dim_, 0, stream>>>(
               dst_ptr_list, primes, num_q_primes, src_ptr_list[0],
               src_ptr_list[1], src_ptr_list[2]);
           break;
         case 4:
-          kernel::PermuteAccum<word, j><<<grid_dim, kernel_block_dim_>>>(
+          kernel::PermuteAccum<word, j><<<grid_dim, kernel_block_dim_, 0, stream>>>(
               dst_ptr_list, primes, num_q_primes, src_ptr_list[0],
               src_ptr_list[1], src_ptr_list[2], src_ptr_list[3]);
           break;
         case 5:
-          kernel::PermuteAccum<word, j><<<grid_dim, kernel_block_dim_>>>(
+          kernel::PermuteAccum<word, j><<<grid_dim, kernel_block_dim_, 0, stream>>>(
               dst_ptr_list, primes, num_q_primes, src_ptr_list[0],
               src_ptr_list[1], src_ptr_list[2], src_ptr_list[3],
               src_ptr_list[4]);
           break;
         case 6:
-          kernel::PermuteAccum<word, j><<<grid_dim, kernel_block_dim_>>>(
+          kernel::PermuteAccum<word, j><<<grid_dim, kernel_block_dim_, 0, stream>>>(
               dst_ptr_list, primes, num_q_primes, src_ptr_list[0],
               src_ptr_list[1], src_ptr_list[2], src_ptr_list[3],
               src_ptr_list[4], src_ptr_list[5]);
           break;
         case 7:
-          kernel::PermuteAccum<word, j><<<grid_dim, kernel_block_dim_>>>(
+          kernel::PermuteAccum<word, j><<<grid_dim, kernel_block_dim_, 0, stream>>>(
               dst_ptr_list, primes, num_q_primes, src_ptr_list[0],
               src_ptr_list[1], src_ptr_list[2], src_ptr_list[3],
               src_ptr_list[4], src_ptr_list[5], src_ptr_list[6]);
           break;
         case 8:
-          kernel::PermuteAccum<word, j><<<grid_dim, kernel_block_dim_>>>(
+          kernel::PermuteAccum<word, j><<<grid_dim, kernel_block_dim_, 0, stream>>>(
               dst_ptr_list, primes, num_q_primes, src_ptr_list[0],
               src_ptr_list[1], src_ptr_list[2], src_ptr_list[3],
               src_ptr_list[4], src_ptr_list[5], src_ptr_list[6],
@@ -2168,7 +2885,9 @@ void ElementWiseHandler<word>::Accum(
   const word *primes = param_.GetPrimesPtr(np);
   int num_q_primes = np.GetNumQ();
   int q_size = num_q_primes * param_.degree_;
-  int grid_dim = np.GetNumTotal() * param_.degree_ / kernel_block_dim_;
+  int grid_dim = np.GetNumTotal() * param_.degree_ /
+                 (kernel_block_dim_ * kernel::elem_width<word>);
+  const cudaStream_t stream = ActiveStream();
 
   constexpr_for<1, max_num_poly_ + 1>([&](auto j) {
     if (num_poly != j) return;
@@ -2185,39 +2904,39 @@ void ElementWiseHandler<word>::Accum(
     // Hard-coded kernel launch
     switch (num_accum) {
       case 2:
-        kernel::Sum<word, j><<<grid_dim, kernel_block_dim_>>>(
+        kernel::Sum<word, j><<<grid_dim, kernel_block_dim_, 0, stream>>>(
             dst_ptr_list, primes, num_q_primes, src_ptr_list[0],
             src_ptr_list[1]);
         break;
       case 3:
-        kernel::Sum<word, j><<<grid_dim, kernel_block_dim_>>>(
+        kernel::Sum<word, j><<<grid_dim, kernel_block_dim_, 0, stream>>>(
             dst_ptr_list, primes, num_q_primes, src_ptr_list[0],
             src_ptr_list[1], src_ptr_list[2]);
         break;
       case 4:
-        kernel::Sum<word, j><<<grid_dim, kernel_block_dim_>>>(
+        kernel::Sum<word, j><<<grid_dim, kernel_block_dim_, 0, stream>>>(
             dst_ptr_list, primes, num_q_primes, src_ptr_list[0],
             src_ptr_list[1], src_ptr_list[2], src_ptr_list[3]);
         break;
       case 5:
-        kernel::Sum<word, j><<<grid_dim, kernel_block_dim_>>>(
+        kernel::Sum<word, j><<<grid_dim, kernel_block_dim_, 0, stream>>>(
             dst_ptr_list, primes, num_q_primes, src_ptr_list[0],
             src_ptr_list[1], src_ptr_list[2], src_ptr_list[3], src_ptr_list[4]);
         break;
       case 6:
-        kernel::Sum<word, j><<<grid_dim, kernel_block_dim_>>>(
+        kernel::Sum<word, j><<<grid_dim, kernel_block_dim_, 0, stream>>>(
             dst_ptr_list, primes, num_q_primes, src_ptr_list[0],
             src_ptr_list[1], src_ptr_list[2], src_ptr_list[3], src_ptr_list[4],
             src_ptr_list[5]);
         break;
       case 7:
-        kernel::Sum<word, j><<<grid_dim, kernel_block_dim_>>>(
+        kernel::Sum<word, j><<<grid_dim, kernel_block_dim_, 0, stream>>>(
             dst_ptr_list, primes, num_q_primes, src_ptr_list[0],
             src_ptr_list[1], src_ptr_list[2], src_ptr_list[3], src_ptr_list[4],
             src_ptr_list[5], src_ptr_list[6]);
         break;
       case 8:
-        kernel::Sum<word, j><<<grid_dim, kernel_block_dim_>>>(
+        kernel::Sum<word, j><<<grid_dim, kernel_block_dim_, 0, stream>>>(
             dst_ptr_list, primes, num_q_primes, src_ptr_list[0],
             src_ptr_list[1], src_ptr_list[2], src_ptr_list[3], src_ptr_list[4],
             src_ptr_list[5], src_ptr_list[6], src_ptr_list[7]);
@@ -2233,9 +2952,11 @@ template <typename word>
 void ElementWiseHandler<word>::CAccum(
     std::vector<DvView<word>> &dst, const NPInfo &np,
     const std::vector<std::vector<DvConstView<word>>> &ct_srcs,
-    const std::vector<DvConstView<word>> &common_srcs) const {
+    const std::vector<DvConstView<word>> &common_srcs,
+    const DvConstView<word> *add_const) const {
   if (kMergeCMult) {
-    CPAccumWorker<true>(dst, np, ct_srcs, common_srcs);
+    CPAccumWorker<true>(dst, np, ct_srcs, common_srcs, nullptr, nullptr,
+                        add_const);
     return;
   }
 
@@ -2268,6 +2989,11 @@ void ElementWiseHandler<word>::CAccum(
     MultConst(tmp_view, np, ct_srcs.at(i), common_srcs.at(i));
     Add(dst, np, tmp_const_view, dst_const_view);
   }
+  if (add_const != nullptr) {
+    std::vector<DvView<word>> bx_dst{dst.at(0)};
+    std::vector<DvConstView<word>> bx_src{dst_const_view.at(0)};
+    AddConst(bx_dst, np, bx_src, *add_const);
+  }
 }
 
 template <typename word>
@@ -2283,9 +3009,10 @@ void ElementWiseHandler<word>::FillSeededAx(DeviceVector<word> &dst,
   const int blocks = (threads + kernel_block_dim_ - 1) / kernel_block_dim_;
   DeviceVector<uint32_t> seed_device(8);
   CopyHostToDevice(seed_device, HostVector<uint32_t>(seed, seed + 8));
-  kernel::FillSeededUniformKernel<word><<<blocks, kernel_block_dim_>>>(
-      dst.data(), param_.GetPrimesPtr(np), count, degree, seed_device.data(),
-      digit);
+  kernel::FillSeededUniformKernel<word>
+      <<<blocks, kernel_block_dim_, 0, ActiveStream()>>>(
+          dst.data(), param_.GetPrimesPtr(np), count, degree,
+          seed_device.data(), digit);
 }
 
 template <typename word>
@@ -2384,11 +3111,12 @@ void ElementWiseHandler<word>::PAccumSeeded(
   auto launch = [&](auto uo_tag, auto rx_tag, auto perm_tag) {
     kernel::PAccumSeededKernel<word, decltype(uo_tag)::value,
                                decltype(rx_tag)::value,
-                               decltype(perm_tag)::value><<<blocks, 128>>>(
-        dst[0].data(), dst[1].data(), param_.GetPrimesPtr(np),
-        param_.GetInvPrimesPtr(np), np.GetNumQ(), param_.degree_, num_accum,
-        np.GetNumTotal(), front_offset, inputs, orig_ptr, p_prod, orig_bx,
-        orig_ax, inv_gf, accumulate, identity_ax);
+                               decltype(perm_tag)::value>
+        <<<blocks, 128, 0, ActiveStream()>>>(
+            dst[0].data(), dst[1].data(), param_.GetPrimesPtr(np),
+            param_.GetInvPrimesPtr(np), np.GetNumQ(), param_.degree_, num_accum,
+            np.GetNumTotal(), front_offset, inputs, orig_ptr, p_prod, orig_bx,
+            orig_ax, inv_gf, accumulate, identity_ax);
   };
   if (use_orig) {
     if (has_rx) {
@@ -2457,34 +3185,35 @@ void ElementWiseHandler<word>::MultKeyFusedStored(
     const word *primes = param_.GetPrimesPtr(np);
     const auto *inv_primes = param_.GetInvPrimesPtr(np);
     const int nq = np.GetNumQ();
+    const cudaStream_t stream = ActiveStream();
     switch (num_accum) {
       case 1:
         kernel::MultKeyFusedStoredKernel<word, kRx, kPerm>
-            <<<grid_dim, kernel_block_dim_>>>(
+            <<<grid_dim, kernel_block_dim_, 0, stream>>>(
                 dst[0].data(), dst[1].data(), primes, inv_primes, nq, p_prod,
                 orig_bx, orig_ax, inv_gf, accumulate, identity_ax, d[0]);
         break;
       case 2:
         kernel::MultKeyFusedStoredKernel<word, kRx, kPerm>
-            <<<grid_dim, kernel_block_dim_>>>(
+            <<<grid_dim, kernel_block_dim_, 0, stream>>>(
                 dst[0].data(), dst[1].data(), primes, inv_primes, nq, p_prod,
                 orig_bx, orig_ax, inv_gf, accumulate, identity_ax, d[0], d[1]);
         break;
       case 3:
         kernel::MultKeyFusedStoredKernel<word, kRx, kPerm>
-            <<<grid_dim, kernel_block_dim_>>>(
+            <<<grid_dim, kernel_block_dim_, 0, stream>>>(
                 dst[0].data(), dst[1].data(), primes, inv_primes, nq, p_prod,
                 orig_bx, orig_ax, inv_gf, accumulate, identity_ax, d[0], d[1], d[2]);
         break;
       case 4:
         kernel::MultKeyFusedStoredKernel<word, kRx, kPerm>
-            <<<grid_dim, kernel_block_dim_>>>(
+            <<<grid_dim, kernel_block_dim_, 0, stream>>>(
                 dst[0].data(), dst[1].data(), primes, inv_primes, nq, p_prod,
                 orig_bx, orig_ax, inv_gf, accumulate, identity_ax, d[0], d[1], d[2], d[3]);
         break;
       case 5:
         kernel::MultKeyFusedStoredKernel<word, kRx, kPerm>
-            <<<grid_dim, kernel_block_dim_>>>(
+            <<<grid_dim, kernel_block_dim_, 0, stream>>>(
                 dst[0].data(), dst[1].data(), primes, inv_primes, nq, p_prod,
                 orig_bx, orig_ax, inv_gf, accumulate, identity_ax, d[0], d[1], d[2], d[3], d[4]);
         break;
@@ -2600,6 +3329,7 @@ void ElementWiseHandler<word>::MultKeyFusedBatch(
         }
       }
     }
+    const cudaStream_t stream = ActiveStream();
     if constexpr (std::is_same_v<word, uint32_t> && kBatch <= 2) {
       if (seed) {
         kernel::SeededBatchKey key{};
@@ -2607,13 +3337,15 @@ void ElementWiseHandler<word>::MultKeyFusedBatch(
         std::copy_n(original_digits->begin(), num_accum, key.digits);
         key.front_offset = front_offset;
         kernel::PAccumSeededBatchKernel<kBatch, kRx, kPerm, kAccum, kIdentity>
-            <<<total_count / (128 * 8), 128>>>(params, key, primes, inv_primes, nq);
+            <<<total_count / (128 * 8), 128, 0, stream>>>(params, key, primes,
+                                                          inv_primes, nq);
         return;
       }
     }
     kernel::MultKeyFusedStoredBatchKernel<word, kBatch, kRx, kPerm, true,
                                          kAccum, kIdentity>
-        <<<grid_dim, kernel_block_dim_>>>(params, primes, inv_primes, nq);
+        <<<grid_dim, kernel_block_dim_, 0, stream>>>(params, primes, inv_primes,
+                                                     nq);
   };
 
   auto dispatch_chunk = [&](int base, auto batch, auto accum_tag,
@@ -2760,7 +3492,8 @@ void ElementWiseHandler<word>::MultKeyFusedSumBatch(
     }
     kernel::MultKeyFusedSumBatchKernel<word, kBatch, false, true, kAccum,
                                        kIdentity>
-        <<<grid_dim, kernel_block_dim_>>>(params, primes, inv_primes, nq);
+        <<<grid_dim, kernel_block_dim_, 0, ActiveStream()>>>(params, primes,
+                                                             inv_primes, nq);
   };
 
   for (int step_base = 0; step_base < step_total;
@@ -2806,7 +3539,8 @@ void ElementWiseHandler<word>::CPAccumWorker(
     const std::vector<std::vector<DvConstView<word>>> &ct_srcs,
     const std::vector<DvConstView<word>> &common_srcs,
     const ModUpOriginalSlices<word> *original_slices,
-    const std::vector<int> *original_digits) const {
+    const std::vector<int> *original_digits,
+    const DvConstView<word> *add_const) const {
   // Check the size of the vectors
   int num_poly = dst.size();
   AssertTrue(num_poly > 0 && num_poly <= max_num_poly_,
@@ -2852,11 +3586,11 @@ void ElementWiseHandler<word>::CPAccumWorker(
       digits_back_ptr = &digits_back;
     }
 
-    // Recursive call to accumulate the front and back
+    // Recursive call to accumulate the front and back; apply add_const once.
     CPAccumWorker<const_accum>(temp_view, np, ct_srcs_back, common_srcs_back,
-                               original_slices, digits_back_ptr);
+                               original_slices, digits_back_ptr, nullptr);
     CPAccumWorker<const_accum>(dst, np, ct_srcs_front, common_srcs_front,
-                               original_slices, digits_front_ptr);
+                               original_slices, digits_front_ptr, add_const);
     return;
   }
 
@@ -2873,7 +3607,11 @@ void ElementWiseHandler<word>::CPAccumWorker(
   const make_signed_t<word> *inv_primes = param_.GetInvPrimesPtr(np);
   int num_q_primes = np.GetNumQ();
   int q_size = num_q_primes * param_.degree_;
-  int grid_dim = np.GetNumTotal() * param_.degree_ / kernel_block_dim_;
+  int grid_dim = np.GetNumTotal() * param_.degree_ /
+                 (kernel_block_dim_ * kernel::elem_width<word>);
+  const cudaStream_t stream = ActiveStream();
+  const word *c0_ptr = add_const ? add_const->data() : nullptr;
+  const int c0_extra = add_const ? (add_const->QSize() - num_q_primes) : 0;
 
   constexpr_for<1, max_num_poly_ + 1>([&](auto j) {
     if (num_poly != j) return;
@@ -2911,58 +3649,60 @@ void ElementWiseHandler<word>::CPAccumWorker(
       switch (num_accum) {
         case 1:
           kernel::CPAccumAdd<word, j, const_accum>
-              <<<grid_dim, kernel_block_dim_>>>(dst_ptr_list, primes,
-                                                inv_primes, num_q_primes, src0,
-                                                src_ptr_list[0]);
+              <<<grid_dim, kernel_block_dim_, 0, stream>>>(
+                  dst_ptr_list, primes, inv_primes, num_q_primes, c0_ptr,
+                  c0_extra, src0, src_ptr_list[0]);
           break;
         case 2:
           kernel::CPAccumAdd<word, j, const_accum>
-              <<<grid_dim, kernel_block_dim_>>>(
-                  dst_ptr_list, primes, inv_primes, num_q_primes, src0,
-                  src_ptr_list[0], src_ptr_list[1]);
+              <<<grid_dim, kernel_block_dim_, 0, stream>>>(
+                  dst_ptr_list, primes, inv_primes, num_q_primes, c0_ptr,
+                  c0_extra, src0, src_ptr_list[0], src_ptr_list[1]);
           break;
         case 3:
           kernel::CPAccumAdd<word, j, const_accum>
-              <<<grid_dim, kernel_block_dim_>>>(
-                  dst_ptr_list, primes, inv_primes, num_q_primes, src0,
-                  src_ptr_list[0], src_ptr_list[1], src_ptr_list[2]);
+              <<<grid_dim, kernel_block_dim_, 0, stream>>>(
+                  dst_ptr_list, primes, inv_primes, num_q_primes, c0_ptr,
+                  c0_extra, src0, src_ptr_list[0], src_ptr_list[1],
+                  src_ptr_list[2]);
           break;
         case 4:
           kernel::CPAccumAdd<word, j, const_accum>
-              <<<grid_dim, kernel_block_dim_>>>(
-                  dst_ptr_list, primes, inv_primes, num_q_primes, src0,
-                  src_ptr_list[0], src_ptr_list[1], src_ptr_list[2],
-                  src_ptr_list[3]);
+              <<<grid_dim, kernel_block_dim_, 0, stream>>>(
+                  dst_ptr_list, primes, inv_primes, num_q_primes, c0_ptr,
+                  c0_extra, src0, src_ptr_list[0], src_ptr_list[1],
+                  src_ptr_list[2], src_ptr_list[3]);
           break;
         case 5:
           kernel::CPAccumAdd<word, j, const_accum>
-              <<<grid_dim, kernel_block_dim_>>>(
-                  dst_ptr_list, primes, inv_primes, num_q_primes, src0,
-                  src_ptr_list[0], src_ptr_list[1], src_ptr_list[2],
-                  src_ptr_list[3], src_ptr_list[4]);
+              <<<grid_dim, kernel_block_dim_, 0, stream>>>(
+                  dst_ptr_list, primes, inv_primes, num_q_primes, c0_ptr,
+                  c0_extra, src0, src_ptr_list[0], src_ptr_list[1],
+                  src_ptr_list[2], src_ptr_list[3], src_ptr_list[4]);
           break;
         case 6:
           kernel::CPAccumAdd<word, j, const_accum>
-              <<<grid_dim, kernel_block_dim_>>>(
-                  dst_ptr_list, primes, inv_primes, num_q_primes, src0,
-                  src_ptr_list[0], src_ptr_list[1], src_ptr_list[2],
-                  src_ptr_list[3], src_ptr_list[4], src_ptr_list[5]);
+              <<<grid_dim, kernel_block_dim_, 0, stream>>>(
+                  dst_ptr_list, primes, inv_primes, num_q_primes, c0_ptr,
+                  c0_extra, src0, src_ptr_list[0], src_ptr_list[1],
+                  src_ptr_list[2], src_ptr_list[3], src_ptr_list[4],
+                  src_ptr_list[5]);
           break;
         case 7:
           kernel::CPAccumAdd<word, j, const_accum>
-              <<<grid_dim, kernel_block_dim_>>>(
-                  dst_ptr_list, primes, inv_primes, num_q_primes, src0,
-                  src_ptr_list[0], src_ptr_list[1], src_ptr_list[2],
-                  src_ptr_list[3], src_ptr_list[4], src_ptr_list[5],
-                  src_ptr_list[6]);
+              <<<grid_dim, kernel_block_dim_, 0, stream>>>(
+                  dst_ptr_list, primes, inv_primes, num_q_primes, c0_ptr,
+                  c0_extra, src0, src_ptr_list[0], src_ptr_list[1],
+                  src_ptr_list[2], src_ptr_list[3], src_ptr_list[4],
+                  src_ptr_list[5], src_ptr_list[6]);
           break;
         case 8:
           kernel::CPAccumAdd<word, j, const_accum>
-              <<<grid_dim, kernel_block_dim_>>>(
-                  dst_ptr_list, primes, inv_primes, num_q_primes, src0,
-                  src_ptr_list[0], src_ptr_list[1], src_ptr_list[2],
-                  src_ptr_list[3], src_ptr_list[4], src_ptr_list[5],
-                  src_ptr_list[6], src_ptr_list[7]);
+              <<<grid_dim, kernel_block_dim_, 0, stream>>>(
+                  dst_ptr_list, primes, inv_primes, num_q_primes, c0_ptr,
+                  c0_extra, src0, src_ptr_list[0], src_ptr_list[1],
+                  src_ptr_list[2], src_ptr_list[3], src_ptr_list[4],
+                  src_ptr_list[5], src_ptr_list[6], src_ptr_list[7]);
           break;
         default:
           Fail("CPAccum: Invalid number of accumulations");
@@ -2972,56 +3712,56 @@ void ElementWiseHandler<word>::CPAccumWorker(
       switch (num_accum) {
         case 1:
           kernel::CPAccum<word, j, const_accum>
-              <<<grid_dim, kernel_block_dim_>>>(dst_ptr_list, primes,
-                                                inv_primes, num_q_primes,
-                                                src_ptr_list[0]);
+              <<<grid_dim, kernel_block_dim_, 0, stream>>>(
+                  dst_ptr_list, primes, inv_primes, num_q_primes, c0_ptr,
+                  c0_extra, src_ptr_list[0]);
           break;
         case 2:
           kernel::CPAccum<word, j, const_accum>
-              <<<grid_dim, kernel_block_dim_>>>(
-                  dst_ptr_list, primes, inv_primes, num_q_primes,
-                  src_ptr_list[0], src_ptr_list[1]);
+              <<<grid_dim, kernel_block_dim_, 0, stream>>>(
+                  dst_ptr_list, primes, inv_primes, num_q_primes, c0_ptr,
+                  c0_extra, src_ptr_list[0], src_ptr_list[1]);
           break;
         case 3:
           kernel::CPAccum<word, j, const_accum>
-              <<<grid_dim, kernel_block_dim_>>>(
-                  dst_ptr_list, primes, inv_primes, num_q_primes,
-                  src_ptr_list[0], src_ptr_list[1], src_ptr_list[2]);
+              <<<grid_dim, kernel_block_dim_, 0, stream>>>(
+                  dst_ptr_list, primes, inv_primes, num_q_primes, c0_ptr,
+                  c0_extra, src_ptr_list[0], src_ptr_list[1], src_ptr_list[2]);
           break;
         case 4:
           kernel::CPAccum<word, j, const_accum>
-              <<<grid_dim, kernel_block_dim_>>>(
-                  dst_ptr_list, primes, inv_primes, num_q_primes,
-                  src_ptr_list[0], src_ptr_list[1], src_ptr_list[2],
+              <<<grid_dim, kernel_block_dim_, 0, stream>>>(
+                  dst_ptr_list, primes, inv_primes, num_q_primes, c0_ptr,
+                  c0_extra, src_ptr_list[0], src_ptr_list[1], src_ptr_list[2],
                   src_ptr_list[3]);
           break;
         case 5:
           kernel::CPAccum<word, j, const_accum>
-              <<<grid_dim, kernel_block_dim_>>>(
-                  dst_ptr_list, primes, inv_primes, num_q_primes,
-                  src_ptr_list[0], src_ptr_list[1], src_ptr_list[2],
+              <<<grid_dim, kernel_block_dim_, 0, stream>>>(
+                  dst_ptr_list, primes, inv_primes, num_q_primes, c0_ptr,
+                  c0_extra, src_ptr_list[0], src_ptr_list[1], src_ptr_list[2],
                   src_ptr_list[3], src_ptr_list[4]);
           break;
         case 6:
           kernel::CPAccum<word, j, const_accum>
-              <<<grid_dim, kernel_block_dim_>>>(
-                  dst_ptr_list, primes, inv_primes, num_q_primes,
-                  src_ptr_list[0], src_ptr_list[1], src_ptr_list[2],
+              <<<grid_dim, kernel_block_dim_, 0, stream>>>(
+                  dst_ptr_list, primes, inv_primes, num_q_primes, c0_ptr,
+                  c0_extra, src_ptr_list[0], src_ptr_list[1], src_ptr_list[2],
                   src_ptr_list[3], src_ptr_list[4], src_ptr_list[5]);
           break;
         case 7:
           kernel::CPAccum<word, j, const_accum>
-              <<<grid_dim, kernel_block_dim_>>>(
-                  dst_ptr_list, primes, inv_primes, num_q_primes,
-                  src_ptr_list[0], src_ptr_list[1], src_ptr_list[2],
+              <<<grid_dim, kernel_block_dim_, 0, stream>>>(
+                  dst_ptr_list, primes, inv_primes, num_q_primes, c0_ptr,
+                  c0_extra, src_ptr_list[0], src_ptr_list[1], src_ptr_list[2],
                   src_ptr_list[3], src_ptr_list[4], src_ptr_list[5],
                   src_ptr_list[6]);
           break;
         case 8:
           kernel::CPAccum<word, j, const_accum>
-              <<<grid_dim, kernel_block_dim_>>>(
-                  dst_ptr_list, primes, inv_primes, num_q_primes,
-                  src_ptr_list[0], src_ptr_list[1], src_ptr_list[2],
+              <<<grid_dim, kernel_block_dim_, 0, stream>>>(
+                  dst_ptr_list, primes, inv_primes, num_q_primes, c0_ptr,
+                  c0_extra, src_ptr_list[0], src_ptr_list[1], src_ptr_list[2],
                   src_ptr_list[3], src_ptr_list[4], src_ptr_list[5],
                   src_ptr_list[6], src_ptr_list[7]);
           break;
@@ -3036,7 +3776,6 @@ void ElementWiseHandler<word>::CPAccumWorker(
 template <typename word>
 void ElementWiseHandler<word>::ModUpToMax(DvView<word> &dst,
                                           const DvConstView<word> &src1) const {
-  // Warn("ModUpToMax kernel is not very optimal.");
   int num_aux = dst.AuxSize() / param_.degree_;
   NPInfo max_np = param_.LevelToNP(param_.max_level_, num_aux);
   NPInfo min_np = param_.LevelToNP(-1);
@@ -3045,15 +3784,14 @@ void ElementWiseHandler<word>::ModUpToMax(DvView<word> &dst,
   AssertNPMatch(dst_temp, max_np);
 
   const word *primes = param_.GetPrimesPtr(max_np);
-  int num_q_primes = max_np.GetNumQ();
-  int q_size = num_q_primes * param_.degree_;
   int grid_dim = max_np.GetNumTotal() * param_.degree_ / kernel_block_dim_;
+  const cudaStream_t stream = ActiveStream();
 
   if (base_primes.size() == 2) {
-    kernel::ModUpToMax2<word><<<grid_dim, kernel_block_dim_>>>(
+    kernel::ModUpToMax2<word><<<grid_dim, kernel_block_dim_, 0, stream>>>(
         dst.data(), primes, base_primes.at(0), base_primes.at(1), src1.data());
   } else if (base_primes.size() == 1) {
-    kernel::ModUpToMax1<word><<<grid_dim, kernel_block_dim_>>>(
+    kernel::ModUpToMax1<word><<<grid_dim, kernel_block_dim_, 0, stream>>>(
         dst.data(), primes, base_primes.at(0), src1.data());
   } else {
     Fail("ModUpToMax: Invalid base primes size");
@@ -3065,19 +3803,20 @@ void ElementWiseHandler<word>::MultImaginaryUnit(
     std::vector<DvView<word>> &dst, const NPInfo &np,
     const std::vector<DvConstView<word>> &src1,
     const DvConstView<word> &src_i_unit) const {
-  // Check the size of the vectors
   int num_poly = dst.size();
   AssertTrue(num_poly == static_cast<int>(src1.size()),
              "MultImaginaryUnit: Incompatible dst/src size");
   AssertTrue(num_poly > 0 && num_poly <= max_num_poly_,
              "MultImaginaryUnit: Invalid number of polynomials");
-  AssertNPMatch({dst}, np);
+  AssertNPMatch(dst, np);
 
   const word *primes = param_.GetPrimesPtr(np);
   const make_signed_t<word> *inv_primes = param_.GetInvPrimesPtr(np);
   int num_q_primes = np.GetNumQ();
   int q_size = num_q_primes * param_.degree_;
-  int grid_dim = np.GetNumTotal() * param_.degree_ / kernel_block_dim_;
+  int grid_dim = np.GetNumTotal() * param_.degree_ /
+                 (kernel_block_dim_ * kernel::elem_width<word>);
+  const cudaStream_t stream = ActiveStream();
 
   constexpr_for<1, max_num_poly_ + 1>([&](auto j) {
     if (num_poly != j) return;
@@ -3087,9 +3826,749 @@ void ElementWiseHandler<word>::MultImaginaryUnit(
     InputPtrList<word, 1> i_unit(src_i_unit);
     i_unit.extra_ = src_i_unit.QSize() - q_size;
 
-    kernel::MultImaginaryUnit<word, j><<<grid_dim, kernel_block_dim_>>>(
-        dst_ptr_list, primes, inv_primes, num_q_primes, src1_ptr_list, i_unit);
+    kernel::MultImaginaryUnit<word, j>
+        <<<grid_dim, kernel_block_dim_, 0, stream>>>(
+            dst_ptr_list, primes, inv_primes, num_q_primes, src1_ptr_list,
+            i_unit);
   });
+}
+
+template <typename word>
+void ElementWiseHandler<word>::PairPack(
+    std::vector<DvView<word>> &dst, const NPInfo &np,
+    const std::vector<DvConstView<word>> &a,
+    const std::vector<DvConstView<word>> &b,
+    const DvConstView<word> &src_i_unit) const {
+  const int num_poly = static_cast<int>(dst.size());
+  AssertTrue(num_poly == static_cast<int>(a.size()) &&
+                 num_poly == static_cast<int>(b.size()),
+             "PairPack: Incompatible dst/src size");
+  AssertTrue(num_poly > 0 && num_poly <= max_num_poly_,
+             "PairPack: Invalid number of polynomials");
+  AssertNPMatch(dst, np);
+
+  const word *primes = param_.GetPrimesPtr(np);
+  const auto *inv_primes = param_.GetInvPrimesPtr(np);
+  const int num_q = np.GetNumQ();
+  const int q_size = num_q * param_.degree_;
+  const int grid_dim = np.GetNumTotal() * param_.degree_ /
+                       (kernel_block_dim_ * kernel::elem_width<word>);
+  const cudaStream_t stream = ActiveStream();
+
+  constexpr_for<1, max_num_poly_ + 1>([&](auto j) {
+    if (num_poly != j) return;
+    OutputPtrList<word, j> dst_list(dst);
+    InputPtrList<word, j> a_list(a);
+    InputPtrList<word, j> b_list(b);
+    a_list.extra_ = a.at(0).QSize() - q_size;
+    b_list.extra_ = b.at(0).QSize() - q_size;
+    InputPtrList<word, 1> iu(src_i_unit);
+    iu.extra_ = src_i_unit.QSize() - q_size;
+    kernel::PairPackKernel<word, j>
+        <<<grid_dim, kernel_block_dim_, 0, stream>>>(
+            dst_list, primes, inv_primes, num_q, a_list, b_list, iu);
+  });
+}
+
+template <typename word>
+void ElementWiseHandler<word>::UnpackRI(
+    std::vector<DvView<word>> &dst_re, std::vector<DvView<word>> &dst_im,
+    const NPInfo &np, const std::vector<DvConstView<word>> &z,
+    const std::vector<DvConstView<word>> &cj,
+    const DvConstView<word> &src_i_unit) const {
+  const int num_poly = static_cast<int>(dst_re.size());
+  AssertTrue(num_poly == static_cast<int>(dst_im.size()) &&
+                 num_poly == static_cast<int>(z.size()) &&
+                 num_poly == static_cast<int>(cj.size()),
+             "UnpackRI: Incompatible dst/src size");
+  AssertTrue(num_poly > 0 && num_poly <= max_num_poly_,
+             "UnpackRI: Invalid number of polynomials");
+  AssertNPMatch(dst_re, np);
+  AssertNPMatch(dst_im, np);
+
+  const word *primes = param_.GetPrimesPtr(np);
+  const auto *inv_primes = param_.GetInvPrimesPtr(np);
+  const int num_q = np.GetNumQ();
+  const int q_size = num_q * param_.degree_;
+  const int grid_dim = np.GetNumTotal() * param_.degree_ /
+                       (kernel_block_dim_ * kernel::elem_width<word>);
+  const cudaStream_t stream = ActiveStream();
+
+  constexpr_for<1, max_num_poly_ + 1>([&](auto j) {
+    if (num_poly != j) return;
+    OutputPtrList<word, j> re_list(dst_re);
+    OutputPtrList<word, j> im_list(dst_im);
+    InputPtrList<word, j> z_list(z);
+    InputPtrList<word, j> cj_list(cj);
+    z_list.extra_ = z.at(0).QSize() - q_size;
+    cj_list.extra_ = cj.at(0).QSize() - q_size;
+    InputPtrList<word, 1> iu(src_i_unit);
+    iu.extra_ = src_i_unit.QSize() - q_size;
+    kernel::UnpackRIKernel<word, j>
+        <<<grid_dim, kernel_block_dim_, 0, stream>>>(
+            re_list, im_list, primes, inv_primes, num_q, z_list, cj_list, iu);
+  });
+}
+
+template <typename word>
+void ElementWiseHandler<word>::UnpackRIBatch(
+    std::vector<std::vector<DvView<word>>> &dst_re,
+    std::vector<std::vector<DvView<word>>> &dst_im, const NPInfo &np,
+    const std::vector<std::vector<DvConstView<word>>> &zs,
+    const std::vector<std::vector<DvConstView<word>>> &cjs,
+    const DvConstView<word> &src_i_unit) const {
+  const size_t total = dst_re.size();
+  AssertTrue(total == dst_im.size() && total == zs.size() && total == cjs.size(),
+             "UnpackRIBatch: size mismatch");
+  if (total == 0) return;
+  const int num_q = np.GetNumQ();
+  const int q_size = num_q * param_.degree_;
+  const int blocks = np.GetNumTotal() * param_.degree_ /
+                     (kernel_block_dim_ * kernel::elem_width<word>);
+  const cudaStream_t stream = ActiveStream();
+  InputPtrList<word, 1> iu(src_i_unit);
+  iu.extra_ = src_i_unit.QSize() - q_size;
+
+  for (size_t base = 0; base < total; base += 16) {
+    const int count = static_cast<int>(std::min<size_t>(16, total - base));
+    kernel::UnpackRIBatchParams<word> params{};
+    for (int b = 0; b < count; ++b) {
+      const size_t idx = base + b;
+      AssertNPMatch(dst_re[idx], np);
+      AssertNPMatch(dst_im[idx], np);
+      params.dst_re[b] = OutputPtrList<word, 2>(dst_re[idx]);
+      params.dst_im[b] = OutputPtrList<word, 2>(dst_im[idx]);
+      params.z[b] = InputPtrList<word, 2>(zs[idx]);
+      params.cj[b] = InputPtrList<word, 2>(cjs[idx]);
+      params.z[b].extra_ = zs[idx][0].QSize() - q_size;
+      params.cj[b].extra_ = cjs[idx][0].QSize() - q_size;
+    }
+    kernel::UnpackRIBatchKernel<word>
+        <<<dim3(blocks, 1, count), kernel_block_dim_, 0, stream>>>(
+            params, param_.GetPrimesPtr(np), param_.GetInvPrimesPtr(np), num_q,
+            iu);
+  }
+}
+
+template <typename word>
+void ElementWiseHandler<word>::TensorConstAddZ(
+    std::vector<DvView<word>> &dst, const NPInfo &np,
+    const std::vector<DvConstView<word>> &x,
+    const std::vector<DvConstView<word>> &y,
+    const std::vector<DvConstView<word>> *z, const DvConstView<word> *a,
+    const DvConstView<word> *b, cudaStream_t stream) const {
+  AssertTrue(np.num_aux_ == 0,
+             "TensorConstAddZ: auxiliary-prime limbs are unsupported");
+  AssertTrue(dst.size() == 3 && x.size() == 2 && y.size() == 2,
+             "TensorConstAddZ: invalid component count");
+  AssertNPMatch(dst, np);
+  const int words = np.GetNumQ() * param_.degree_;
+  for (const auto &in : x) AssertTrue(in.QSize() >= words, "TensorConstAddZ: short x");
+  for (const auto &in : y) AssertTrue(in.QSize() >= words, "TensorConstAddZ: short y");
+  if (z != nullptr) {
+    AssertTrue(z->size() == 2, "TensorConstAddZ: invalid z size");
+    for (const auto &in : *z) AssertTrue(in.QSize() >= words, "TensorConstAddZ: short z");
+  }
+  if (a != nullptr) AssertTrue(a->QSize() == np.GetNumQ(), "TensorConstAddZ: a mismatch");
+  if (b != nullptr) AssertTrue(b->QSize() == np.GetNumQ(), "TensorConstAddZ: b mismatch");
+
+  const int grid_dim =
+      words / (kernel_block_dim_ * kernel::elem_width<word>);
+  const cudaStream_t target_stream = ResolveStream(stream);
+  OutputPtrList<word, 3> dst_list(dst);
+  InputPtrList<word, 2> x_list(x);
+  InputPtrList<word, 2> y_list(y);
+  InputPtrList<word, 2> z_list =
+      (z != nullptr) ? InputPtrList<word, 2>(*z) : InputPtrList<word, 2>(x);
+  const word *a_ptr = a ? a->data() : nullptr;
+  const word *b_ptr = b ? b->data() : nullptr;
+  const word *primes = param_.GetPrimesPtr(np);
+  const auto *inv_primes = param_.GetInvPrimesPtr(np);
+
+  auto launch = [&](auto ha, auto hb, auto hz) {
+    kernel::TensorAffineKernel<word, decltype(ha)::value, decltype(hb)::value,
+                               decltype(hz)::value>
+        <<<grid_dim, kernel_block_dim_, 0, target_stream>>>(
+            dst_list, primes, inv_primes, x_list, y_list, z_list, a_ptr, b_ptr);
+  };
+  const bool has_a = (a != nullptr);
+  const bool has_b = (b != nullptr);
+  const bool has_z = (z != nullptr && has_b);
+  if (has_a) {
+    if (has_b) {
+      if (has_z) launch(std::true_type{}, std::true_type{}, std::true_type{});
+      else launch(std::true_type{}, std::true_type{}, std::false_type{});
+    } else {
+      launch(std::true_type{}, std::false_type{}, std::false_type{});
+    }
+  } else {
+    if (has_b) {
+      if (has_z) launch(std::false_type{}, std::true_type{}, std::true_type{});
+      else launch(std::false_type{}, std::true_type{}, std::false_type{});
+    } else {
+      launch(std::false_type{}, std::false_type{}, std::false_type{});
+    }
+  }
+}
+
+template <typename word>
+void ElementWiseHandler<word>::TensorAffineBatch(
+    std::vector<std::vector<DvView<word>>> &dst, const NPInfo &np,
+    const std::vector<std::vector<DvConstView<word>>> &x,
+    const std::vector<std::vector<DvConstView<word>>> &y,
+    const std::vector<std::vector<DvConstView<word>>> *z,
+    const DvConstView<word> *a, const DvConstView<word> *b,
+    cudaStream_t stream) const {
+  const size_t total = dst.size();
+  AssertTrue(total == x.size() && total == y.size(),
+             "TensorAffineBatch: size mismatch");
+  if (total == 0) return;
+  AssertTrue(np.num_aux_ == 0, "TensorAffineBatch: aux unsupported");
+  if (z != nullptr) AssertTrue(z->size() == total, "TensorAffineBatch: z size mismatch");
+  const int words = np.GetNumQ() * param_.degree_;
+  const int blocks = words / (kernel_block_dim_ * kernel::elem_width<word>);
+  const cudaStream_t target_stream = ResolveStream(stream);
+  const word *a_ptr = a ? a->data() : nullptr;
+  const word *b_ptr = b ? b->data() : nullptr;
+  const word *primes = param_.GetPrimesPtr(np);
+  const auto *inv_primes = param_.GetInvPrimesPtr(np);
+  const bool has_a = (a != nullptr);
+  const bool has_b = (b != nullptr);
+  const bool has_z = (z != nullptr && has_b);
+
+  for (size_t base = 0; base < total; base += 16) {
+    const int count = static_cast<int>(std::min<size_t>(16, total - base));
+    kernel::TensorAffineBatchParams<word> params{};
+    for (int lane = 0; lane < count; ++lane) {
+      const size_t idx = base + lane;
+      AssertNPMatch(dst[idx], np);
+      params.dst[lane] = OutputPtrList<word, 3>(dst[idx]);
+      params.x[lane] = InputPtrList<word, 2>(x[idx]);
+      params.y[lane] = InputPtrList<word, 2>(y[idx]);
+      params.z[lane] = has_z ? InputPtrList<word, 2>((*z)[idx])
+                             : InputPtrList<word, 2>(x[idx]);
+    }
+    auto launch = [&](auto ha, auto hb, auto hz) {
+      kernel::TensorAffineBatchKernel<word, decltype(ha)::value,
+                                      decltype(hb)::value, decltype(hz)::value>
+          <<<dim3(blocks, 1, count), kernel_block_dim_, 0, target_stream>>>(
+              params, primes, inv_primes, a_ptr, b_ptr);
+    };
+    if (has_a) {
+      if (has_b) {
+        if (has_z) launch(std::true_type{}, std::true_type{}, std::true_type{});
+        else launch(std::true_type{}, std::true_type{}, std::false_type{});
+      } else {
+        launch(std::true_type{}, std::false_type{}, std::false_type{});
+      }
+    } else {
+      if (has_b) {
+        if (has_z) launch(std::false_type{}, std::true_type{}, std::true_type{});
+        else launch(std::false_type{}, std::true_type{}, std::false_type{});
+      } else {
+        launch(std::false_type{}, std::false_type{}, std::false_type{});
+      }
+    }
+  }
+}
+
+template <typename word>
+void ElementWiseHandler<word>::CAccumBatch(
+    std::vector<std::vector<DvView<word>>> &dsts, const NPInfo &np,
+    const std::vector<std::vector<std::vector<DvConstView<word>>>> &ct_srcs,
+    const std::vector<DvConstView<word>> &const_srcs, bool inplace,
+    const DvConstView<word> *add_const) const {
+  const size_t total = dsts.size();
+  AssertTrue(total == ct_srcs.size(), "CAccumBatch: batch size mismatch");
+  if (total == 0) return;
+  const int num_terms = static_cast<int>(const_srcs.size());
+  if (num_terms == 0 && add_const == nullptr) return;
+  if (np.num_aux_ != 0 || num_terms > 8) {
+    for (size_t i = 0; i < total; ++i) {
+      auto srcs = ct_srcs[i];
+      if (inplace) {
+        std::vector<DvConstView<word>> dcv;
+        for (const auto &v : dsts[i]) dcv.emplace_back(v);
+        srcs.push_back(std::move(dcv));
+      }
+      CAccum(dsts[i], np, srcs, const_srcs, add_const);
+    }
+    return;
+  }
+  const int blocks = np.GetNumTotal() * param_.degree_ /
+                     (kernel_block_dim_ * kernel::elem_width<word>);
+  const cudaStream_t stream = ActiveStream();
+  for (size_t base = 0; base < total; base += 8) {
+    const int count = static_cast<int>(std::min<size_t>(8, total - base));
+    kernel::CAccumBatchParams<word> params{};
+    params.num_terms = num_terms;
+    params.inplace = inplace;
+    params.c0_ptr = add_const ? add_const->data() : nullptr;
+    for (int t = 0; t < num_terms; ++t) {
+      params.const_ptr[t] = const_srcs[t].data();
+    }
+    for (int lane = 0; lane < count; ++lane) {
+      const size_t idx = base + lane;
+      AssertNPMatch(dsts[idx], np);
+      AssertTrue(dsts[idx].size() == 2, "CAccumBatch: requires 2 polys");
+      params.dst[lane] = OutputPtrList<word, 2>(dsts[idx]);
+      for (int t = 0; t < num_terms; ++t) {
+        params.src[lane][t] = InputPtrList<word, 2>(ct_srcs[idx][t]);
+      }
+    }
+    kernel::CAccumBatchKernel<word>
+        <<<dim3(blocks, 1, count), kernel_block_dim_, 0, stream>>>(
+            params, param_.GetPrimesPtr(np), param_.GetInvPrimesPtr(np));
+  }
+}
+
+template <typename word>
+void ElementWiseHandler<word>::MultConstBatch(
+    std::vector<std::vector<DvView<word>>> &dsts, const NPInfo &np,
+    const std::vector<std::vector<DvConstView<word>>> &srcs,
+    const DvConstView<word> &const_src) const {
+  const size_t total = dsts.size();
+  AssertTrue(total == srcs.size(), "MultConstBatch: size mismatch");
+  if (total == 0) return;
+  const int num_q = np.GetNumQ();
+  const int q_size = num_q * param_.degree_;
+  const int blocks = np.GetNumTotal() * param_.degree_ /
+                     (kernel_block_dim_ * kernel::elem_width<word>);
+  const cudaStream_t stream = ActiveStream();
+  InputPtrList<word, 1> c_list(const_src);
+  c_list.extra_ = const_src.QSize() - num_q;
+
+  for (size_t base = 0; base < total; base += 16) {
+    const int count = static_cast<int>(std::min<size_t>(16, total - base));
+    kernel::UnaryBatch2Params<word> params{};
+    for (int b = 0; b < count; ++b) {
+      const size_t idx = base + b;
+      AssertNPMatch(dsts[idx], np);
+      AssertTrue(dsts[idx].size() == 2 && srcs[idx].size() == 2,
+                 "MultConstBatch: requires 2 polys");
+      params.dst[b] = OutputPtrList<word, 2>(dsts[idx]);
+      params.src[b] = InputPtrList<word, 2>(srcs[idx]);
+      params.src[b].extra_ = srcs[idx][0].QSize() - q_size;
+    }
+    kernel::MultConstBatchKernel<word>
+        <<<dim3(blocks, 1, count), kernel_block_dim_, 0, stream>>>(
+            params, param_.GetPrimesPtr(np), param_.GetInvPrimesPtr(np), num_q,
+            c_list);
+  }
+}
+
+template <typename word>
+void ElementWiseHandler<word>::AddBatch(
+    std::vector<std::vector<DvView<word>>> &dsts, const NPInfo &np,
+    const std::vector<std::vector<DvConstView<word>>> &lhs,
+    const std::vector<std::vector<DvConstView<word>>> &rhs) const {
+  const size_t total = dsts.size();
+  AssertTrue(total == lhs.size() && total == rhs.size(),
+             "AddBatch: size mismatch");
+  if (total == 0) return;
+  const int num_q = np.GetNumQ();
+  const int q_size = num_q * param_.degree_;
+  const int blocks = np.GetNumTotal() * param_.degree_ /
+                     (kernel_block_dim_ * kernel::elem_width<word>);
+  const cudaStream_t stream = ActiveStream();
+
+  for (size_t base = 0; base < total; base += 16) {
+    const int count = static_cast<int>(std::min<size_t>(16, total - base));
+    kernel::BinaryBatch2Params<word> params{};
+    for (int b = 0; b < count; ++b) {
+      const size_t idx = base + b;
+      AssertNPMatch(dsts[idx], np);
+      AssertTrue(dsts[idx].size() == 2 && lhs[idx].size() == 2 &&
+                     rhs[idx].size() == 2,
+                 "AddBatch: requires 2 polys");
+      params.dst[b] = OutputPtrList<word, 2>(dsts[idx]);
+      params.lhs[b] = InputPtrList<word, 2>(lhs[idx]);
+      params.rhs[b] = InputPtrList<word, 2>(rhs[idx]);
+      params.lhs[b].extra_ = lhs[idx][0].QSize() - q_size;
+      params.rhs[b].extra_ = rhs[idx][0].QSize() - q_size;
+    }
+    kernel::AddBatchKernel<word>
+        <<<dim3(blocks, 1, count), kernel_block_dim_, 0, stream>>>(
+            params, param_.GetPrimesPtr(np), num_q);
+  }
+}
+
+template <typename word>
+void ElementWiseHandler<word>::AddConstBatch(
+    std::vector<std::vector<DvView<word>>> &dsts, const NPInfo &np,
+    const std::vector<std::vector<DvConstView<word>>> &srcs,
+    const DvConstView<word> &const_src) const {
+  const size_t total = dsts.size();
+  AssertTrue(total == srcs.size(), "AddConstBatch: size mismatch");
+  if (total == 0) return;
+  const int num_q = np.GetNumQ();
+  const int q_size = num_q * param_.degree_;
+  const int blocks = np.GetNumTotal() * param_.degree_ /
+                     (kernel_block_dim_ * kernel::elem_width<word>);
+  const cudaStream_t stream = ActiveStream();
+  InputPtrList<word, 1> c_list(const_src);
+  c_list.extra_ = const_src.QSize() - num_q;
+
+  for (size_t base = 0; base < total; base += 16) {
+    const int count = static_cast<int>(std::min<size_t>(16, total - base));
+    kernel::UnaryBatch2Params<word> params{};
+    for (int b = 0; b < count; ++b) {
+      const size_t idx = base + b;
+      AssertNPMatch(dsts[idx], np);
+      AssertTrue(dsts[idx].size() == 2 && srcs[idx].size() == 2,
+                 "AddConstBatch: requires 2 polys");
+      params.dst[b] = OutputPtrList<word, 2>(dsts[idx]);
+      params.src[b] = InputPtrList<word, 2>(srcs[idx]);
+      params.src[b].extra_ = srcs[idx][0].QSize() - q_size;
+    }
+    kernel::AddConstBatchKernel<word>
+        <<<dim3(blocks, 1, count), kernel_block_dim_, 0, stream>>>(
+            params, param_.GetPrimesPtr(np), num_q, c_list);
+  }
+}
+
+template <typename word>
+void ElementWiseHandler<word>::MultInlineConst(
+    std::vector<DvView<word>> &dst, const NPInfo &np,
+    const std::vector<DvConstView<word>> &src,
+    const InlineConst<word> &c) const {
+  const int num_poly = static_cast<int>(dst.size());
+  AssertTrue(num_poly == static_cast<int>(src.size()) && num_poly > 0 &&
+                 num_poly <= max_num_poly_,
+             "MultInlineConst: invalid num_poly");
+  AssertTrue(c.num_total == np.GetNumTotal(), "MultInlineConst: limb mismatch");
+  AssertNPMatch(dst, np);
+  const int num_q = np.GetNumQ();
+  const int q_size = num_q * param_.degree_;
+  const int grid_dim = np.GetNumTotal() * param_.degree_ /
+                       (kernel_block_dim_ * kernel::elem_width<word>);
+  const cudaStream_t stream = ActiveStream();
+  constexpr_for<1, max_num_poly_ + 1>([&](auto j) {
+    if (num_poly != j) return;
+    OutputPtrList<word, j> dst_list(dst);
+    InputPtrList<word, j> src_list(src);
+    src_list.extra_ = src.at(0).QSize() - q_size;
+    kernel::MultInlineConstKernel<word, j>
+        <<<grid_dim, kernel_block_dim_, 0, stream>>>(
+            dst_list, param_.GetPrimesPtr(np), param_.GetInvPrimesPtr(np),
+            num_q, src_list, c);
+  });
+}
+
+template <typename word>
+void ElementWiseHandler<word>::MultInlineConstBatch(
+    std::vector<std::vector<DvView<word>>> &dsts, const NPInfo &np,
+    const std::vector<std::vector<DvConstView<word>>> &srcs,
+    const std::vector<InlineConst<word>> &cs,
+    const std::vector<int> &const_indices) const {
+  const size_t total = dsts.size();
+  AssertTrue(total == srcs.size() && total == const_indices.size(),
+             "MultInlineConstBatch: size mismatch");
+  if (total == 0) return;
+  const int num_q = np.GetNumQ();
+  const int q_size = num_q * param_.degree_;
+  const int blocks = np.GetNumTotal() * param_.degree_ /
+                     (kernel_block_dim_ * kernel::elem_width<word>);
+  const cudaStream_t stream = ActiveStream();
+
+  // Pack up to 16 lanes with up to 4 distinct inline constants per launch.
+  size_t pos = 0;
+  while (pos < total) {
+    kernel::MultiInlineConstBatchParams<word> params{};
+    int unique_map[4] = {-1, -1, -1, -1};
+    int num_unique = 0;
+    int count = 0;
+    while (pos < total && count < 16) {
+      const int cid = const_indices[pos];
+      AssertTrue(cid >= 0 && cid < static_cast<int>(cs.size()),
+                 "MultInlineConstBatch: const index out of range");
+      int slot = -1;
+      for (int u = 0; u < num_unique; ++u) {
+        if (unique_map[u] == cid) { slot = u; break; }
+      }
+      if (slot < 0) {
+        if (num_unique == 4) break;
+        slot = num_unique++;
+        unique_map[slot] = cid;
+        params.cs[slot] = cs[cid];
+      }
+      AssertNPMatch(dsts[pos], np);
+      params.dst[count] = OutputPtrList<word, 2>(dsts[pos]);
+      params.src[count] = InputPtrList<word, 2>(srcs[pos]);
+      params.src[count].extra_ = srcs[pos][0].QSize() - q_size;
+      params.c_idx[count] = static_cast<uint8_t>(slot);
+      ++count;
+      ++pos;
+    }
+    kernel::MultInlineConstBatchKernel<word>
+        <<<dim3(blocks, 1, count), kernel_block_dim_, 0, stream>>>(
+            params, param_.GetPrimesPtr(np), param_.GetInvPrimesPtr(np), num_q);
+  }
+}
+
+template <typename word>
+void ElementWiseHandler<word>::AddInlineConst(
+    std::vector<DvView<word>> &dst, const NPInfo &np,
+    const std::vector<DvConstView<word>> &src, const InlineConst<word> &c,
+    bool copy_tail) const {
+  const int num_poly = static_cast<int>(dst.size());
+  AssertTrue(num_poly == static_cast<int>(src.size()) && num_poly > 0 &&
+                 num_poly <= max_num_poly_,
+             "AddInlineConst: invalid num_poly");
+  AssertTrue(c.num_total == np.GetNumTotal(), "AddInlineConst: limb mismatch");
+  AssertNPMatch(dst, np);
+  const int num_q = np.GetNumQ();
+  const int q_size = num_q * param_.degree_;
+  const int grid_dim = np.GetNumTotal() * param_.degree_ /
+                       (kernel_block_dim_ * kernel::elem_width<word>);
+  const cudaStream_t stream = ActiveStream();
+  constexpr_for<1, max_num_poly_ + 1>([&](auto j) {
+    if (num_poly != j) return;
+    OutputPtrList<word, j> dst_list(dst);
+    InputPtrList<word, j> src_list(src);
+    src_list.extra_ = src.at(0).QSize() - q_size;
+    if (copy_tail) {
+      kernel::AddInlineConstKernel<word, j, true>
+          <<<grid_dim, kernel_block_dim_, 0, stream>>>(
+              dst_list, param_.GetPrimesPtr(np), num_q, src_list, c);
+    } else {
+      kernel::AddInlineConstKernel<word, j, false>
+          <<<grid_dim, kernel_block_dim_, 0, stream>>>(
+              dst_list, param_.GetPrimesPtr(np), num_q, src_list, c);
+    }
+  });
+}
+
+template <typename word>
+void ElementWiseHandler<word>::AddInlineConstBatch(
+    std::vector<std::vector<DvView<word>>> &dsts, const NPInfo &np,
+    const std::vector<std::vector<DvConstView<word>>> &srcs,
+    const std::vector<InlineConst<word>> &cs,
+    const std::vector<int> &const_indices) const {
+  const size_t total = dsts.size();
+  AssertTrue(total == srcs.size() && total == const_indices.size(),
+             "AddInlineConstBatch: size mismatch");
+  if (total == 0) return;
+  const int num_q = np.GetNumQ();
+  const int q_size = num_q * param_.degree_;
+  const int blocks = np.GetNumTotal() * param_.degree_ /
+                     (kernel_block_dim_ * kernel::elem_width<word>);
+  const cudaStream_t stream = ActiveStream();
+
+  size_t pos = 0;
+  while (pos < total) {
+    kernel::MultiInlineConstBatchParams<word> params{};
+    int unique_map[4] = {-1, -1, -1, -1};
+    int num_unique = 0;
+    int count = 0;
+    while (pos < total && count < 16) {
+      const int cid = const_indices[pos];
+      AssertTrue(cid >= 0 && cid < static_cast<int>(cs.size()),
+                 "AddInlineConstBatch: const index out of range");
+      int slot = -1;
+      for (int u = 0; u < num_unique; ++u) {
+        if (unique_map[u] == cid) { slot = u; break; }
+      }
+      if (slot < 0) {
+        if (num_unique == 4) break;
+        slot = num_unique++;
+        unique_map[slot] = cid;
+        params.cs[slot] = cs[cid];
+      }
+      AssertNPMatch(dsts[pos], np);
+      params.dst[count] = OutputPtrList<word, 2>(dsts[pos]);
+      params.src[count] = InputPtrList<word, 2>(srcs[pos]);
+      params.src[count].extra_ = srcs[pos][0].QSize() - q_size;
+      params.c_idx[count] = static_cast<uint8_t>(slot);
+      ++count;
+      ++pos;
+    }
+    kernel::AddInlineConstBatchKernel<word>
+        <<<dim3(blocks, 1, count), kernel_block_dim_, 0, stream>>>(
+            params, param_.GetPrimesPtr(np), num_q);
+  }
+}
+
+template <typename word>
+void ElementWiseHandler<word>::AffineInlineConstBatch(
+    std::vector<std::vector<DvView<word>>> &dsts, const NPInfo &np,
+    const std::vector<std::vector<DvConstView<word>>> &srcs,
+    const InlineConst<word> &a, const InlineConst<word> &b) const {
+  const size_t total = dsts.size();
+  AssertTrue(total == srcs.size(), "AffineInlineConstBatch: size mismatch");
+  if (total == 0) return;
+  const int num_q = np.GetNumQ();
+  const int q_size = num_q * param_.degree_;
+  const int blocks = np.GetNumTotal() * param_.degree_ /
+                     (kernel_block_dim_ * kernel::elem_width<word>);
+  const cudaStream_t stream = ActiveStream();
+
+  for (size_t base = 0; base < total; base += 16) {
+    const int count = static_cast<int>(std::min<size_t>(16, total - base));
+    kernel::UnaryBatch2Params<word> params{};
+    for (int lane = 0; lane < count; ++lane) {
+      const size_t idx = base + lane;
+      AssertNPMatch(dsts[idx], np);
+      params.dst[lane] = OutputPtrList<word, 2>(dsts[idx]);
+      params.src[lane] = InputPtrList<word, 2>(srcs[idx]);
+      params.src[lane].extra_ = srcs[idx][0].QSize() - q_size;
+    }
+    kernel::AffineInlineConstBatchKernel<word>
+        <<<dim3(blocks, 1, count), kernel_block_dim_, 0, stream>>>(
+            params, param_.GetPrimesPtr(np), param_.GetInvPrimesPtr(np), num_q,
+            a, b);
+  }
+}
+
+template <typename word>
+void ElementWiseHandler<word>::DoubleSubOneInlineBatch(
+    std::vector<std::vector<DvView<word>>> &dsts, const NPInfo &np,
+    const std::vector<std::vector<DvConstView<word>>> &srcs,
+    const InlineConst<word> &neg_one) const {
+  const size_t total = dsts.size();
+  AssertTrue(total == srcs.size(), "DoubleSubOneInlineBatch: size mismatch");
+  if (total == 0) return;
+  const int num_q = np.GetNumQ();
+  const int q_size = num_q * param_.degree_;
+  const int blocks = np.GetNumTotal() * param_.degree_ /
+                     (kernel_block_dim_ * kernel::elem_width<word>);
+  const cudaStream_t stream = ActiveStream();
+
+  for (size_t base = 0; base < total; base += 16) {
+    const int count = static_cast<int>(std::min<size_t>(16, total - base));
+    kernel::UnaryBatch2Params<word> params{};
+    for (int lane = 0; lane < count; ++lane) {
+      const size_t idx = base + lane;
+      AssertNPMatch(dsts[idx], np);
+      params.dst[lane] = OutputPtrList<word, 2>(dsts[idx]);
+      params.src[lane] = InputPtrList<word, 2>(srcs[idx]);
+      params.src[lane].extra_ = srcs[idx][0].QSize() - q_size;
+    }
+    kernel::DoubleSubOneInlineBatchKernel<word>
+        <<<dim3(blocks, 1, count), kernel_block_dim_, 0, stream>>>(
+            params, param_.GetPrimesPtr(np), num_q, neg_one);
+  }
+}
+
+template <typename word>
+void ElementWiseHandler<word>::SubMultInlineConst(
+    std::vector<DvView<word>> &dst, const NPInfo &np,
+    const std::vector<DvConstView<word>> &a,
+    const std::vector<DvConstView<word>> &b,
+    const InlineConst<word> &c) const {
+  const int num_poly = static_cast<int>(dst.size());
+  AssertTrue(num_poly == static_cast<int>(a.size()) &&
+                 num_poly == static_cast<int>(b.size()) && num_poly > 0 &&
+                 num_poly <= max_num_poly_,
+             "SubMultInlineConst: invalid num_poly");
+  AssertNPMatch(dst, np);
+  const int num_q = np.GetNumQ();
+  const int q_size = num_q * param_.degree_;
+  const int grid_dim = np.GetNumTotal() * param_.degree_ /
+                       (kernel_block_dim_ * kernel::elem_width<word>);
+  const cudaStream_t stream = ActiveStream();
+  constexpr_for<1, max_num_poly_ + 1>([&](auto j) {
+    if (num_poly != j) return;
+    OutputPtrList<word, j> dst_list(dst);
+    InputPtrList<word, j> a_list(a);
+    InputPtrList<word, j> b_list(b);
+    a_list.extra_ = a.at(0).QSize() - q_size;
+    b_list.extra_ = b.at(0).QSize() - q_size;
+    kernel::SubMultInlineConstKernel<word, j>
+        <<<grid_dim, kernel_block_dim_, 0, stream>>>(
+            dst_list, param_.GetPrimesPtr(np), param_.GetInvPrimesPtr(np),
+            num_q, a_list, b_list, c);
+  });
+}
+
+template <typename word>
+void ElementWiseHandler<word>::PseudoModUpZeroExtend(
+    std::vector<DvView<word>> &dst, const NPInfo &modup_np,
+    const std::vector<DvConstView<word>> &src,
+    const DvConstView<word> &p_prod) const {
+  const int num_poly = static_cast<int>(dst.size());
+  AssertTrue(num_poly == static_cast<int>(src.size()) &&
+                 (num_poly == 1 || num_poly == 2),
+             "PseudoModUpZeroExtend: expects 1 or 2 polys");
+  AssertNPMatch(dst, modup_np);
+  const int num_q = modup_np.GetNumQ();
+  AssertTrue(p_prod.TotalSize() == num_q, "PseudoModUpZeroExtend: p_prod mismatch");
+  const int grid_dim = modup_np.GetNumTotal() * param_.degree_ /
+                       (kernel_block_dim_ * kernel::elem_width<word>);
+  const cudaStream_t stream = ActiveStream();
+  const word *primes = param_.GetPrimesPtr(modup_np);
+  const auto *inv_primes = param_.GetInvPrimesPtr(modup_np);
+  if (num_poly == 1) {
+    kernel::PseudoModUpZeroExtendKernel<word, 1>
+        <<<grid_dim, kernel_block_dim_, 0, stream>>>(
+            OutputPtrList<word, 1>(dst), primes, inv_primes, num_q,
+            InputPtrList<word, 1>(src), p_prod.data());
+  } else {
+    kernel::PseudoModUpZeroExtendKernel<word, 2>
+        <<<grid_dim, kernel_block_dim_, 0, stream>>>(
+            OutputPtrList<word, 2>(dst), primes, inv_primes, num_q,
+            InputPtrList<word, 2>(src), p_prod.data());
+  }
+}
+
+template <typename word>
+void ElementWiseHandler<word>::ModUpToMaxPair(
+    DvView<word> &dst_bx, DvView<word> &dst_ax,
+    const DvConstView<word> &src_bx, const DvConstView<word> &src_ax) const {
+  const int bx_aux = dst_bx.AuxSize() / param_.degree_;
+  const int ax_aux = dst_ax.AuxSize() / param_.degree_;
+  const NPInfo bx_np = param_.LevelToNP(param_.max_level_, bx_aux);
+  const NPInfo ax_np = param_.LevelToNP(param_.max_level_, ax_aux);
+  const NPInfo max_np = (ax_aux >= bx_aux) ? ax_np : bx_np;
+  const NPInfo min_np = param_.LevelToNP(-1);
+  const std::vector<word> base_primes = param_.GetPrimeVector(min_np);
+  auto bx_v = std::vector<DvView<word>>{dst_bx};
+  auto ax_v = std::vector<DvView<word>>{dst_ax};
+  AssertNPMatch(bx_v, bx_np);
+  AssertNPMatch(ax_v, ax_np);
+
+  const word *primes = param_.GetPrimesPtr(max_np);
+  const int grid_x = max_np.GetNumTotal() * param_.degree_ / kernel_block_dim_;
+  const cudaStream_t stream = ActiveStream();
+  if (base_primes.size() == 2) {
+    kernel::ModUpToMaxPair2<word>
+        <<<dim3(grid_x, 1, 2), kernel_block_dim_, 0, stream>>>(
+            dst_bx.data(), dst_ax.data(), primes, bx_np.GetNumTotal(),
+            ax_np.GetNumTotal(), base_primes.at(0), base_primes.at(1),
+            src_bx.data(), src_ax.data());
+  } else if (base_primes.size() == 1) {
+    kernel::ModUpToMaxPair1<word>
+        <<<dim3(grid_x, 1, 2), kernel_block_dim_, 0, stream>>>(
+            dst_bx.data(), dst_ax.data(), primes, bx_np.GetNumTotal(),
+            ax_np.GetNumTotal(), base_primes.at(0), src_bx.data(),
+            src_ax.data());
+  } else {
+    Fail("ModUpToMaxPair: Invalid base primes size");
+  }
+}
+
+template <typename word>
+void ElementWiseHandler<word>::PMultAddPProd(
+    std::vector<DvView<word>> &dst, const NPInfo &np,
+    const std::vector<DvConstView<word>> &key_src,
+    const DvConstView<word> &pt_src, const DvConstView<word> &orig_bx,
+    const DvConstView<word> &p_prod) const {
+  AssertTrue(dst.size() == 2 && key_src.size() == 2,
+             "PMultAddPProd: requires 2 polys");
+  AssertNPMatch(dst, np);
+  const int num_q = np.GetNumQ();
+  const int q_size = num_q * param_.degree_;
+  const int grid_dim = np.GetNumTotal() * param_.degree_ /
+                       (kernel_block_dim_ * kernel::elem_width<word>);
+  const cudaStream_t stream = ActiveStream();
+  InputPtrList<word, 2> key_list(key_src);
+  key_list.extra_ = key_src.at(0).QSize() - q_size;
+  const int pt_extra = pt_src.QSize() - q_size;
+  kernel::PMultAddPProdKernel<word>
+      <<<grid_dim, kernel_block_dim_, 0, stream>>>(
+          OutputPtrList<word, 2>(dst), param_.GetPrimesPtr(np),
+          param_.GetInvPrimesPtr(np), num_q, key_list, pt_src.data(), pt_extra,
+          orig_bx.data(), p_prod.data());
 }
 
 // explicit instantiation
