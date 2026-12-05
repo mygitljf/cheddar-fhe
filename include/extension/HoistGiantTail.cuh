@@ -40,6 +40,7 @@ __device__ __forceinline__ uint4 PermuteScatterLanes(uint4 v, uint32_t idx,
 struct GiantTailPack {
   const uint32_t *modup[5]{};
   const uint32_t *key_b[5]{};
+  const uint32_t *bx_packed_meta = nullptr;
   SeededKey seed;
   const uint32_t *ct_bx = nullptr;
   int prime_offset=0, polynomial_offset=0, key_extra=0, num_total=0, count=0,
@@ -131,6 +132,23 @@ __global__ void GiantSeededPermuteAddKernel(
   const size_t absolute = key_i + (size_t(pack.prime_offset) << log_degree);
   const uint32_t counter =
       static_cast<uint32_t>((absolute >> 8) * 32u + (absolute & 31u));
+  const uint32_t mask = (1u << log_degree) - 1u;
+  const uint32_t src_x0 = static_cast<uint32_t>(i & ~size_t(255)) & mask;
+  const bool packed_bx = (pack.bx_packed_meta != nullptr);
+  uint32_t pk_tile_word_off = 0u, pk_bw = 32u, pk_mask = 0xFFFFFFFFu;
+  uint32_t pk_w_idx = 0u, pk_w_next = 0u, pk_b_off = 0u;
+  if (packed_bx) {
+    const int evk_limb = static_cast<int>(absolute >> log_degree);
+    const uint32_t meta = basic::StreamingLoadConst(pack.bx_packed_meta + evk_limb);
+    const uint32_t limb_off = seeded::DecodePackedOffset(meta);
+    pk_bw = seeded::DecodePackedBw(meta);
+    pk_mask = (pk_bw == 32u) ? 0xFFFFFFFFu : ((1u << pk_bw) - 1u);
+    const uint32_t bit_pos = static_cast<uint32_t>(lane) * pk_bw;
+    pk_w_idx = bit_pos >> 5;
+    pk_w_next = (pk_w_idx + 1u) & 31u;
+    pk_b_off = bit_pos & 31u;
+    pk_tile_word_off = limb_off + (src_x0 >> 5) * pk_bw;
+  }
   uint32_t rb[8] = {}, ra[8] = {};
 #pragma unroll 1
   for (int j = 0; j < 5; ++j) {
@@ -142,10 +160,17 @@ __global__ void GiantSeededPermuteAddKernel(
     const uint32_t *digit = pack.modup[j];
     if constexpr (use_original_slices)
       digit = pack.original_slices.Select(pack.digit_offset + j, limb, digit);
+    const uint32_t *kb_base = pack.key_b[j];
+    const uint32_t *pk_slice = kb_base + pk_tile_word_off;
+    const uint32_t *kb_ptr = kb_base + key_i;
 #pragma unroll
     for (int v = 0; v < 8; ++v) {
       const uint32_t m = __ldg(digit + i + v * 32);
-      const uint32_t b = __ldg(pack.key_b[j] + key_i + v * 32);
+      const uint32_t b =
+          packed_bx
+              ? seeded::UnpackBxWarpSlice(pk_slice + v * pk_bw, pk_bw, pk_mask,
+                                          pk_w_idx, pk_w_next, pk_b_off, lane)
+              : __ldg(kb_ptr + v * 32);
       rb[v] = basic::Add(rb[v], basic::MultMontgomery(m, b, q, qi), q);
       ra[v] = basic::Add(ra[v], basic::MultMontgomery(m, random[v], q, qi), q);
     }
@@ -155,8 +180,6 @@ __global__ void GiantSeededPermuteAddKernel(
     for (int v = 0; v < 8; ++v)
       rb[v] = basic::Add(rb[v], __ldg(pack.ct_bx + i + v * 32), q);
   }
-  const uint32_t mask = (1u << log_degree) - 1u;
-  const uint32_t src_x0 = static_cast<uint32_t>(i & ~size_t(255)) & mask;
   const uint32_t dst_tile_x =
       basic::BitReverse(
           (basic::BitReverse(src_x0, log_degree + 1) + 1u) * pack.galois - 1u,

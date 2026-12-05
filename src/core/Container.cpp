@@ -235,7 +235,30 @@ EvaluationKey<word>::EvaluationKey(const NPInfo &num_primes /*= NPInfo{}*/,
 }
 
 template <typename word>
+void EvaluationKey<word>::SetBxPackedMeta(std::vector<uint32_t> meta_host) {
+  bx_packed_meta_host_ = std::move(meta_host);
+  bx_packed_meta_dv_.resize(bx_packed_meta_host_.size());
+  if (!bx_packed_meta_host_.empty()) {
+    HostVector<uint32_t> h_meta(bx_packed_meta_host_.begin(),
+                                bx_packed_meta_host_.end());
+    CopyHostToDevice(bx_packed_meta_dv_, h_meta);
+  }
+  bx_packed_enabled_ = true;
+}
+
+template <typename word>
+void EvaluationKey<word>::ClearBxPacked() {
+  bx_packed_.clear();
+  bx_packed_meta_host_.clear();
+  bx_packed_meta_dv_.resize(0);
+  bx_packed_enabled_ = false;
+}
+
+template <typename word>
 int EvaluationKey<word>::GetBeta() const {
+  if (bx_packed_enabled_) {
+    return static_cast<int>(bx_packed_.size());
+  }
   if (!seeded_) {
     AssertTrue(bx_.size() == ax_.size(), "Evk beta mismatch");
   }
@@ -248,12 +271,21 @@ NPInfo EvaluationKey<word>::GetNP() const {
   int total = this->num_primes_.GetNumTotal();
 
   if (beta != 0) {
-    auto size = bx_[0].size();
-    AssertTrue(static_cast<int>(size) == total * Base::degree_,
-               "Evaluation key num primes mismatch");
-    for (int i = 0; i < beta; i++) {
-      AssertTrue(bx_[i].size() == size, "Evk DV size mismatch");
-      if (!seeded_) AssertTrue(ax_[i].size() == size, "Evk DV size mismatch");
+    if (bx_packed_enabled_) {
+      AssertTrue(static_cast<int>(bx_packed_meta_host_.size()) == total,
+                 "Packed evaluation key num primes mismatch");
+      auto size = bx_packed_[0].size();
+      for (int i = 0; i < beta; i++) {
+        AssertTrue(bx_packed_[i].size() == size, "Packed Evk DV size mismatch");
+      }
+    } else {
+      auto size = bx_[0].size();
+      AssertTrue(static_cast<int>(size) == total * Base::degree_,
+                 "Evaluation key num primes mismatch");
+      for (int i = 0; i < beta; i++) {
+        AssertTrue(bx_[i].size() == size, "Evk DV size mismatch");
+        if (!seeded_) AssertTrue(ax_[i].size() == size, "Evk DV size mismatch");
+      }
     }
   }
   return this->num_primes_;
@@ -261,6 +293,7 @@ NPInfo EvaluationKey<word>::GetNP() const {
 
 template <typename word>
 void EvaluationKey<word>::ModifyNP(const NPInfo &num_primes) {
+  AssertTrue(!bx_packed_enabled_, "ModifyNP is not supported on packed EVK");
   this->num_primes_ = num_primes;
   int beta = GetBeta();
   int new_size = num_primes.GetNumTotal() * Base::degree_;
@@ -273,6 +306,7 @@ void EvaluationKey<word>::ModifyNP(const NPInfo &num_primes) {
 template <typename word>
 DvView<word> EvaluationKey<word>::BxView(int index,
                                          int np_front_ignore /*= 0*/) {
+  AssertTrue(!bx_packed_enabled_, "Packed EVK does not expose dense BxView");
   int aux_size = this->num_primes_.num_aux_ * Base::degree_;
   int front_offset = np_front_ignore * Base::degree_;
   AssertTrue(index < GetBeta(), "Evk index out of range");
@@ -282,6 +316,7 @@ DvView<word> EvaluationKey<word>::BxView(int index,
 template <typename word>
 DvConstView<word> EvaluationKey<word>::BxConstView(
     int index, int np_front_ignore /*= 0*/) const {
+  AssertTrue(!bx_packed_enabled_, "Packed EVK does not expose dense BxConstView");
   int aux_size = this->num_primes_.num_aux_ * Base::degree_;
   int front_offset = np_front_ignore * Base::degree_;
   AssertTrue(index < GetBeta(), "Evk index out of range");

@@ -421,6 +421,7 @@ struct SeededBatchKey {
   uint32_t seed[8];
   int digits[5];
   int front_offset;
+  const uint32_t *bx_packed_meta;
 };
 
 template <int kBatch>
@@ -436,6 +437,7 @@ struct MultKeyFusedSumSeededParams {
   const uint32_t *modup[kBatch][5]{};
   int modup_extra[kBatch][5]{};
   const uint32_t *key_bx[kMaxSumSteps][5]{};
+  const uint32_t *bx_packed_meta[kMaxSumSteps]{};
   int key_extra[kMaxSumSteps]{};
   uint32_t seeds[kMaxSumSteps][8]{};
   uint32_t galois_factor[kMaxSumSteps]{};
@@ -446,6 +448,43 @@ struct MultKeyFusedSumSeededParams {
 };
 static_assert(sizeof(MultKeyFusedSumSeededParams<4>) < 4096,
               "seeded hoisted rotation sum launch descriptor is too large");
+
+// GPU exact lossless warp-slice bit-packer (1 warp per 32-coeff slice).
+// Packs each limb l using exact bit-width bw = DecodePackedBw(meta[l]).
+__global__ void PackEvkBxKernel(uint32_t *dst_packed, const uint32_t *src_bx,
+                                const uint32_t *packed_meta, int num_limbs,
+                                int degree) {
+  __shared__ uint32_t s_in[8][32];  // 8 warps/block (blockDim=256), 1 KiB.
+  const int warp_in_block = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int slices_per_limb = degree >> 5;
+  const int global_warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+  const int limb = global_warp / slices_per_limb;
+  if (limb >= num_limbs) return;
+  const int slice_idx = global_warp - limb * slices_per_limb;
+  const uint32_t meta = basic::StreamingLoadConst(packed_meta + limb);
+  const uint32_t limb_word_off = seeded::DecodePackedOffset(meta);
+  const uint32_t bw = seeded::DecodePackedBw(meta);
+  s_in[warp_in_block][lane] =
+      src_bx[static_cast<size_t>(limb) * degree + slice_idx * 32 + lane];
+  __syncwarp();
+  if (static_cast<uint32_t>(lane) < bw) {
+    uint32_t out_w = 0u;
+    const uint32_t bit_lo = static_cast<uint32_t>(lane) * 32u;
+    const uint32_t bit_hi = bit_lo + 32u;
+    uint32_t k = bit_lo / bw;
+    while (k < 32u) {
+      const uint32_t pos = k * bw;
+      if (pos >= bit_hi) break;
+      const uint32_t v = s_in[warp_in_block][k];
+      if (pos < bit_lo) out_w |= (v >> (bit_lo - pos));
+      else out_w |= (v << (pos - bit_lo));
+      ++k;
+    }
+    dst_packed[limb_word_off + static_cast<uint32_t>(slice_idx) * bw + lane] =
+        out_w;
+  }
+}
 
 // Coalesced warp-tile permute scatter through shared memory (256 coeffs/warp).
 // Every odd Galois automorphism maps a 256-aligned source tile bijectively to
@@ -521,6 +560,22 @@ __global__ void PAccumSeededBatchKernel(
           : 0u;
   const uint32_t pp =
       (!aux && params.p_prod != nullptr) ? basic::StreamingLoadConst(params.p_prod + limb) : 0u;
+  const bool packed_bx = (key.bx_packed_meta != nullptr);
+  uint32_t pk_limb_off = 0u, pk_bw = 32u, pk_mask = 0xFFFFFFFFu;
+  uint32_t pk_w_idx = 0u, pk_w_next = 0u, pk_b_off = 0u;
+  if (packed_bx) {
+    const int key_i0 = i + (aux ? params.digits[0].key_extra : 0);
+    const int evk_limb = (key_i0 + key.front_offset) >> log_degree;
+    const uint32_t meta = basic::StreamingLoadConst(key.bx_packed_meta + evk_limb);
+    pk_limb_off = seeded::DecodePackedOffset(meta);
+    pk_bw = seeded::DecodePackedBw(meta);
+    pk_mask = (pk_bw == 32u) ? 0xFFFFFFFFu : ((1u << pk_bw) - 1u);
+    const uint32_t bit_pos = static_cast<uint32_t>(lane) * pk_bw;
+    pk_w_idx = bit_pos >> 5;
+    pk_w_next = (pk_w_idx + 1u) & 31u;
+    pk_b_off = bit_pos & 31u;
+  }
+  const uint32_t pk_tile_word_off = pk_limb_off + (src_x0 >> 5) * pk_bw;
 
   if constexpr (kBatch <= 2) {
     uint32_t rb[kBatch][8]{}, ra[kBatch][8]{};
@@ -533,9 +588,14 @@ __global__ void PAccumSeededBatchKernel(
       seeded::Random8WithMuFast(random, key.seed,
                                 (absolute >> 8) * 32u + (absolute & 31u),
                                 static_cast<uint32_t>(key.digits[d]), q, mu);
+      const uint32_t *pk_slice = digit.bx + pk_tile_word_off;
 #pragma unroll
       for (int v = 0; v < 8; ++v) {
-        const uint32_t kb = __ldg(digit.bx + key_i + v * 32);
+        const uint32_t kb =
+            packed_bx
+                ? seeded::UnpackBxWarpSlice(pk_slice + v * pk_bw, pk_bw, pk_mask,
+                                            pk_w_idx, pk_w_next, pk_b_off, lane)
+                : __ldg(digit.bx + key_i + v * 32);
 #pragma unroll
         for (int b = 0; b < kBatch; ++b) {
           const bool orig = limb >= params.orig_start[b][d] && limb < params.orig_end[b][d];
@@ -619,10 +679,15 @@ __global__ void PAccumSeededBatchKernel(
                                 static_cast<uint32_t>(key.digits[d]), q, mu);
       uint32_t *ax_dst = s_ax + (d * 4 + warp) * 256;
       uint32_t *bx_dst = s_bx + (d * 4 + warp) * 256;
+      const uint32_t *pk_slice = digit.bx + pk_tile_word_off;
 #pragma unroll
       for (int v = 0; v < 8; ++v) {
         ax_dst[v * 32 + lane] = random[v];
-        bx_dst[v * 32 + lane] = __ldg(digit.bx + key_i + v * 32);
+        bx_dst[v * 32 + lane] =
+            packed_bx
+                ? seeded::UnpackBxWarpSlice(pk_slice + v * pk_bw, pk_bw, pk_mask,
+                                            pk_w_idx, pk_w_next, pk_b_off, lane)
+                : __ldg(digit.bx + key_i + v * 32);
       }
     }
     __syncwarp();
@@ -781,6 +846,22 @@ __global__ void MultKeyFusedSumBatchSeededKernel(
     const int key_i = src_i + (aux ? params.key_extra[s] : 0);
     const uint32_t absolute = static_cast<uint32_t>(key_i + params.front_offset);
     const uint32_t counter = (absolute >> 8) * 32u + (absolute & 31u);
+    const uint32_t *step_meta_ptr = params.bx_packed_meta[s];
+    const bool packed_bx = (step_meta_ptr != nullptr);
+    uint32_t pk_tile_word_off = 0u, pk_bw = 32u, pk_mask = 0xFFFFFFFFu;
+    uint32_t pk_w_idx = 0u, pk_w_next = 0u, pk_b_off = 0u;
+    if (packed_bx) {
+      const int evk_limb = static_cast<int>(absolute >> log_degree);
+      const uint32_t meta = basic::StreamingLoadConst(step_meta_ptr + evk_limb);
+      const uint32_t limb_off = seeded::DecodePackedOffset(meta);
+      pk_bw = seeded::DecodePackedBw(meta);
+      pk_mask = (pk_bw == 32u) ? 0xFFFFFFFFu : ((1u << pk_bw) - 1u);
+      const uint32_t bit_pos = static_cast<uint32_t>(lane) * pk_bw;
+      pk_w_idx = bit_pos >> 5;
+      pk_w_next = (pk_w_idx + 1u) & 31u;
+      pk_b_off = bit_pos & 31u;
+      pk_tile_word_off = limb_off + (source_tile >> 5) * pk_bw;
+    }
 
 #pragma unroll 1
     for (int d = 0; d < n_dig; ++d) {
@@ -789,11 +870,17 @@ __global__ void MultKeyFusedSumBatchSeededKernel(
                                 static_cast<uint32_t>(params.digits[d]), q, mu);
       uint32_t *ax_dst = s_ax + (d * kWarps + warp) * 256;
       uint32_t *bx_dst = s_bx + (d * kWarps + warp) * 256;
-      const uint32_t *kb_ptr = params.key_bx[s][d] + key_i;
+      const uint32_t *kb_base = params.key_bx[s][d];
+      const uint32_t *pk_slice = kb_base + pk_tile_word_off;
+      const uint32_t *kb_ptr = kb_base + key_i;
 #pragma unroll
       for (int v = 0; v < 8; ++v) {
         ax_dst[v * 32 + lane] = random[v];
-        bx_dst[v * 32 + lane] = __ldg(kb_ptr + v * 32);
+        bx_dst[v * 32 + lane] =
+            packed_bx
+                ? seeded::UnpackBxWarpSlice(pk_slice + v * pk_bw, pk_bw, pk_mask,
+                                            pk_w_idx, pk_w_next, pk_b_off, lane)
+                : __ldg(kb_ptr + v * 32);
       }
     }
     __syncwarp();
@@ -960,7 +1047,8 @@ __global__ void PAccumSeededKernel(word *dst_b, word *dst_a,
                                     const word *orig_b,
                                     const word *orig_a,
                                     uint32_t inv_galois_factor, bool accumulate,
-                                    const word *identity_ax) {
+                                    const word *identity_ax,
+                                    const uint32_t *bx_packed_meta) {
   extern __shared__ uint32_t s_perm_all[];
   const size_t t = blockIdx.x * blockDim.x + threadIdx.x;
   const int warp = threadIdx.x >> 5;
@@ -975,6 +1063,24 @@ __global__ void PAccumSeededKernel(word *dst_b, word *dst_a,
   const uint64_t mu = mu_primes
                           ? basic::StreamingLoadConst(mu_primes + prime_index)
                           : (~uint64_t{0} / static_cast<uint32_t>(q));
+  const bool packed_bx =
+      std::is_same_v<word, uint32_t> && (bx_packed_meta != nullptr);
+  uint32_t pk_tile_word_off = 0u, pk_bw = 32u, pk_mask = 0xFFFFFFFFu;
+  uint32_t pk_w_idx = 0u, pk_w_next = 0u, pk_b_off = 0u;
+  if (packed_bx) {
+    const size_t key_i0 = i + (prime_index >= num_q_primes ? inputs.v[0].bx_extra : 0);
+    const int evk_limb = static_cast<int>((key_i0 + static_cast<size_t>(front_offset)) >> log_degree);
+    const uint32_t meta = basic::StreamingLoadConst(bx_packed_meta + evk_limb);
+    const uint32_t limb_off = seeded::DecodePackedOffset(meta);
+    pk_bw = seeded::DecodePackedBw(meta);
+    pk_mask = (pk_bw == 32u) ? 0xFFFFFFFFu : ((1u << pk_bw) - 1u);
+    const uint32_t bit_pos = static_cast<uint32_t>(lane) * pk_bw;
+    pk_w_idx = bit_pos >> 5;
+    pk_w_next = (pk_w_idx + 1u) & 31u;
+    pk_b_off = bit_pos & 31u;
+    const uint32_t tile_x = static_cast<uint32_t>(i & ~size_t(255)) & static_cast<uint32_t>(degree - 1);
+    pk_tile_word_off = limb_off + (tile_x >> 5) * pk_bw;
+  }
   word rb[8] = {};
   word ra[8] = {};
 #pragma unroll
@@ -994,11 +1100,21 @@ __global__ void PAccumSeededKernel(word *dst_b, word *dst_a,
                           prime_index < in.orig_end;
     const word *digit_ptr = use_orig ? original_ptr : in.modup;
     const size_t digit_base = use_orig ? i : mod_i;
+    const uint32_t *pk_slice =
+        packed_bx ? (reinterpret_cast<const uint32_t *>(in.bx) + pk_tile_word_off) : nullptr;
 #pragma unroll
     for (int v = 0; v < 8; ++v) {
       const size_t offset = v * 32;
       const word m = basic::StreamingLoad(digit_ptr + digit_base + offset);
-      const word b = basic::StreamingLoad(in.bx + key_i + offset);
+      word b;
+      if constexpr (std::is_same_v<word, uint32_t>) {
+        b = packed_bx
+                ? seeded::UnpackBxWarpSlice(pk_slice + v * pk_bw, pk_bw, pk_mask,
+                                            pk_w_idx, pk_w_next, pk_b_off, lane)
+                : basic::StreamingLoad(in.bx + key_i + offset);
+      } else {
+        b = basic::StreamingLoad(in.bx + key_i + offset);
+      }
       rb[v] = basic::Add(rb[v], basic::MultMontgomery(m, b, q, qi), q);
       ra[v] = basic::Add(ra[v], basic::MultMontgomery(m, static_cast<word>(random[v]), q, qi), q);
     }
@@ -2723,6 +2839,28 @@ void ElementWiseHandler<word>::FillSeededAx(DeviceVector<word> &dst,
 }
 
 template <typename word>
+void ElementWiseHandler<word>::PackEvkBx(DeviceVector<uint32_t> &dst_packed,
+                                         const DvConstView<word> &src_bx,
+                                         const NPInfo &np,
+                                         const uint32_t *packed_meta_dv) const {
+  if constexpr (!std::is_same_v<word, uint32_t>) {
+    Fail("PackEvkBx requires uint32_t");
+  } else {
+    const int degree = param_.degree_;
+    const int num_limbs = np.GetNumTotal();
+    AssertTrue(degree % 32 == 0, "PackEvkBx requires degree multiple of 32");
+    AssertTrue(src_bx.TotalSize() == num_limbs * degree,
+               "PackEvkBx: source size mismatch");
+    const int total_warps = num_limbs * (degree >> 5);
+    const int block_threads = 256;  // 8 warps/block
+    const int warps_per_block = block_threads >> 5;
+    const int blocks = (total_warps + warps_per_block - 1) / warps_per_block;
+    kernel::PackEvkBxKernel<<<blocks, block_threads>>>(
+        dst_packed.data(), src_bx.data(), packed_meta_dv, num_limbs, degree);
+  }
+}
+
+template <typename word>
 void ElementWiseHandler<word>::PAccum(
     std::vector<DvView<word>> &dst, const NPInfo &np,
     const std::vector<std::vector<DvConstView<word>>> &ct_srcs,
@@ -2782,7 +2920,8 @@ void ElementWiseHandler<word>::PAccumSeeded(
     int front_offset, int evk_total_count,
     const ModUpOriginalSlices<word> *original_slices,
     const word *p_prod, const word *orig_bx, const word *orig_ax,
-    int permute_amount, bool accumulate, const word *identity_ax) const {
+    int permute_amount, bool accumulate, const word *identity_ax,
+    const uint32_t *bx_packed_meta) const {
   AssertTrue(dst.size() == 2, "PAccumSeeded requires two destination polynomials");
   const int num_accum = static_cast<int>(bx_srcs.size());
   AssertTrue(num_accum > 0 && num_accum <= 5,
@@ -2825,7 +2964,8 @@ void ElementWiseHandler<word>::PAccumSeeded(
         dst[0].data(), dst[1].data(), param_.GetPrimesPtr(np),
         param_.GetInvPrimesPtr(np), param_.GetMuPrimesPtr(np), np.GetNumQ(),
         param_.degree_, num_accum, np.GetNumTotal(), front_offset, inputs,
-        orig_ptr, p_prod, orig_bx, orig_ax, inv_gf, accumulate, identity_ax);
+        orig_ptr, p_prod, orig_bx, orig_ax, inv_gf, accumulate, identity_ax,
+        bx_packed_meta);
   };
   if (use_orig) {
     if (has_rx) {
@@ -2966,7 +3106,8 @@ void ElementWiseHandler<word>::MultKeyFusedBatch(
     const std::vector<const word *> &orig_bxs,
     const std::vector<const word *> &orig_axs,
     int permute_amount, const uint32_t *seed, int front_offset,
-    bool accumulate, const std::vector<const word *> &identity_axs) const {
+    bool accumulate, const std::vector<const word *> &identity_axs,
+    const uint32_t *bx_packed_meta) const {
   const int batch_total = static_cast<int>(dsts.size());
   if (batch_total == 0) return;
   AssertTrue(static_cast<int>(modup_srcs.size()) == batch_total &&
@@ -3043,6 +3184,7 @@ void ElementWiseHandler<word>::MultKeyFusedBatch(
         std::copy_n(seed, 8, key.seed);
         std::copy_n(original_digits->begin(), num_accum, key.digits);
         key.front_offset = front_offset;
+        key.bx_packed_meta = bx_packed_meta;
         const size_t smem_bytes =
             (kBatch <= 2)
                 ? (kPerm ? (4u * 256u * sizeof(uint32_t)) : 0u)
@@ -3253,7 +3395,8 @@ void ElementWiseHandler<word>::MultKeyFusedSumBatchSeeded(
     const word *p_prod, const std::vector<const word *> &orig_bxs,
     const std::vector<const word *> &identity_axs,
     const std::vector<int> &permute_amounts, int front_offset,
-    bool add_input) const {
+    bool add_input,
+    const std::vector<const uint32_t *> *bx_packed_metas) const {
   if constexpr (!std::is_same_v<word, uint32_t>) {
     Fail("MultKeyFusedSumBatchSeeded requires uint32_t");
   } else {
@@ -3296,6 +3439,11 @@ void ElementWiseHandler<word>::MultKeyFusedSumBatchSeeded(
         params.galois_factor[s] =
             PermuteAmountToGaloisFactor(permute_amounts[step]);
         params.key_extra[s] = key_bx_srcs[step][0].QSize() - q_size;
+        params.bx_packed_meta[s] =
+            (bx_packed_metas != nullptr &&
+             step < static_cast<int>(bx_packed_metas->size()))
+                ? (*bx_packed_metas)[step]
+                : nullptr;
         for (int w = 0; w < 8; ++w) params.seeds[s][w] = seeds[step][w];
         for (int d = 0; d < num_digits; ++d) {
           params.key_bx[s][d] = key_bx_srcs[step][d].data();

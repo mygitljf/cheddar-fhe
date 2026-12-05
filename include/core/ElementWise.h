@@ -138,7 +138,8 @@ class ElementWiseHandler {
                     const word *orig_bx = nullptr,
                     const word *orig_ax = nullptr,
                     int permute_amount = 0, bool accumulate = false,
-                    const word *identity_ax = nullptr) const;
+                    const word *identity_ax = nullptr,
+                    const uint32_t *bx_packed_meta = nullptr) const;
   void MultKeyFusedStored(
       std::vector<DvView<word>> &dst, const NPInfo &np,
       const std::vector<std::vector<DvConstView<word>>> &ct_srcs,
@@ -170,7 +171,8 @@ class ElementWiseHandler {
       const std::vector<const word *> &orig_axs,
       int permute_amount, const uint32_t *seed, int front_offset,
       bool accumulate = false,
-      const std::vector<const word *> &identity_axs = {}) const;
+      const std::vector<const word *> &identity_axs = {},
+      const uint32_t *bx_packed_meta = nullptr) const;
 
   // Sum several rotations into one extended-basis output. The key vectors
   // are indexed by step, then active digit. This path is used for materialized
@@ -198,7 +200,8 @@ class ElementWiseHandler {
       const word *p_prod, const std::vector<const word *> &orig_bxs,
       const std::vector<const word *> &identity_axs,
       const std::vector<int> &permute_amounts, int front_offset,
-      bool add_input) const;
+      bool add_input,
+      const std::vector<const uint32_t *> *bx_packed_metas = nullptr) const;
   void CAccum(std::vector<DvView<word>> &dst, const NPInfo &np,
               const std::vector<std::vector<DvConstView<word>>> &ct_srcs,
               const std::vector<DvConstView<word>> &const_srcs) const;
@@ -207,6 +210,11 @@ class ElementWiseHandler {
   void FillSeededAx(DeviceVector<word> &dst, const NPInfo &np,
                     const uint32_t seed[8],
                     int digit) const;
+
+  // Exact lossless warp-bitpacker for seeded EVK non-random bx polynomials.
+  void PackEvkBx(DeviceVector<uint32_t> &dst_packed,
+                 const DvConstView<word> &src_bx, const NPInfo &np,
+                 const uint32_t *packed_meta_dv) const;
 
   // Special functions, only use it when you know what you are doing
   void ModUpToMax(DvView<word> &dst, const DvConstView<word> &src1) const;

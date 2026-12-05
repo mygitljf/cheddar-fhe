@@ -311,14 +311,22 @@ class EvaluationKey : public Container<word> {
   std::vector<DeviceVector<word>> bx_;
   std::vector<DeviceVector<word>> ax_;
 
-  // Seeded EVKs retain bx_ and regenerate ax_ in the consuming kernel.  The
-  // fields are present for every word type so serialized/container code keeps
-  // one stable layout.  Runtime regeneration is currently enabled for the
-  // uint32_t backend only.
+  // Seeded EVKs retain bx_ (or exact lossless warp-bitpacked bx_packed_) and
+  // regenerate ax_ in the consuming kernel.  The fields are present for every
+  // word type so serialized/container code keeps one stable layout.  Runtime
+  // regeneration and bit-packing are currently enabled for uint32_t only.
   uint32_t seed_[8] = {};
   bool seeded_ = false;
+  std::vector<DeviceVector<uint32_t>> bx_packed_;
+  std::vector<uint32_t> bx_packed_meta_host_;
+  DeviceVector<uint32_t> bx_packed_meta_dv_;
+  bool bx_packed_enabled_ = false;
 
   bool IsSeeded() const { return seeded_; }
+  bool IsBxPacked() const { return bx_packed_enabled_ && !bx_packed_.empty(); }
+  const uint32_t *BxPackedMetaPtr() const {
+    return IsBxPacked() ? bx_packed_meta_dv_.data() : nullptr;
+  }
   const uint32_t *Seed() const { return seed_; }
   void SetSeed(const uint32_t seed[8]) {
     for (int i = 0; i < 8; ++i) seed_[i] = seed[i];
@@ -328,6 +336,8 @@ class EvaluationKey : public Container<word> {
     seeded_ = false;
     for (auto &seed_word : seed_) seed_word = 0;
   }
+  void SetBxPackedMeta(std::vector<uint32_t> meta_host);
+  void ClearBxPacked();
 
   /**
    * @brief Get beta, the number of polynomials in each vector of the evaluation

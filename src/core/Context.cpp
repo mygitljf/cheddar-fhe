@@ -28,6 +28,26 @@ bool BatchCompatible(const Ciphertext<word> &first,
   return BatchCompatible(first, lhs) && BatchCompatible(first, rhs);
 }
 
+// Returns a consumer view of EVK bx for either dense or warp-bitpacked storage.
+// For packed storage, data() points to word 0 of bx_packed_[d] while QSize()
+// preserves the logical (evk_num_q - prime_offset) * degree extent so key_extra
+// computes the exact EVK limb index.
+template <typename word>
+DvConstView<word> EvkBxViewForConsumer(const EvaluationKey<word> &key,
+                                       int digit, int prime_offset,
+                                       int degree) {
+  if constexpr (std::is_same_v<word, uint32_t>) {
+    if (key.IsBxPacked()) {
+      const NPInfo knp = key.GetNP();
+      const int aux_size = knp.num_aux_ * degree;
+      const int total_size = (knp.GetNumTotal() - prime_offset) * degree;
+      return DvConstView<word>(key.bx_packed_.at(digit).data(), total_size,
+                               aux_size);
+    }
+  }
+  return key.BxConstView(digit, prime_offset);
+}
+
 // Materialized seeded keys use the same multiply as stored keys. A compact
 // seeded key supplies only bx here and regenerates ax in the CUDA kernel.
 template <typename word>
@@ -35,7 +55,7 @@ auto BatchKeyViews(const EvaluationKey<word> &key, const std::vector<int> &digit
                    int prime_offset, int degree) {
   std::vector<std::vector<DvConstView<word>>> views;
   for (int d : digits) {
-    views.push_back({key.BxConstView(d, prime_offset)});
+    views.push_back({EvkBxViewForConsumer(key, d, prime_offset, degree)});
     if (!key.ax_.empty())
       views.back().push_back(key.ax_.at(d).ConstView(key.GetNP().num_aux_ * degree,
                                                     prime_offset * degree));
@@ -1041,9 +1061,11 @@ void Context<word>::HoistRotateSumBatch(
     } else if (fused_seeded) {
       std::vector<std::vector<DvConstView<word>>> key_bx_steps;
       std::vector<std::array<uint32_t, 8>> step_seeds;
+      std::vector<const uint32_t *> step_packed_metas;
       std::vector<int> nonzero_dists;
       key_bx_steps.reserve(normalized.size());
       step_seeds.reserve(normalized.size());
+      step_packed_metas.reserve(normalized.size());
       nonzero_dists.reserve(normalized.size());
       for (size_t s = 0; s < normalized.size(); ++s) {
         if (normalized[s] == 0) continue;
@@ -1051,17 +1073,20 @@ void Context<word>::HoistRotateSumBatch(
         std::vector<DvConstView<word>> digit_bxs;
         digit_bxs.reserve(active_digits.size());
         for (int d : active_digits)
-          digit_bxs.push_back(key.BxConstView(d, prime_offset));
+          digit_bxs.push_back(
+              EvkBxViewForConsumer(key, d, prime_offset, param_.degree_));
         key_bx_steps.push_back(std::move(digit_bxs));
         std::array<uint32_t, 8> sd{};
         for (int w = 0; w < 8; ++w) sd[w] = key.Seed()[w];
         step_seeds.push_back(sd);
+        step_packed_metas.push_back(key.BxPackedMetaPtr());
         nonzero_dists.push_back(normalized[s]);
       }
       elem_handler_.MultKeyFusedSumBatchSeeded(
           accum_views, np_accum, key_bx_steps, step_seeds, active_digits,
           modup_const_views, &slices, p_prod.data(), orig_bxs, identity_axs,
-          nonzero_dists, prime_offset * param_.degree_, seed_identity);
+          nonzero_dists, prime_offset * param_.degree_, seed_identity,
+          &step_packed_metas);
     } else if (use_original) {
       bool accumulated = false;
       for (size_t s = 0; s < normalized.size(); ++s) {
@@ -1076,7 +1101,8 @@ void Context<word>::HoistRotateSumBatch(
         elem_handler_.MultKeyFusedBatch(
             accum_views, np_accum, key_views, modup_const_views, &slices,
             &active_digits, p_prod.data(), orig_bxs, {}, normalized[s], seed,
-            prime_offset * param_.degree_, accumulated, identity_for_step);
+            prime_offset * param_.degree_, accumulated, identity_for_step,
+            key.BxPackedMetaPtr());
         accumulated = true;
       }
     } else {
@@ -1198,7 +1224,8 @@ void Context<word>::MultKeyNoModDown(Ct &accum, const std::vector<Dv> &a_modup,
     for (int i = 0; i < beta; ++i) {
       int prime_index_end = Min((i + 1) * num_aux, padded_num_q);
       if (prime_index_end <= prime_offset) continue;
-      seeded_bx.push_back(key.BxConstView(i, prime_offset));
+      seeded_bx.push_back(
+          EvkBxViewForConsumer(key, i, prime_offset, param_.degree_));
       seeded_modup.push_back(a_modup.at(i).ConstView(num_aux * param_.degree_));
       std::array<uint32_t, 8> seed{};
       for (int j = 0; j < 8; ++j) seed[j] = key.Seed()[j];
@@ -1210,7 +1237,8 @@ void Context<word>::MultKeyNoModDown(Ct &accum, const std::vector<Dv> &a_modup,
                                prime_offset * param_.degree_,
                                key.GetNP().GetNumTotal() * param_.degree_,
                                original_slices, p_prod, orig_bx, orig_ax,
-                               permute_amount, accumulate, identity_ax);
+                               permute_amount, accumulate, identity_ax,
+                               key.BxPackedMetaPtr());
     return;
   }
 
@@ -1454,7 +1482,8 @@ void Context<word>::MultKeyNoModDownBatch(
   elem_handler_.MultKeyFusedBatch(
       accum_views, np_accum, key_views, modup_const_views, &slices,
       &active_digits, p_prod.data(), orig_bxs, orig_axs, permute_amount,
-      key.ax_.empty() ? key.Seed() : nullptr, prime_offset * param_.degree_);
+      key.ax_.empty() ? key.Seed() : nullptr, prime_offset * param_.degree_,
+      false, {}, key.BxPackedMetaPtr());
 }
 
 template <typename word>
@@ -1803,7 +1832,8 @@ void Context<word>::HoistedRotBatch(
     elem_handler_.MultKeyFusedBatch(
         accum_views[pending], np_accum, key_views, modup_const_views, &slices,
         &active_digits, p_prod.data(), orig_bxs, empty_axs, normalized,
-        key.ax_.empty() ? key.Seed() : nullptr, prime_offset * param_.degree_);
+        key.ax_.empty() ? key.Seed() : nullptr, prime_offset * param_.degree_,
+        false, {}, key.BxPackedMetaPtr());
 
     for (size_t b = 0; b < B; ++b) {
       res[b][s]->RemoveRx();

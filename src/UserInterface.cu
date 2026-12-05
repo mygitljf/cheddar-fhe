@@ -4,6 +4,7 @@
 #include "common/ConstantMemory.cuh"
 #include "common/PrimeUtils.h"
 #include "common/PtrList.h"
+#include "common/SeededKey.cuh"
 
 #include <cstdlib>
 
@@ -426,13 +427,17 @@ void UserInterface<word>::PrepareEvk(int key_idx, const NPInfo &np,
   evk_map_.try_emplace(key_idx, np, beta);
   Evk &evk = evk_map_.at(key_idx);
 
-  // PERSEUS-T2: seeded EVKs keep only bx.  A stable per-key/digit seed makes
-  // ax reproducible in every consumer while removing its persistent VRAM.
+  // PERSEUS-T2: seeded EVKs keep only bx (or exact lossless warp-bitpacked
+  // bx_packed_).  A stable per-key/digit seed makes ax reproducible in every
+  // consumer while removing its persistent VRAM.
   const char *seeded_env = std::getenv("CHEDDAR_SEEDED_EVK");
   const bool seeded = std::is_same_v<word, uint32_t> &&
                       (seeded_env != nullptr && std::atoi(seeded_env) != 0) &&
                       key_idx != EvkMap<word>::kSparseToDenseKeyIndex;
+  const bool pack_bx =
+      seeded && SeededPackedEvkEnabled() && (degree % 32 == 0);
   uint32_t seed[8]{};
+  int total_packed_words = 0;
   if (seeded) {
     uint64_t state = 0x243f6a8885a308d3ULL ^ static_cast<uint64_t>(key_idx);
     auto splitmix = [&]() {
@@ -445,6 +450,22 @@ void UserInterface<word>::PrepareEvk(int key_idx, const NPInfo &np,
     for (auto &v : seed) v = splitmix();
     evk.SetSeed(seed);
     evk.ax_.clear();
+    if (pack_bx) {
+      const int num_total = np.GetNumTotal();
+      const int slices_per_limb = degree >> 5;
+      std::vector<uint32_t> meta_host(num_total);
+      uint32_t word_off = 0;
+      for (int l = 0; l < num_total; ++l) {
+        const int prime_idx = (l < num_q) ? (l + ter_left) : (L + l - num_q);
+        const uint32_t prime = static_cast<uint32_t>(all_primes_[prime_idx]);
+        const uint32_t bw = seeded::PrimeBitWidth(prime);
+        meta_host[l] = seeded::EncodePackedMeta(word_off, bw);
+        word_off += static_cast<uint32_t>(slices_per_limb) * bw;
+      }
+      total_packed_words = static_cast<int>(word_off);
+      evk.SetBxPackedMeta(std::move(meta_host));
+      evk.bx_packed_.reserve(beta);
+    }
   }
 
   // 1. Prepare primes
@@ -487,7 +508,20 @@ void UserInterface<word>::PrepareEvk(int key_idx, const NPInfo &np,
         primes + i * np.num_aux_, inv_primes + i * np.num_aux_,
         target_s_ptr + i * np.num_aux_ * degree,
         p_prod.data() + i * np.num_aux_);
-    if (seeded) cudaStreamSynchronize(cudaStreamLegacy);
+    if (pack_bx) {
+      evk.bx_packed_.emplace_back(total_packed_words);
+      context_->elem_handler_.PackEvkBx(
+          evk.bx_packed_.back(), evk.bx_.at(i).ConstView(np.num_aux_ * degree),
+          np, evk.BxPackedMetaPtr());
+      cudaStreamSynchronize(cudaStreamLegacy);
+      evk.bx_.at(i).resize(0);
+    } else if (seeded) {
+      cudaStreamSynchronize(cudaStreamLegacy);
+    }
+  }
+  if (pack_bx) {
+    evk.bx_.clear();
+    evk.bx_.shrink_to_fit();
   }
 }
 

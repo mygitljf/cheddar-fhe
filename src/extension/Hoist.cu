@@ -158,6 +158,7 @@ __global__ void BSFusedKernel(
 struct SeededBSPack {
   const uint32_t *modup[5]{};
   const uint32_t *key_b[8][5]{};
+  const uint32_t *bx_packed_meta[8]{};
   uint32_t *dst_bx[8]{};
   uint32_t *dst_ax[8]{};
   uint32_t seeds[8][8]{};
@@ -222,6 +223,22 @@ __global__ void BSSeededKernel(
     const size_t absolute = key_i + (size_t(pack.prime_offset) << log_degree);
     const uint32_t counter =
         static_cast<uint32_t>((absolute >> 8) * 32u + (absolute & 31u));
+    const uint32_t *meta_ptr = pack.bx_packed_meta[k];
+    const bool packed_bx = (meta_ptr != nullptr);
+    uint32_t pk_tile_word_off = 0u, pk_bw = 32u, pk_mask = 0xFFFFFFFFu;
+    uint32_t pk_w_idx = 0u, pk_w_next = 0u, pk_b_off = 0u;
+    if (packed_bx) {
+      const int evk_limb = static_cast<int>(absolute >> log_degree);
+      const uint32_t meta = basic::StreamingLoadConst(meta_ptr + evk_limb);
+      const uint32_t limb_off = seeded::DecodePackedOffset(meta);
+      pk_bw = seeded::DecodePackedBw(meta);
+      pk_mask = (pk_bw == 32u) ? 0xFFFFFFFFu : ((1u << pk_bw) - 1u);
+      const uint32_t bit_pos = static_cast<uint32_t>(lane) * pk_bw;
+      pk_w_idx = bit_pos >> 5;
+      pk_w_next = (pk_w_idx + 1u) & 31u;
+      pk_b_off = bit_pos & 31u;
+      pk_tile_word_off = limb_off + (src_x0 >> 5) * pk_bw;
+    }
 #pragma unroll 1
     for (int j = 0; j < padded; ++j) {
       if (j >= num_accum) break;
@@ -230,11 +247,17 @@ __global__ void BSSeededKernel(
                                 static_cast<uint32_t>(pack.digit_offset + j), q,
                                 mu);
       const uint32_t *m_src = s_modup + (j * 4 + warp) * 256;
-      const uint32_t *kb_ptr = pack.key_b[k][j] + key_i;
+      const uint32_t *kb_base = pack.key_b[k][j];
+      const uint32_t *pk_slice = kb_base + pk_tile_word_off;
+      const uint32_t *kb_ptr = kb_base + key_i;
 #pragma unroll
       for (int v = 0; v < 8; ++v) {
         const uint32_t m = m_src[v * 32 + lane];
-        const uint32_t b = __ldg(kb_ptr + v * 32);
+        const uint32_t b =
+            packed_bx
+                ? seeded::UnpackBxWarpSlice(pk_slice + v * pk_bw, pk_bw, pk_mask,
+                                            pk_w_idx, pk_w_next, pk_b_off, lane)
+                : __ldg(kb_ptr + v * 32);
         rb[v] = basic::Add(rb[v], basic::MultMontgomery(m, b, q, qi), q);
         ra[v] = basic::Add(ra[v], basic::MultMontgomery(m, random[v], q, qi), q);
       }
@@ -565,12 +588,20 @@ void HoistHandler<word>::BSFusedKeyMult(
   }
 
   for (int i = 0; i < num_rotations; i++) {
+    const Evk &rotation_key = keys.GetRotationKey(rotations[i]);
     // keys
     for (int j = 0; j < num_accum; j++) {
-      key_b_ptrs[i * num_accum + j] =
-          keys.GetRotationKey(rotations[i]).bx_[j + num_accum_offset].data() +
-          prime_offset * context->param_.degree_;
-      const Evk &rotation_key = keys.GetRotationKey(rotations[i]);
+      if constexpr (std::is_same_v<word, uint32_t>) {
+        key_b_ptrs[i * num_accum + j] =
+            rotation_key.IsBxPacked()
+                ? rotation_key.bx_packed_[j + num_accum_offset].data()
+                : (rotation_key.bx_[j + num_accum_offset].data() +
+                   prime_offset * context->param_.degree_);
+      } else {
+        key_b_ptrs[i * num_accum + j] =
+            rotation_key.bx_[j + num_accum_offset].data() +
+            prime_offset * context->param_.degree_;
+      }
       if (rotation_key.IsSeeded()) {
         any_seeded = true;
         const int slot = i * num_accum + j;
@@ -586,10 +617,11 @@ void HoistHandler<word>::BSFusedKeyMult(
             prime_offset * context->param_.degree_;
       }
     }
-    const Evk &key = keys.GetRotationKey(rotations[i]);
+    const Evk &key = rotation_key;
     if (key.IsSeeded()) {
-      key_extra[i] = key.BxConstView(0, prime_offset).QSize() -
-                     num_q_primes * context->param_.degree_;
+      key_extra[i] =
+          (key.GetNP().GetNumQ() - prime_offset - num_q_primes) *
+          context->param_.degree_;
     } else {
       DvConstView<word> key_view = key.AxConstView(0, prime_offset);
       key_extra[i] = key_view.QSize() - num_q_primes * context->param_.degree_;
@@ -698,6 +730,8 @@ void HoistHandler<word>::BSFusedKeyMult(
           batch_pack.galois[k] = galois_factors_h[rotation_offset + k];
           batch_pack.dst_bx[k] = dst_b_ptrs[rotation_offset + k];
           batch_pack.dst_ax[k] = dst_a_ptrs[rotation_offset + k];
+          batch_pack.bx_packed_meta[k] =
+              keys.GetRotationKey(rotations[rotation_offset + k]).BxPackedMetaPtr();
           for (int w = 0; w < 8; ++w)
             batch_pack.seeds[k][w] =
                 seeded_seeds[(rotation_offset + k) * num_accum * 8 + w];
@@ -1337,8 +1371,9 @@ void HoistHandler<word>::FinishGiantStep(
           pack.prime_offset = prime_offset;
           pack.polynomial_offset = offset;
           pack.digit_offset = offset;
-          pack.key_extra = key.BxConstView(0, prime_offset).QSize() -
-                           num_q * degree;
+          pack.key_extra =
+              (key.GetNP().GetNumQ() - prime_offset - num_q) * degree;
+          pack.bx_packed_meta = key.BxPackedMetaPtr();
           pack.ct_bx = ct.BxConstView().data();
           pack.galois = context->param_.GetGaloisFactor(degree / 2 - gs_idx);
           for (int w = 0; w < 8; ++w) pack.seed.words[w] = key.Seed()[w];
@@ -1347,8 +1382,11 @@ void HoistHandler<word>::FinishGiantStep(
           }
           for (int digit = 0; digit < pack.count; ++digit) {
             pack.modup[digit] = tmp_modup[digit + offset].data();
-            pack.key_b[digit] = key.bx_[digit + offset].data() +
-                                size_t(prime_offset) * degree;
+            pack.key_b[digit] =
+                key.IsBxPacked()
+                    ? key.bx_packed_[digit + offset].data()
+                    : (key.bx_[digit + offset].data() +
+                       size_t(prime_offset) * degree);
           }
           if (use_original_slices) {
             if (first)
