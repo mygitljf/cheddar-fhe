@@ -12,10 +12,12 @@ struct SeededKey {
 };
 
 // Exact lossless warp-bitpacked bx storage for seeded uint32_t EVKs.
-// Enabled by default when CHEDDAR_SEEDED_EVK=1 unless CHEDDAR_SEEDED_PACKED_EVK=0.
+// Opt-in via CHEDDAR_SEEDED_PACKED_EVK=1 (saves ~6.7% bx VRAM / ~320 MiB on
+// OLMoE 16L with differing_words=0; default OFF for 30-31b sec128 primes where
+// dense __ldg is +8.5s faster end-to-end on RTX 4090).
 inline bool SeededPackedEvkEnabled() {
   const char *env = std::getenv("CHEDDAR_SEEDED_PACKED_EVK");
-  return env == nullptr || std::atoi(env) != 0;
+  return env != nullptr && std::atoi(env) != 0;
 }
 
 namespace seeded {
