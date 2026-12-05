@@ -95,9 +95,17 @@ __global__ __maxnreg__(64) void FusedModSwitchNTTPhase1ModUpDigits(
 #pragma unroll
     for (int k = 0; k < limb_tile; ++k) {
       alignas(16) int32_t values[4];
+      const int64_t bound = static_cast<int64_t>(q[k]) << 32;
 #pragma unroll
-      for (int i = 0; i < 4; ++i)
+      for (int i = 0; i < 4; ++i) {
+        if (len > 4 && (len & 3) != 0) {
+          if (acc[k][i] < 0)
+            acc[k][i] += bound;
+          if (acc[k][i] >= (bound >> 1))
+            acc[k][i] -= bound;
+        }
         values[i] = basic::ReduceMontgomery(acc[k][i], q[k], inv_q[k]);
+      }
       basic::VectorizedMove<int32_t, 4>(temp + k * tile_words + 4 * v, values);
     }
   }

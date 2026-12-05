@@ -16,7 +16,8 @@ template <typename word>
 inline bool UseFusedModDown(int log_degree, int src_len) {
   return std::is_same_v<word, uint32_t> && log_degree == 16 &&
          (src_len == 1 || src_len == 2 || src_len == 5 || src_len == 11 ||
-          src_len == 12 || src_len == 13 || src_len == 16) &&
+          src_len == 12 || src_len == 13 || src_len == 14 || src_len == 15 ||
+          src_len == 16 || src_len == 17 || src_len == 20) &&
          FusedModDownEnabled();
 }
 
@@ -136,7 +137,7 @@ __global__ __maxnreg__(64) void FusedModSwitchNTTPhase1Pair(
       acc0 += int64_t(v) * weights[0][j];
       if constexpr (Tile > 1)
         acc1 += int64_t(v) * weights[1][j];
-      if (j >= 7 && (j & 3) == 3) {
+      if ((j >= 7 && (j & 3) == 3) || (Sources > 4 && j == Sources - 1)) {
         const int64_t range0 = int64_t(q0) << 32;
         if (acc0 < 0)
           acc0 += range0;
@@ -207,8 +208,20 @@ inline void LaunchFusedModDown(const BatchPtrList<int32_t> &batch,
   case 13:
     launch(std::integral_constant<int, 13>{});
     break;
+  case 14:
+    launch(std::integral_constant<int, 14>{});
+    break;
+  case 15:
+    launch(std::integral_constant<int, 15>{});
+    break;
   case 16:
     launch(std::integral_constant<int, 16>{});
+    break;
+  case 17:
+    launch(std::integral_constant<int, 17>{});
+    break;
+  case 20:
+    launch(std::integral_constant<int, 20>{});
     break;
   }
 }
