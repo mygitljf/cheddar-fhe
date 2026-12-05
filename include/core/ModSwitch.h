@@ -16,7 +16,7 @@ struct ModUpDigitBatch {
   // Keep this descriptor by value so the matrix and NTT phases can consume
   // one launch without a host-side pointer-table allocation.
   static constexpr int kMaxDigits = 32;
-  static constexpr int kMaxFusedSrcLen = 12;
+  static constexpr int kMaxFusedSrcLen = 15;
   word *dst[kMaxDigits]{};
   const make_signed_t<word> *src[kMaxDigits]{};
   const make_signed_t<word> *bconv[kMaxDigits]{};
