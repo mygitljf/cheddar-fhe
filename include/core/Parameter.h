@@ -222,6 +222,12 @@ class Parameter {
    */
   const signed_word *GetInvPrimesPtr(const NPInfo &np) const;
 
+  /**
+   * @brief Get a GPU-memory pointer to precomputed Barrett reciprocals
+   * mu = floor((2^64 - 1) / q) for 32-bit primes in the given NPInfo.
+   */
+  const uint64_t *GetMuPrimesPtr(const NPInfo &np) const;
+
   // Some special-use functions
   const word *__GetPrimesPtrModDownWithTerPrimes(
       const NPInfo &np_src, const NPInfo &np_non_intt) const;
@@ -245,6 +251,7 @@ class Parameter {
 
   std::vector<word *> primes_dv_;
   std::vector<signed_word *> inv_primes_dv_;
+  std::vector<uint64_t *> mu_primes_dv_;
 
   NPInfo short_base_np_;
 

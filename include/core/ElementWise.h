@@ -184,6 +184,21 @@ class ElementWiseHandler {
       const word *p_prod, const std::vector<const word *> &orig_bxs,
       const std::vector<const word *> &identity_axs,
       const std::vector<int> &permute_amounts, bool add_input) const;
+
+  // Fused multi-step gather-sum kernel for compact seeded EVKs (uint32_t).
+  // Eliminates per-step uncoalesced scatter RMW on accum and amortizes PRG
+  // regeneration across kBatch ciphertexts in a single launch per <=8 steps.
+  void MultKeyFusedSumBatchSeeded(
+      std::vector<std::vector<DvView<word>>> &dsts, const NPInfo &np,
+      const std::vector<std::vector<DvConstView<word>>> &key_bx_srcs,
+      const std::vector<std::array<uint32_t, 8>> &seeds,
+      const std::vector<int> &active_digits,
+      const std::vector<std::vector<DvConstView<word>>> &modup_srcs,
+      const std::vector<ModUpOriginalSlices<word>> *original_slices,
+      const word *p_prod, const std::vector<const word *> &orig_bxs,
+      const std::vector<const word *> &identity_axs,
+      const std::vector<int> &permute_amounts, int front_offset,
+      bool add_input) const;
   void CAccum(std::vector<DvView<word>> &dst, const NPInfo &np,
               const std::vector<std::vector<DvConstView<word>>> &ct_srcs,
               const std::vector<DvConstView<word>> &const_srcs) const;

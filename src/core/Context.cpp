@@ -929,6 +929,7 @@ void Context<word>::HoistRotateSumBatch(
   }
   bool any_compact_seed = false;
   bool all_stored = true;
+  bool all_compact_seed = true;
   for (size_t s = 0; s < normalized.size(); ++s) {
     if (normalized[s] == 0) continue;
     const Evk &key = *rot_keys[s];
@@ -942,6 +943,7 @@ void Context<word>::HoistRotateSumBatch(
                "HoistRotateSumBatch: evaluation key has no ax");
     any_compact_seed = any_compact_seed || compact;
     all_stored = all_stored && !compact && !key.ax_.empty();
+    all_compact_seed = all_compact_seed && compact;
   }
   if (any_compact_seed && !std::is_same_v<word, uint32_t>) {
     fallback();
@@ -1014,6 +1016,9 @@ void Context<word>::HoistRotateSumBatch(
     }
 
     const bool fused_stored = use_original && all_stored;
+    const bool fused_seeded =
+        use_original && all_compact_seed && std::is_same_v<word, uint32_t> &&
+        (param_.degree_ % 512 == 0);
     if (fused_stored) {
       std::vector<std::vector<std::vector<DvConstView<word>>>> key_steps;
       std::vector<std::vector<int>> original_digits;
@@ -1033,6 +1038,30 @@ void Context<word>::HoistRotateSumBatch(
           accum_views, np_accum, key_steps, modup_const_views,
           use_original ? &slices : nullptr, &original_digits, p_prod.data(),
           orig_bxs, identity_axs, nonzero_dists, seed_identity);
+    } else if (fused_seeded) {
+      std::vector<std::vector<DvConstView<word>>> key_bx_steps;
+      std::vector<std::array<uint32_t, 8>> step_seeds;
+      std::vector<int> nonzero_dists;
+      key_bx_steps.reserve(normalized.size());
+      step_seeds.reserve(normalized.size());
+      nonzero_dists.reserve(normalized.size());
+      for (size_t s = 0; s < normalized.size(); ++s) {
+        if (normalized[s] == 0) continue;
+        const Evk &key = *rot_keys[s];
+        std::vector<DvConstView<word>> digit_bxs;
+        digit_bxs.reserve(active_digits.size());
+        for (int d : active_digits)
+          digit_bxs.push_back(key.BxConstView(d, prime_offset));
+        key_bx_steps.push_back(std::move(digit_bxs));
+        std::array<uint32_t, 8> sd{};
+        for (int w = 0; w < 8; ++w) sd[w] = key.Seed()[w];
+        step_seeds.push_back(sd);
+        nonzero_dists.push_back(normalized[s]);
+      }
+      elem_handler_.MultKeyFusedSumBatchSeeded(
+          accum_views, np_accum, key_bx_steps, step_seeds, active_digits,
+          modup_const_views, &slices, p_prod.data(), orig_bxs, identity_axs,
+          nonzero_dists, prime_offset * param_.degree_, seed_identity);
     } else if (use_original) {
       bool accumulated = false;
       for (size_t s = 0; s < normalized.size(); ++s) {

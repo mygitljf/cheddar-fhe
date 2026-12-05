@@ -156,61 +156,85 @@ __global__ void BSFusedKernel(
 }
 
 struct SeededBSPack {
+  const uint32_t *modup[5]{};
+  const uint32_t *key_b[8][5]{};
+  uint32_t *dst_bx[8]{};
+  uint32_t *dst_ax[8]{};
   uint32_t seeds[8][8]{};
-  int digits[8]{};
   int key_extra[8]{};
-  int galois[8]{};
+  uint32_t galois[8]{};
+  int digit_offset = 0;
   int prime_offset = 0;
-  int polynomial_offset = 0;
   ModUpOriginalSlices<uint32_t> original_slices{};
 };
+static_assert(sizeof(SeededBSPack) + 5 * sizeof(void *) < 4096,
+              "seeded baby-step inline launch pack exceeds 4 KiB");
 
 template <int padded, bool use_original_slices = false>
-__launch_bounds__(128) __global__ void BSSeededKernel(
-    uint32_t **dst_bx, uint32_t **dst_ax, const uint32_t **mod_up,
-    const uint32_t **key_bx, int num_accum, int num_rotations,
-    const uint32_t *primes, const int32_t *inv_primes, int num_q_primes,
+__global__ void BSSeededKernel(
+    int num_accum, int num_rotations, const uint32_t *primes,
+    const int32_t *inv_primes, const uint64_t *mu_primes, int num_q_primes,
     const uint32_t *input_bx_pseudo_modup,
     const __grid_constant__ SeededBSPack pack) {
+  extern __shared__ uint32_t smem[];
   const size_t t = blockIdx.x * blockDim.x + threadIdx.x;
+  const int warp = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
   const int log_degree = cm_log_degree();
-  const size_t i = (t / 32) * 256 + (t % 32);
+  const size_t i = (t >> 5) * 256 + static_cast<size_t>(lane);
   const int prime_index = static_cast<int>(i >> log_degree);
-  const uint32_t q = primes[prime_index];
-  const int32_t qi = inv_primes[prime_index];
-  const uint64_t mu = ~uint64_t{0} / q;
-  const uint64_t limit = mu * q;
+  const uint32_t q = basic::StreamingLoadConst(primes + prime_index);
+  const int32_t qi = basic::StreamingLoadConst(inv_primes + prime_index);
+  const uint64_t mu = basic::StreamingLoadConst(mu_primes + prime_index);
+  const uint32_t mask = (1u << log_degree) - 1u;
+  const uint32_t src_x0 = static_cast<uint32_t>(i & ~size_t(255)) & mask;
+
+  // Stage mod_up once across all rotations in this batch to avoid re-reading
+  // mod_up up to 8x from global memory.
+  uint32_t *s_modup = smem;
+  uint32_t *s_perm = s_modup + num_accum * 4 * 256 + warp * 256;
+#pragma unroll 1
+  for (int j = 0; j < num_accum; ++j) {
+    const uint32_t *digit = pack.modup[j];
+    if constexpr (use_original_slices) {
+      digit = pack.original_slices.Select(pack.digit_offset + j, prime_index,
+                                          digit);
+    }
+    uint32_t *dst_m = s_modup + (j * 4 + warp) * 256;
+#pragma unroll
+    for (int v = 0; v < 8; ++v) {
+      dst_m[v * 32 + lane] = __ldg(digit + i + v * 32);
+    }
+  }
+
   uint32_t pseudo[8] = {};
   if (prime_index < num_q_primes) {
 #pragma unroll
     for (int v = 0; v < 8; ++v)
-      pseudo[v] = basic::StreamingLoad(input_bx_pseudo_modup + i + v * 32);
+      pseudo[v] = __ldg(input_bx_pseudo_modup + i + v * 32);
   }
+
+#pragma unroll 1
   for (int k = 0; k < num_rotations; ++k) {
     uint32_t rb[8] = {};
     uint32_t ra[8] = {};
     const size_t key_i = i + (prime_index >= num_q_primes ? pack.key_extra[k] : 0);
-    const size_t absolute = key_i + size_t(pack.prime_offset) * (size_t(1) << log_degree);
-    const uint32_t counter = static_cast<uint32_t>((absolute / 256) * 32 + absolute % 32);
+    const size_t absolute = key_i + (size_t(pack.prime_offset) << log_degree);
+    const uint32_t counter =
+        static_cast<uint32_t>((absolute >> 8) * 32u + (absolute & 31u));
 #pragma unroll 1
     for (int j = 0; j < padded; ++j) {
       if (j >= num_accum) break;
       uint32_t random[8];
-      seeded::Random8WithMu(random, pack.seeds[k], counter,
-                            static_cast<uint32_t>(pack.digits[k] + j), q, mu,
-                            limit);
+      seeded::Random8WithMuFast(random, pack.seeds[k], counter,
+                                static_cast<uint32_t>(pack.digit_offset + j), q,
+                                mu);
+      const uint32_t *m_src = s_modup + (j * 4 + warp) * 256;
+      const uint32_t *kb_ptr = pack.key_b[k][j] + key_i;
 #pragma unroll
       for (int v = 0; v < 8; ++v) {
-        const size_t off = v * 32;
-        const uint32_t *digit = mod_up[j];
-        size_t mod_i = i + off;
-        if constexpr (use_original_slices) {
-          digit = pack.original_slices.Select(pack.digits[k] + j,
-                                              prime_index, digit);
-          if (digit == pack.original_slices.original) mod_i = i + off;
-        }
-        const uint32_t m = basic::StreamingLoad(digit + mod_i);
-        const uint32_t b = basic::StreamingLoad(key_bx[k * num_accum + j] + key_i + off);
+        const uint32_t m = m_src[v * 32 + lane];
+        const uint32_t b = __ldg(kb_ptr + v * 32);
         rb[v] = basic::Add(rb[v], basic::MultMontgomery(m, b, q, qi), q);
         ra[v] = basic::Add(ra[v], basic::MultMontgomery(m, random[v], q, qi), q);
       }
@@ -220,16 +244,42 @@ __launch_bounds__(128) __global__ void BSSeededKernel(
       for (int v = 0; v < 8; ++v)
         rb[v] = basic::Add(rb[v], pseudo[v], q);
     }
+    const uint32_t gf = pack.galois[k];
+    const uint32_t dst_tile_x =
+        basic::BitReverse(
+            (basic::BitReverse(src_x0, log_degree + 1) + 1u) * gf - 1u,
+            log_degree + 1) &
+        ~255u;
+    const size_t out_base =
+        (static_cast<size_t>(prime_index) << log_degree) + dst_tile_x + lane;
 #pragma unroll
     for (int v = 0; v < 8; ++v) {
-      const size_t x = (i + v * 32) & ((size_t(1) << log_degree) - 1);
-      size_t dst = basic::BitReverse(x, log_degree + 1) + 1;
-      dst = dst * pack.galois[k] - 1;
-      dst = basic::BitReverse(dst, log_degree + 1);
-      const size_t out = dst + (size_t(prime_index) << log_degree);
-      dst_bx[k][out] = rb[v];
-      dst_ax[k][out] = ra[v];
+      const uint32_t x = src_x0 + static_cast<uint32_t>(v * 32 + lane);
+      const uint32_t dst_local =
+          basic::BitReverse((basic::BitReverse(x, log_degree + 1) + 1u) * gf - 1u,
+                            log_degree + 1) &
+          255u;
+      s_perm[dst_local] = rb[v];
     }
+    __syncwarp();
+#pragma unroll
+    for (int v = 0; v < 8; ++v)
+      pack.dst_bx[k][out_base + v * 32] = s_perm[v * 32 + lane];
+    __syncwarp();
+#pragma unroll
+    for (int v = 0; v < 8; ++v) {
+      const uint32_t x = src_x0 + static_cast<uint32_t>(v * 32 + lane);
+      const uint32_t dst_local =
+          basic::BitReverse((basic::BitReverse(x, log_degree + 1) + 1u) * gf - 1u,
+                            log_degree + 1) &
+          255u;
+      s_perm[dst_local] = ra[v];
+    }
+    __syncwarp();
+#pragma unroll
+    for (int v = 0; v < 8; ++v)
+      pack.dst_ax[k][out_base + v * 32] = s_perm[v * 32 + lane];
+    __syncwarp();
   }
 }
 
@@ -509,7 +559,7 @@ void HoistHandler<word>::BSFusedKeyMult(
   bool any_seeded = false;
   kernel::SeededBSPack seeded_pack{};
   seeded_pack.prime_offset = prime_offset;
-  seeded_pack.polynomial_offset = num_accum_offset;
+  seeded_pack.digit_offset = num_accum_offset;
   if constexpr (std::is_same_v<word, uint32_t>) {
     if (original_slices != nullptr) seeded_pack.original_slices = *original_slices;
   }
@@ -529,10 +579,6 @@ void HoistHandler<word>::BSFusedKeyMult(
         for (int w = 0; w < 8; ++w)
           seeded_seeds[slot * 8 + w] = rotation_key.Seed()[w];
         key_a_ptrs[slot] = nullptr;
-        if (i < 8) {
-          for (int w = 0; w < 8; ++w) seeded_pack.seeds[i][w] = rotation_key.Seed()[w];
-          seeded_pack.digits[i] = num_accum_offset;
-        }
       } else {
         all_seeded = false;
         key_a_ptrs[i * num_accum + j] =
@@ -634,6 +680,68 @@ void HoistHandler<word>::BSFusedKeyMult(
     return;
   }
 
+  if constexpr (std::is_same_v<word, uint32_t>) {
+    if (all_seeded && num_accum <= 5) {
+      const uint32_t *primes = context->param_.GetPrimesPtr(np);
+      const int32_t *inv_primes = context->param_.GetInvPrimesPtr(np);
+      const uint64_t *mu_primes = context->param_.GetMuPrimesPtr(np);
+      const int coalesced_blocks = num_primes * context->param_.degree_ / (128 * 8);
+      const size_t smem_bytes =
+          static_cast<size_t>(num_accum + 1) * 4u * 256u * sizeof(uint32_t);
+      for (int j = 0; j < num_accum; ++j) seeded_pack.modup[j] = modup_ptrs[j];
+      for (int rotation_offset = 0; rotation_offset < num_rotations;
+           rotation_offset += 8) {
+        const int batch_rotations = std::min(8, num_rotations - rotation_offset);
+        kernel::SeededBSPack batch_pack = seeded_pack;
+        for (int k = 0; k < batch_rotations; ++k) {
+          batch_pack.key_extra[k] = key_extra[rotation_offset + k];
+          batch_pack.galois[k] = galois_factors_h[rotation_offset + k];
+          batch_pack.dst_bx[k] = dst_b_ptrs[rotation_offset + k];
+          batch_pack.dst_ax[k] = dst_a_ptrs[rotation_offset + k];
+          for (int w = 0; w < 8; ++w)
+            batch_pack.seeds[k][w] =
+                seeded_seeds[(rotation_offset + k) * num_accum * 8 + w];
+          for (int j = 0; j < num_accum; ++j)
+            batch_pack.key_b[k][j] =
+                key_b_ptrs[(rotation_offset + k) * num_accum + j];
+        }
+        if (num_accum == 1 && original_slices != nullptr)
+          kernel::BSSeededKernel<1, true><<<coalesced_blocks, 128, smem_bytes>>>(
+              num_accum, batch_rotations, primes, inv_primes, mu_primes,
+              num_q_primes, input_bx_pseudo_modup.data(), batch_pack);
+        else if (num_accum == 1)
+          kernel::BSSeededKernel<1, false><<<coalesced_blocks, 128, smem_bytes>>>(
+              num_accum, batch_rotations, primes, inv_primes, mu_primes,
+              num_q_primes, input_bx_pseudo_modup.data(), batch_pack);
+        else if (num_accum <= 2 && original_slices != nullptr)
+          kernel::BSSeededKernel<2, true><<<coalesced_blocks, 128, smem_bytes>>>(
+              num_accum, batch_rotations, primes, inv_primes, mu_primes,
+              num_q_primes, input_bx_pseudo_modup.data(), batch_pack);
+        else if (num_accum <= 2)
+          kernel::BSSeededKernel<2, false><<<coalesced_blocks, 128, smem_bytes>>>(
+              num_accum, batch_rotations, primes, inv_primes, mu_primes,
+              num_q_primes, input_bx_pseudo_modup.data(), batch_pack);
+        else if (num_accum <= 4 && original_slices != nullptr)
+          kernel::BSSeededKernel<4, true><<<coalesced_blocks, 128, smem_bytes>>>(
+              num_accum, batch_rotations, primes, inv_primes, mu_primes,
+              num_q_primes, input_bx_pseudo_modup.data(), batch_pack);
+        else if (num_accum <= 4)
+          kernel::BSSeededKernel<4, false><<<coalesced_blocks, 128, smem_bytes>>>(
+              num_accum, batch_rotations, primes, inv_primes, mu_primes,
+              num_q_primes, input_bx_pseudo_modup.data(), batch_pack);
+        else if (original_slices != nullptr)
+          kernel::BSSeededKernel<5, true><<<coalesced_blocks, 128, smem_bytes>>>(
+              num_accum, batch_rotations, primes, inv_primes, mu_primes,
+              num_q_primes, input_bx_pseudo_modup.data(), batch_pack);
+        else
+          kernel::BSSeededKernel<5, false><<<coalesced_blocks, 128, smem_bytes>>>(
+              num_accum, batch_rotations, primes, inv_primes, mu_primes,
+              num_q_primes, input_bx_pseudo_modup.data(), batch_pack);
+      }
+      return;
+    }
+  }
+
   if (bs_modup_ptrs_.size() != static_cast<size_t>(num_accum)) bs_modup_ptrs_.resize(num_accum);
   if (bs_key_a_ptrs_.size() != static_cast<size_t>(num_accum * num_rotations)) bs_key_a_ptrs_.resize(num_accum * num_rotations);
   if (bs_key_b_ptrs_.size() != static_cast<size_t>(num_accum * num_rotations)) bs_key_b_ptrs_.resize(num_accum * num_rotations);
@@ -673,65 +781,9 @@ void HoistHandler<word>::BSFusedKeyMult(
       if (num_accum <= (1 << (i - 1))) return;
     }
     if constexpr (std::is_same_v<word, uint32_t>) {
-    if (false && all_seeded && num_rotations > 8) {
-      kernel::BSSeededLegacyKernel<word, num_accum_padded><<<grid_dim, block_dim>>>(
-          bs_dst_b_ptrs_.data(), bs_dst_a_ptrs_.data(), bs_modup_ptrs_.data(),
-          bs_key_b_ptrs_.data(), bs_seeded_seeds_.data(), num_accum * 8,
-          num_accum, num_rotations, primes, inv_primes, num_q_primes,
-          prime_offset, bs_key_extra_.data(), input_bx_pseudo_modup.data(),
-          bs_galois_factors_.data());
-    } else if (all_seeded) {
-      const int coalesced_blocks = num_primes * context->param_.degree_ / (128 * 8);
-      for (int rotation_offset = 0; rotation_offset < num_rotations;
-           rotation_offset += 8) {
-        const int batch_rotations = std::min(8, num_rotations - rotation_offset);
-        kernel::SeededBSPack batch_pack = seeded_pack;
-        for (int k = 0; k < batch_rotations; ++k) {
-          batch_pack.key_extra[k] = key_extra[rotation_offset + k];
-          batch_pack.galois[k] = galois_factors_h[rotation_offset + k];
-          for (int w = 0; w < 8; ++w)
-            batch_pack.seeds[k][w] = seeded_seeds[(rotation_offset + k) * num_accum * 8 + w];
-          batch_pack.digits[k] = num_accum_offset;
-        }
-        auto *dst_b = bs_dst_b_ptrs_.data() + rotation_offset;
-        auto *dst_a = bs_dst_a_ptrs_.data() + rotation_offset;
-        auto *key_b = bs_key_b_ptrs_.data() + rotation_offset * num_accum;
-      if (num_accum == 1 && original_slices != nullptr)
-        kernel::BSSeededKernel<1, true><<<coalesced_blocks, 128>>>(
-            dst_b, dst_a, bs_modup_ptrs_.data(), key_b, num_accum, batch_rotations, primes, inv_primes,
-            num_q_primes, input_bx_pseudo_modup.data(), batch_pack);
-      else if (num_accum == 1)
-        kernel::BSSeededKernel<1><<<coalesced_blocks, 128>>>(
-            dst_b, dst_a, bs_modup_ptrs_.data(), key_b, num_accum, batch_rotations, primes, inv_primes,
-            num_q_primes, input_bx_pseudo_modup.data(), batch_pack);
-      else if (num_accum <= 2 && original_slices != nullptr)
-        kernel::BSSeededKernel<2, true><<<coalesced_blocks, 128>>>(
-            dst_b, dst_a, bs_modup_ptrs_.data(), key_b, num_accum, batch_rotations, primes, inv_primes,
-            num_q_primes, input_bx_pseudo_modup.data(), batch_pack);
-      else if (num_accum <= 2)
-        kernel::BSSeededKernel<2><<<coalesced_blocks, 128>>>(
-            dst_b, dst_a, bs_modup_ptrs_.data(), key_b, num_accum, batch_rotations, primes, inv_primes,
-            num_q_primes, input_bx_pseudo_modup.data(), batch_pack);
-      else if (num_accum <= 4 && original_slices != nullptr)
-        kernel::BSSeededKernel<4, true><<<coalesced_blocks, 128>>>(
-            dst_b, dst_a, bs_modup_ptrs_.data(), key_b, num_accum, batch_rotations, primes, inv_primes,
-            num_q_primes, input_bx_pseudo_modup.data(), batch_pack);
-      else if (num_accum <= 4)
-        kernel::BSSeededKernel<4><<<coalesced_blocks, 128>>>(
-            dst_b, dst_a, bs_modup_ptrs_.data(), key_b, num_accum, batch_rotations, primes, inv_primes,
-            num_q_primes, input_bx_pseudo_modup.data(), batch_pack);
-      else if (original_slices != nullptr)
-        kernel::BSSeededKernel<8, true><<<coalesced_blocks, 128>>>(
-            dst_b, dst_a, bs_modup_ptrs_.data(), key_b, num_accum, batch_rotations, primes, inv_primes,
-            num_q_primes, input_bx_pseudo_modup.data(), batch_pack);
-      else
-        kernel::BSSeededKernel<8><<<coalesced_blocks, 128>>>(
-            dst_b, dst_a, bs_modup_ptrs_.data(), key_b, num_accum, batch_rotations, primes, inv_primes,
-            num_q_primes, input_bx_pseudo_modup.data(), batch_pack);
-      }
-    } else if (any_seeded) {
-      // Mixed batches retain the existing stored-key kernel. Callers that use
-      // seeded EVKs construct homogeneous rotation batches.
+    if (any_seeded) {
+      // Seeded batches with num_accum <= 5 take the zero-copy inline path above.
+      AssertTrue(false, "BSFusedKeyMult: unsupported seeded num_accum > 5 or mixed batch");
       return;
     } else {
       kernel::BSFusedKernel<word, num_accum_padded><<<grid_dim, block_dim>>>(
@@ -1304,28 +1356,32 @@ void HoistHandler<word>::FinishGiantStep(
                   <<<grid8, block>>>(
                       final_accum.bx_.data(), final_accum.ax_.data(),
                       context->param_.GetPrimesPtr(np),
-                      context->param_.GetInvPrimesPtr(np), num_q, pack.count,
+                      context->param_.GetInvPrimesPtr(np),
+                      context->param_.GetMuPrimesPtr(np), num_q, pack.count,
                       pack);
             else
               kernel::GiantSeededPermuteAddKernel<true, true>
                   <<<grid8, block>>>(
                       final_accum.bx_.data(), final_accum.ax_.data(),
                       context->param_.GetPrimesPtr(np),
-                      context->param_.GetInvPrimesPtr(np), num_q, pack.count,
+                      context->param_.GetInvPrimesPtr(np),
+                      context->param_.GetMuPrimesPtr(np), num_q, pack.count,
                       pack);
           } else if (first) {
             kernel::GiantSeededPermuteAddKernel<false, false>
                 <<<grid8, block>>>(
                     final_accum.bx_.data(), final_accum.ax_.data(),
                     context->param_.GetPrimesPtr(np),
-                    context->param_.GetInvPrimesPtr(np), num_q, pack.count,
+                    context->param_.GetInvPrimesPtr(np),
+                    context->param_.GetMuPrimesPtr(np), num_q, pack.count,
                     pack);
           } else {
             kernel::GiantSeededPermuteAddKernel<true, false>
                 <<<grid8, block>>>(
                     final_accum.bx_.data(), final_accum.ax_.data(),
                     context->param_.GetPrimesPtr(np),
-                    context->param_.GetInvPrimesPtr(np), num_q, pack.count,
+                    context->param_.GetInvPrimesPtr(np),
+                    context->param_.GetMuPrimesPtr(np), num_q, pack.count,
                     pack);
           }
         } else {

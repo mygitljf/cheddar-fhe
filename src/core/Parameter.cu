@@ -110,15 +110,17 @@ Parameter<word>::Parameter(
   std::transform(aux_primes_.cbegin(), aux_primes_.cend(),
                  inv_aux_primes_.begin(), primeutil::InvModBase<word>);
 
-  // 3. Populating per-level primes and inv_primes DeviceVectors
+  // 3. Populating per-level primes, inv_primes, and Barrett mu DeviceVectors
   for (int nm = 0; nm <= max_num_main + max_num_ter; nm++) {
     if (nm == 0) {
       primes_dv_.push_back(nullptr);
       inv_primes_dv_.push_back(nullptr);
+      mu_primes_dv_.push_back(nullptr);
       continue;
     }
     word* prime_ptr;
     signed_word* inv_prime_ptr;
+    uint64_t* mu_prime_ptr = nullptr;
     std::vector<word> primes(q_primes_.cbegin(), q_primes_.cbegin() + nm);
     std::vector<signed_word> inv_primes(inv_q_primes_.cbegin(),
                                         inv_q_primes_.cbegin() + nm);
@@ -131,8 +133,18 @@ Parameter<word>::Parameter(
                cudaMemcpyHostToDevice);
     cudaMemcpy(inv_prime_ptr, inv_primes.data(),
                inv_primes.size() * sizeof(signed_word), cudaMemcpyHostToDevice);
+    if constexpr (sizeof(word) == sizeof(uint32_t)) {
+      std::vector<uint64_t> mu_primes(primes.size());
+      for (size_t k = 0; k < primes.size(); ++k) {
+        mu_primes[k] = ~uint64_t{0} / static_cast<uint64_t>(primes[k]);
+      }
+      cudaMalloc(&mu_prime_ptr, mu_primes.size() * sizeof(uint64_t));
+      cudaMemcpy(mu_prime_ptr, mu_primes.data(),
+                 mu_primes.size() * sizeof(uint64_t), cudaMemcpyHostToDevice);
+    }
     primes_dv_.push_back(prime_ptr);
     inv_primes_dv_.push_back(inv_prime_ptr);
+    mu_primes_dv_.push_back(mu_prime_ptr);
   }
 
   // 4. Short base may be used for bootstrapping (SSE)
@@ -340,6 +352,14 @@ const make_signed_t<word>* Parameter<word>::GetInvPrimesPtr(
 }
 
 template <typename word>
+const uint64_t* Parameter<word>::GetMuPrimesPtr(const NPInfo& np) const {
+  int index = np.num_main_ + GetMaxNumTer();
+  AssertTrue(index != 0, "Invalid np for GetMuPrimesPtr");
+  const uint64_t* base = mu_primes_dv_.at(index);
+  return base ? (base + (GetMaxNumTer() - np.num_ter_)) : nullptr;
+}
+
+template <typename word>
 const word* Parameter<word>::__GetPrimesPtrModDownWithTerPrimes(
     const NPInfo& np_src, const NPInfo& np_non_intt) const {
   int index = GetMaxNumTer() - np_non_intt.num_ter_;
@@ -366,8 +386,14 @@ Parameter<word>::~Parameter() {
       cudaFree(inv_prime_ptr);
     }
   }
+  for (auto mu_prime_ptr : mu_primes_dv_) {
+    if (mu_prime_ptr != nullptr) {
+      cudaFree(mu_prime_ptr);
+    }
+  }
   primes_dv_.clear();
   inv_primes_dv_.clear();
+  mu_primes_dv_.clear();
 }
 
 template class Parameter<uint32_t>;

@@ -107,58 +107,99 @@ __global__ void GiantStoredPermuteAddKernel(
   }
 }
 
-// Each source coefficient maps bijectively to one destination. A single launch
-// therefore owns each destination exactly once; ordered launches accumulate
-// giants without atomics or a temporary ciphertext. Seed generation remains at
-// the original contiguous source address, before the permutation scatter.
+// Each source coefficient maps bijectively to one destination. Every odd
+// automorphism maps a 256-aligned source tile bijectively to one 256-aligned
+// destination tile, so reordering through per-warp shared memory yields 100%
+// coalesced global RMW and stores.
 template <bool accumulate, bool use_original_slices>
 __global__ void GiantSeededPermuteAddKernel(
     uint32_t *dst_b, uint32_t *dst_a, const uint32_t *primes,
-    const int32_t *inv_primes, int num_q, const int count,
-    const __grid_constant__ GiantTailPack pack) {
-  const size_t t=blockIdx.x*blockDim.x+threadIdx.x;
-  const int log_degree=cm_log_degree();
-  const size_t i=(t/32)*256+t%32;
-  const int limb=i>>log_degree;
+    const int32_t *inv_primes, const uint64_t *mu_primes, int num_q,
+    const int count, const __grid_constant__ GiantTailPack pack) {
+  __shared__ uint32_t s_perm[8][256];  // 8 warps/block (blockDim=256), 8 KiB.
+  const size_t t = blockIdx.x * blockDim.x + threadIdx.x;
+  const int warp = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int log_degree = cm_log_degree();
+  const size_t i = (t >> 5) * 256 + static_cast<size_t>(lane);
+  const int limb = static_cast<int>(i >> log_degree);
   if (limb >= pack.num_total) return;
-  const uint32_t q=primes[limb];
-  const int32_t qi=inv_primes[limb];
-  const uint64_t mu=UINT64_MAX/q;
-  const uint64_t limit=mu*q;
-  const size_t key_i=i+(limb>=num_q?pack.key_extra:0);
-  const size_t absolute=key_i+(size_t(pack.prime_offset)<<log_degree);
-  const uint32_t counter=(absolute/256)*32+absolute%32;
-  uint32_t rb[8]={},ra[8]={};
-#pragma unroll
-  for(int j=0;j<5;++j)if(j<count){
+  const uint32_t q = basic::StreamingLoadConst(primes + limb);
+  const int32_t qi = basic::StreamingLoadConst(inv_primes + limb);
+  const uint64_t mu = basic::StreamingLoadConst(mu_primes + limb);
+  const size_t key_i = i + (limb >= num_q ? pack.key_extra : 0);
+  const size_t absolute = key_i + (size_t(pack.prime_offset) << log_degree);
+  const uint32_t counter =
+      static_cast<uint32_t>((absolute >> 8) * 32u + (absolute & 31u));
+  uint32_t rb[8] = {}, ra[8] = {};
+#pragma unroll 1
+  for (int j = 0; j < 5; ++j) {
+    if (j >= count) break;
     uint32_t random[8];
-    seeded::Random8WithMu(random,pack.seed.words,counter,
-                          j+pack.polynomial_offset,q,mu,limit);
-    const uint32_t *digit=pack.modup[j];
-    if constexpr(use_original_slices)
-      digit=pack.original_slices.Select(pack.digit_offset+j,limb,digit);
+    seeded::Random8WithMuFast(random, pack.seed.words, counter,
+                              static_cast<uint32_t>(j + pack.polynomial_offset),
+                              q, mu);
+    const uint32_t *digit = pack.modup[j];
+    if constexpr (use_original_slices)
+      digit = pack.original_slices.Select(pack.digit_offset + j, limb, digit);
 #pragma unroll
-    for(int v=0;v<8;++v){
-      const uint32_t m=basic::StreamingLoad(digit+i+v*32);
-      const uint32_t b=basic::StreamingLoad(pack.key_b[j]+key_i+v*32);
-      rb[v]=basic::Add(rb[v],basic::MultMontgomery(m,b,q,qi),q);
-      ra[v]=basic::Add(ra[v],basic::MultMontgomery(m,random[v],q,qi),q);
+    for (int v = 0; v < 8; ++v) {
+      const uint32_t m = __ldg(digit + i + v * 32);
+      const uint32_t b = __ldg(pack.key_b[j] + key_i + v * 32);
+      rb[v] = basic::Add(rb[v], basic::MultMontgomery(m, b, q, qi), q);
+      ra[v] = basic::Add(ra[v], basic::MultMontgomery(m, random[v], q, qi), q);
     }
   }
+  if (pack.ct_bx != nullptr) {
 #pragma unroll
-  for(int v=0;v<8;++v){
-    if (pack.ct_bx != nullptr)
-      rb[v]=basic::Add(rb[v],basic::StreamingLoad(pack.ct_bx+i+v*32),q);
-    const uint32_t x=(i+v*32)&((1u<<log_degree)-1);
-    const uint32_t rotated=basic::BitReverse(
-        (basic::BitReverse(x,log_degree+1)+1)*pack.galois-1,log_degree+1);
-    const size_t dst=(size_t(limb)<<log_degree)+rotated;
-    if constexpr (accumulate) {
-      rb[v]=basic::Add(rb[v],dst_b[dst],q);
-      ra[v]=basic::Add(ra[v],dst_a[dst],q);
-    }
-    dst_b[dst]=rb[v];
-    dst_a[dst]=ra[v];
+    for (int v = 0; v < 8; ++v)
+      rb[v] = basic::Add(rb[v], __ldg(pack.ct_bx + i + v * 32), q);
+  }
+  const uint32_t mask = (1u << log_degree) - 1u;
+  const uint32_t src_x0 = static_cast<uint32_t>(i & ~size_t(255)) & mask;
+  const uint32_t dst_tile_x =
+      basic::BitReverse(
+          (basic::BitReverse(src_x0, log_degree + 1) + 1u) * pack.galois - 1u,
+          log_degree + 1) &
+      ~255u;
+  const size_t out_base =
+      (size_t(limb) << log_degree) + dst_tile_x + static_cast<size_t>(lane);
+#pragma unroll
+  for (int v = 0; v < 8; ++v) {
+    const uint32_t x = src_x0 + static_cast<uint32_t>(v * 32 + lane);
+    const uint32_t dst_local =
+        basic::BitReverse(
+            (basic::BitReverse(x, log_degree + 1) + 1u) * pack.galois - 1u,
+            log_degree + 1) &
+        255u;
+    s_perm[warp][dst_local] = rb[v];
+  }
+  __syncwarp();
+#pragma unroll
+  for (int v = 0; v < 8; ++v) {
+    uint32_t val = s_perm[warp][v * 32 + lane];
+    const size_t dst = out_base + static_cast<size_t>(v * 32);
+    if constexpr (accumulate) val = basic::Add(val, dst_b[dst], q);
+    dst_b[dst] = val;
+  }
+  __syncwarp();
+#pragma unroll
+  for (int v = 0; v < 8; ++v) {
+    const uint32_t x = src_x0 + static_cast<uint32_t>(v * 32 + lane);
+    const uint32_t dst_local =
+        basic::BitReverse(
+            (basic::BitReverse(x, log_degree + 1) + 1u) * pack.galois - 1u,
+            log_degree + 1) &
+        255u;
+    s_perm[warp][dst_local] = ra[v];
+  }
+  __syncwarp();
+#pragma unroll
+  for (int v = 0; v < 8; ++v) {
+    uint32_t val = s_perm[warp][v * 32 + lane];
+    const size_t dst = out_base + static_cast<size_t>(v * 32);
+    if constexpr (accumulate) val = basic::Add(val, dst_a[dst], q);
+    dst_a[dst] = val;
   }
 }
 }}
