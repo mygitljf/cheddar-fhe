@@ -275,6 +275,28 @@ void Encoder<word>::EncodeConstant(Constant<word> &constant, int level,
 }
 
 template <typename word>
+void Encoder<word>::EncodeConstantHost(InlineConst<word> &out, int level,
+                                       double scale, double number,
+                                       int num_aux /*= 0*/) const {
+  BigInt big_int(number * scale);
+  NPInfo np = param_.LevelToNP(level, num_aux);
+  int num_total_primes = np.GetNumTotal();
+  AssertTrue(num_total_primes <= InlineConst<word>::kMaxLimbs,
+             "EncodeConstantHost: num_total_primes exceeds InlineConst capacity");
+
+  auto primes = param_.GetPrimeVector(np);
+  out.num_q = np.GetNumQ();
+  out.num_total = num_total_primes;
+  for (int i = 0; i < num_total_primes; i++) {
+    BigInt prime(static_cast<uint64_t>(primes[i]));
+    BigInt big_mod(static_cast<uint64_t>(0));
+    BigInt::Mod(big_mod, big_int, prime);
+    word result = big_mod.GetUnsigned();
+    out.vals[i] = primeutil::ToMontgomery(result, primes[i]);
+  }
+}
+
+template <typename word>
 Complex Encoder<word>::GetTwiddleFactor(int index) const {
   return twiddle_factors_[index];
 }

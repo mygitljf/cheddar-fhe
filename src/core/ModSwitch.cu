@@ -8,6 +8,7 @@
 #include "common/ConstantMemory.cuh"
 #include "common/DoubleWord.h"
 #include "common/PrimeUtils.h"
+#include "common/StreamContext.h"
 #include "core/ModSwitch.h"
 
 // kernel constants
@@ -712,6 +713,7 @@ template <typename word>
 void ModSwitchHandler<word>::ModUpWorker(
     std::vector<DvView<word>> &dst, const DvConstView<word> &src,
     cudaStream_t stream, ModUpOriginalSlices<word> *original_slices) const {
+  stream = ResolveStream(stream);
   using signed_word = make_signed_t<word>;
   NPInfo np = param_.LevelToNP(level_, 0);
   int num_q_primes = np.GetNumQ();
@@ -741,9 +743,17 @@ void ModSwitchHandler<word>::ModUpWorker(
       }
     }
   }
-  if (src_intt_scratch_.size() < static_cast<size_t>(num_q_primes * degree))
-    src_intt_scratch_.resize(num_q_primes * degree);
-  DvView<word> src_intt_view(src_intt_scratch_.data(), num_q_primes * degree, 0);
+  const size_t intt_words = static_cast<size_t>(num_q_primes) * degree;
+  DeviceVector<word> capture_intt_scratch(IsGraphCapturing() ? intt_words : 0);
+  word *src_intt_ptr = nullptr;
+  if (IsGraphCapturing()) {
+    src_intt_ptr = capture_intt_scratch.data();
+  } else {
+    if (src_intt_scratch_.size() < intt_words)
+      src_intt_scratch_.resize(intt_words);
+    src_intt_ptr = src_intt_scratch_.data();
+  }
+  DvView<word> src_intt_view(src_intt_ptr, num_q_primes * degree, 0);
   ntt_handler_.INTTAndMultConst(src_intt_view, np, src, mod_up1_.ConstView(0, 0), true);
   int padded_num_q_primes = num_q_primes + prime_offset;
   np.num_aux_ = num_aux_;
@@ -768,7 +778,7 @@ void ModSwitchHandler<word>::ModUpWorker(
       const int d = batch.count++;
       batch.dst[d] = dst_i.data();
       batch.src[d] = reinterpret_cast<const signed_word *>(
-          src_intt_scratch_.data() + prime_index_start * degree);
+          src_intt_ptr + prime_index_start * degree);
       batch.bconv[d] = mod_up2_.at(i).data();
       batch.skip_start[d] = prime_index_start;
       batch.skip_end[d] = prime_index_end;
@@ -850,7 +860,7 @@ void ModSwitchHandler<word>::ModUpWorker(
     int smem_size = src_len * (kLimbBatching * kNumThreadsY) * sizeof(signed_word) +
                     kMaxNumAccum * (kUnrollNumber * kNumThreadsX) * sizeof(signed_word);
     const signed_word *src_ptr = reinterpret_cast<const signed_word *>(
-        src_intt_scratch_.data() + prime_index_start * degree);
+        src_intt_ptr + prime_index_start * degree);
     kernel::ModSwitchMatrixMult<word><<<grid_dim, block_dim, smem_size, stream>>>(
         dst_i.data(), primes, inv_primes, src_len, dst_len, prime_index_start,
         prime_index_end, src_ptr, mod_up2_.at(i).data());
@@ -887,6 +897,7 @@ void ModSwitchHandler<word>::ModUpForHoistBatch(
     const std::vector<DvConstView<word>> &srcs,
     std::vector<ModUpOriginalSlices<word>> &slices_out,
     cudaStream_t stream) const {
+  stream = ResolveStream(stream);
   AssertTrue(dsts.size() == srcs.size(), "ModUpForHoistBatch: size mismatch");
   const int total_cts = static_cast<int>(srcs.size());
   slices_out.resize(total_cts);
@@ -927,10 +938,15 @@ void ModSwitchHandler<word>::ModUpForHoistBatch(
 
   for (int base = 0; base < total_cts; base += max_cts_per_chunk) {
     const int chunk = Min(max_cts_per_chunk, total_cts - base);
-    if (batch_src_intt_scratch_.size() <
-        static_cast<size_t>(chunk) * per_ct_q_elems) {
-      batch_src_intt_scratch_.resize(static_cast<size_t>(chunk) *
-                                     per_ct_q_elems);
+    const size_t chunk_words = static_cast<size_t>(chunk) * per_ct_q_elems;
+    DeviceVector<word> capture_batch_scratch(IsGraphCapturing() ? chunk_words : 0);
+    word *batch_intt_ptr = nullptr;
+    if (IsGraphCapturing()) {
+      batch_intt_ptr = capture_batch_scratch.data();
+    } else {
+      if (batch_src_intt_scratch_.size() < chunk_words)
+        batch_src_intt_scratch_.resize(chunk_words);
+      batch_intt_ptr = batch_src_intt_scratch_.data();
     }
 
     std::vector<word *> intt_dst_ptrs(chunk);
@@ -942,7 +958,7 @@ void ModSwitchHandler<word>::ModUpForHoistBatch(
       AssertTrue(static_cast<int>(dsts[base + b].size()) == active_beta,
                  "ModUpForHoistBatch: heterogeneous dst size");
       intt_dst_ptrs[b] =
-          batch_src_intt_scratch_.data() + static_cast<size_t>(b) * per_ct_q_elems;
+          batch_intt_ptr + static_cast<size_t>(b) * per_ct_q_elems;
       intt_src_ptrs[b] = src.data();
 
       ModUpOriginalSlices<word> &sl = slices_out[base + b];
@@ -1186,6 +1202,7 @@ void ModSwitchHandler<word>::ModDownBatchWorker(
     const DvView<word>* dst_views, word* const* dst_ptrs,
     const word* const* src_ptrs, int batch_size, ModDownType type,
     cudaStream_t stream) const {
+  stream = ResolveStream(stream);
   using signed_word = make_signed_t<word>;
   const int degree = param_.degree_;
   const int num_src_aux = (type == ModDownType::Rescale ? 0 : num_aux_);
@@ -1210,8 +1227,15 @@ void ModSwitchHandler<word>::ModDownBatchWorker(
   }
 
   const size_t scratch_words = static_cast<size_t>(batch_size) * src_len * degree;
-  if (batch_src_intt_scratch_.size() < scratch_words)
-    batch_src_intt_scratch_.resize(scratch_words);
+  DeviceVector<word> capture_batch_scratch(IsGraphCapturing() ? scratch_words : 0);
+  word *batch_scratch_ptr = nullptr;
+  if (IsGraphCapturing()) {
+    batch_scratch_ptr = capture_batch_scratch.data();
+  } else {
+    if (batch_src_intt_scratch_.size() < scratch_words)
+      batch_src_intt_scratch_.resize(scratch_words);
+    batch_scratch_ptr = batch_src_intt_scratch_.data();
+  }
   // Keep small batches on the host stack. Larger batches retain the original
   // ordering: finish every inverse transform before writing any destination.
   word* scratch_stack[64];
@@ -1227,7 +1251,7 @@ void ModSwitchHandler<word>::ModDownBatchWorker(
     src2_ptrs = src2_heap.data();
   }
   for (int i = 0; i < batch_size; ++i) {
-    word* ptr = batch_src_intt_scratch_.data() +
+    word* ptr = batch_scratch_ptr +
                 static_cast<size_t>(i) * src_len * degree;
     scratch_ptrs[i] = ptr;
   }
@@ -1319,29 +1343,47 @@ void ModSwitchHandler<word>::ModDownWorker(DvView<word> &dst,
   if (kFuseModDownEpilogue && ntt_handler_.UseFusedModDown(src_len)) {
     word* dst_ptr = dst.data();
     const word* src_ptr = src.data();
-    ModDownBatchWorker(&dst, &dst_ptr, &src_ptr, 1, type, cudaStreamLegacy);
+    ModDownBatchWorker(&dst, &dst_ptr, &src_ptr, 1, type, ActiveStream());
     return;
   }
 
+  DeviceVector<word> capture_extend_scratch(
+      (!kFuseModDownEpilogue && type != ModDownType::ModDown && IsGraphCapturing())
+          ? static_cast<size_t>(src.TotalSize())
+          : 0);
+  word *extend_ptr = nullptr;
   if (!kFuseModDownEpilogue && type != ModDownType::ModDown) {
-    if (src_extend_scratch_.size() < static_cast<size_t>(src.TotalSize()))
-      src_extend_scratch_.resize(src.TotalSize());
+    if (IsGraphCapturing()) {
+      extend_ptr = capture_extend_scratch.data();
+    } else {
+      if (src_extend_scratch_.size() < static_cast<size_t>(src.TotalSize()))
+        src_extend_scratch_.resize(src.TotalSize());
+      extend_ptr = src_extend_scratch_.data();
+    }
     std::vector<DvView<word>> src_extend_temp_view{DvView<word>(
-        src_extend_scratch_.data(), src.TotalSize(), src.AuxSize())};
+        extend_ptr, src.TotalSize(), src.AuxSize())};
     DvConstView<word> padding_view(entire_padding_.data(), np_src.GetNumTotal(),
                                    num_src_aux);
     elem_handler_.MultConst(src_extend_temp_view, np_src, {src}, padding_view);
   }
   DvConstView<word> src_view =
       (!kFuseModDownEpilogue && type != ModDownType::ModDown)
-          ? DvConstView<word>(src_extend_scratch_.data(), src.TotalSize(),
+          ? DvConstView<word>(extend_ptr, src.TotalSize(),
                               src.AuxSize())
           : src;
 
   // Performing INTTForModDown
-  if (src_intt_scratch_.size() < static_cast<size_t>(src_len * degree))
-    src_intt_scratch_.resize(src_len * degree);
-  DvView<word> src_intt_view(src_intt_scratch_.data(), src_len * degree, 0);
+  const size_t intt_words = static_cast<size_t>(src_len) * degree;
+  DeviceVector<word> capture_intt_scratch(IsGraphCapturing() ? intt_words : 0);
+  word *intt_ptr = nullptr;
+  if (IsGraphCapturing()) {
+    intt_ptr = capture_intt_scratch.data();
+  } else {
+    if (src_intt_scratch_.size() < intt_words)
+      src_intt_scratch_.resize(intt_words);
+    intt_ptr = src_intt_scratch_.data();
+  }
+  DvView<word> src_intt_view(intt_ptr, src_len * degree, 0);
   DvConstView<word> const1 =
       (type == ModDownType::ModDown
            ? mod_down1_.ConstView(num_src_aux)
@@ -1355,7 +1397,7 @@ void ModSwitchHandler<word>::ModDownWorker(DvView<word> &dst,
   const signed_word *inv_primes = param_.GetInvPrimesPtr(np_dst);
 
   const signed_word *src_ptr =
-      reinterpret_cast<const signed_word *>(src_intt_scratch_.data());
+      reinterpret_cast<const signed_word *>(intt_ptr);
   const signed_word *bconv_table =
       (type == ModDownType::ModDown
            ? mod_down2_.data()
@@ -1373,7 +1415,7 @@ void ModSwitchHandler<word>::ModDownWorker(DvView<word> &dst,
   smem_size +=
       kMaxNumAccum * (kUnrollNumber * kNumThreadsX) * sizeof(signed_word);
 
-  kernel::ModSwitchMatrixMult<word><<<grid_dim, block_dim, smem_size>>>(
+  kernel::ModSwitchMatrixMult<word><<<grid_dim, block_dim, smem_size, ActiveStream()>>>(
       dst.data(), primes, inv_primes, src_len, dst_len, 0, 0, src_ptr,
       bconv_table);
 

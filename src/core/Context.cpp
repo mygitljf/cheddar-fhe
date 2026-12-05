@@ -1,5 +1,7 @@
 #include "core/Context.h"
 
+#include <cuda_runtime.h>
+
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
@@ -64,18 +66,40 @@ auto BatchKeyViews(const EvaluationKey<word> &key, const std::vector<int> &digit
   return views;
 }
 
-// Opt-in L2 batch-KS tiling budget (MiB) via CHEDDAR_W8_KS_L2_TILE_MB (0 = off;
-// e.g. 56 or 60 for SM_89 72 MiB L2). Keeps ModUp/accum working sets L2-resident
+// Stage-aware L2 batch-KS tiling budget (MiB) via CHEDDAR_W8_KS_L2_TILE_MB
+// (0 = explicitly disabled; unset = auto-scale to ~80% of cudaDevAttrL2CacheSize
+// rounded to 4 MiB: e.g. 72 MiB RTX 4090 -> 60 MiB, 128 MiB RTX PRO 6000 ->
+// 104 MiB, 40 MiB A100 -> 32 MiB). Keeps ModUp/accum working sets L2-resident
 // while aligning tiles to power-of-two kBatch widths (2, 4, 8) to avoid
 // redundant EVK reads and ChaCha PRNG passes.
 size_t KsL2TileBudgetBytes() {
-  static const size_t bytes = []() -> size_t {
+  static const int env_override = []() -> int {
     const char *env = std::getenv("CHEDDAR_W8_KS_L2_TILE_MB");
-    if (!env) return 0;
+    if (!env || env[0] == '\0') return -1;
     const int mb = std::atoi(env);
-    return mb > 0 ? (static_cast<size_t>(mb) << 20) : 0;
+    return mb > 0 ? mb : 0;
   }();
-  return bytes;
+  if (env_override >= 0) {
+    return env_override > 0 ? (static_cast<size_t>(env_override) << 20) : 0;
+  }
+  static const size_t auto_bytes = []() -> size_t {
+    int dev = 0;
+    int l2_bytes = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&l2_bytes, cudaDevAttrL2CacheSize, dev) !=
+            cudaSuccess ||
+        l2_bytes <= 0) {
+      (void)cudaGetLastError();
+      return 0;
+    }
+    const size_t l2_mb = static_cast<size_t>(l2_bytes) >> 20;
+    if (l2_mb == 0) return 0;
+    // Target ~80-83% of L2 rounded to 4 MiB: 72->60, 128->104, 40->32.
+    const size_t target_mb = ((l2_mb * 82u + 200u) / 400u) * 4u;
+    const size_t clamped_mb = target_mb > 0 ? target_mb : 4u;
+    return clamped_mb << 20;
+  }();
+  return auto_bytes;
 }
 
 bool HoistL2JointMode() {
@@ -675,6 +699,415 @@ void Context<word>::MultImaginaryUnit(Ct &res, const Ct &a) const {
 }
 
 template <typename word>
+void Context<word>::PairPack(Ct &res, const Ct &a, const Ct &b) const {
+  AssertSameNP(a, b);
+  AssertSameScale(a, b);
+  AssertTrue(a.HasRx() == b.HasRx(), "PairPack: HasRx mismatch");
+  MatchResultWith(res, a);
+  res.SetNumSlots(Max(a.GetNumSlots(), b.GetNumSlots()));
+  res.SetScale(a.GetScale());
+  NPInfo np = res.GetNP();
+  auto res_temp = res.ViewVector();
+  elem_handler_.PairPack(res_temp, np, a.ConstViewVector(), b.ConstViewVector(),
+                         ntt_handler_.ImaginaryUnitConstView(np));
+}
+
+template <typename word>
+void Context<word>::UnpackRI(Ct &re, Ct &im, const Ct &z, const Ct &cj) const {
+  AssertSameNP(z, cj);
+  AssertSameScale(z, cj);
+  AssertTrue(z.HasRx() == cj.HasRx(), "UnpackRI: HasRx mismatch");
+  AssertTrue(&re != &im, "UnpackRI: re and im must be distinct");
+  MatchResultWith(re, z);
+  MatchResultWith(im, cj);
+  const int slots = Max(z.GetNumSlots(), cj.GetNumSlots());
+  re.SetNumSlots(slots);
+  im.SetNumSlots(slots);
+  re.SetScale(z.GetScale());
+  im.SetScale(z.GetScale());
+  NPInfo np = re.GetNP();
+  auto re_view = re.ViewVector();
+  auto im_view = im.ViewVector();
+  elem_handler_.UnpackRI(re_view, im_view, np, z.ConstViewVector(),
+                         cj.ConstViewVector(),
+                         ntt_handler_.ImaginaryUnitConstView(np));
+}
+
+template <typename word>
+void Context<word>::UnpackRIBatch(std::vector<Ct *> &re, std::vector<Ct *> &im,
+                                  const std::vector<const Ct *> &zs,
+                                  const std::vector<const Ct *> &cjs) const {
+  const size_t n = zs.size();
+  AssertTrue(n == re.size() && n == im.size() && n == cjs.size(),
+             "UnpackRIBatch: size mismatch");
+  if (n == 0) return;
+  if (n == 1) {
+    UnpackRI(*re[0], *im[0], *zs[0], *cjs[0]);
+    return;
+  }
+  const NPInfo np = zs[0]->GetNP();
+  bool homogeneous = !zs[0]->HasRx() && !cjs[0]->HasRx() &&
+                     (zs[0]->GetNP() == cjs[0]->GetNP());
+  for (size_t i = 0; homogeneous && i < n; ++i) {
+    homogeneous = (zs[i]->GetNP() == np) && (cjs[i]->GetNP() == np) &&
+                  !zs[i]->HasRx() && !cjs[i]->HasRx();
+  }
+  if (!homogeneous) {
+    for (size_t i = 0; i < n; ++i) UnpackRI(*re[i], *im[i], *zs[i], *cjs[i]);
+    return;
+  }
+  std::vector<std::vector<DvView<word>>> re_views(n), im_views(n);
+  std::vector<std::vector<DvConstView<word>>> z_views(n), cj_views(n);
+  for (size_t i = 0; i < n; ++i) {
+    AssertSameScale(*zs[i], *cjs[i]);
+    re[i]->RemoveRx();
+    re[i]->ModifyNP(np);
+    im[i]->RemoveRx();
+    im[i]->ModifyNP(np);
+    const int slots = Max(zs[i]->GetNumSlots(), cjs[i]->GetNumSlots());
+    re[i]->SetNumSlots(slots);
+    im[i]->SetNumSlots(slots);
+    re[i]->SetScale(zs[i]->GetScale());
+    im[i]->SetScale(zs[i]->GetScale());
+    re_views[i] = re[i]->ViewVector();
+    im_views[i] = im[i]->ViewVector();
+    z_views[i] = zs[i]->ConstViewVector();
+    cj_views[i] = cjs[i]->ConstViewVector();
+  }
+  elem_handler_.UnpackRIBatch(re_views, im_views, np, z_views, cj_views,
+                              ntt_handler_.ImaginaryUnitConstView(np));
+}
+
+template <typename word>
+void Context<word>::AddInlineConst(Ct &res, const Ct &a, double number) const {
+  NPInfo np = a.GetNP();
+  const int level = param_.NPToLevel(np);
+  if (np.GetNumTotal() > InlineConst<word>::kMaxLimbs) {
+    Const c;
+    encoder_.EncodeConstant(c, level, a.GetScale(), number, np.num_aux_);
+    Add(res, a, c);
+    return;
+  }
+  InlineConst<word> ic;
+  encoder_.EncodeConstantHost(ic, level, a.GetScale(), number, np.num_aux_);
+  MatchResultWith(res, a);
+  res.SetNumSlots(a.GetNumSlots());
+  res.SetScale(a.GetScale());
+  if (&res == &a) {
+    std::vector<DvView<word>> bx_dst{res.BxView()};
+    elem_handler_.AddInlineConst(bx_dst, np, {a.BxConstView()}, ic, false);
+  } else {
+    auto dst_v = res.ViewVector();
+    elem_handler_.AddInlineConst(dst_v, np, a.ConstViewVector(), ic, true);
+  }
+}
+
+template <typename word>
+void Context<word>::MultInlineConst(Ct &res, const Ct &a, double number,
+                                    double const_scale) const {
+  NPInfo np = a.GetNP();
+  const int level = param_.NPToLevel(np);
+  if (np.GetNumTotal() > InlineConst<word>::kMaxLimbs) {
+    Const c;
+    encoder_.EncodeConstant(c, level, const_scale, number, np.num_aux_);
+    Mult(res, a, c);
+    return;
+  }
+  InlineConst<word> ic;
+  encoder_.EncodeConstantHost(ic, level, const_scale, number, np.num_aux_);
+  MatchResultWith(res, a);
+  res.SetNumSlots(a.GetNumSlots());
+  res.SetScale(a.GetScale() * const_scale);
+  auto dst_v = res.ViewVector();
+  elem_handler_.MultInlineConst(dst_v, np, a.ConstViewVector(), ic);
+}
+
+template <typename word>
+void Context<word>::MultInlineConstBatch(
+    std::vector<Ct *> &res, const std::vector<const Ct *> &cts,
+    const std::vector<double> &numbers,
+    const std::vector<int> &const_indices) const {
+  const size_t n = cts.size();
+  AssertTrue(n == res.size() && n == const_indices.size(),
+             "MultInlineConstBatch: size mismatch");
+  if (n == 0) return;
+  const NPInfo np = cts[0]->GetNP();
+  const double scale = cts[0]->GetScale();
+  bool fast_ok = !cts[0]->HasRx() && np.GetNumTotal() <= InlineConst<word>::kMaxLimbs;
+  for (size_t i = 1; fast_ok && i < n; ++i) {
+    fast_ok = !cts[i]->HasRx() && (cts[i]->GetNP() == np) &&
+              (cts[i]->GetScale() == scale);
+  }
+  if (!fast_ok) {
+    for (size_t i = 0; i < n; ++i) {
+      MultInlineConst(*res[i], *cts[i], numbers.at(const_indices[i]),
+                      cts[i]->GetScale());
+    }
+    return;
+  }
+  const int level = param_.NPToLevel(np);
+  std::vector<InlineConst<word>> ics(numbers.size());
+  for (size_t c = 0; c < numbers.size(); ++c) {
+    encoder_.EncodeConstantHost(ics[c], level, scale, numbers[c], np.num_aux_);
+  }
+  std::vector<std::vector<DvView<word>>> dst_views(n);
+  std::vector<std::vector<DvConstView<word>>> src_views(n);
+  for (size_t i = 0; i < n; ++i) {
+    res[i]->RemoveRx();
+    res[i]->ModifyNP(np);
+    res[i]->SetNumSlots(cts[i]->GetNumSlots());
+    res[i]->SetScale(scale * scale);
+    dst_views[i] = res[i]->ViewVector();
+    src_views[i] = cts[i]->ConstViewVector();
+  }
+  elem_handler_.MultInlineConstBatch(dst_views, np, src_views, ics,
+                                     const_indices);
+}
+
+template <typename word>
+void Context<word>::AddInlineConstBatch(
+    std::vector<Ct *> &res, const std::vector<const Ct *> &cts,
+    const std::vector<double> &numbers,
+    const std::vector<int> &const_indices) const {
+  const size_t n = cts.size();
+  AssertTrue(n == res.size() && n == const_indices.size(),
+             "AddInlineConstBatch: size mismatch");
+  if (n == 0) return;
+  const NPInfo np = cts[0]->GetNP();
+  const double scale = cts[0]->GetScale();
+  bool fast_ok = !cts[0]->HasRx() && np.GetNumTotal() <= InlineConst<word>::kMaxLimbs;
+  for (size_t i = 1; fast_ok && i < n; ++i) {
+    fast_ok = !cts[i]->HasRx() && (cts[i]->GetNP() == np) &&
+              (cts[i]->GetScale() == scale);
+  }
+  if (!fast_ok) {
+    for (size_t i = 0; i < n; ++i) {
+      AddInlineConst(*res[i], *cts[i], numbers.at(const_indices[i]));
+    }
+    return;
+  }
+  const int level = param_.NPToLevel(np);
+  std::vector<InlineConst<word>> ics(numbers.size());
+  for (size_t c = 0; c < numbers.size(); ++c) {
+    encoder_.EncodeConstantHost(ics[c], level, scale, numbers[c], np.num_aux_);
+  }
+  std::vector<std::vector<DvView<word>>> dst_views(n);
+  std::vector<std::vector<DvConstView<word>>> src_views(n);
+  for (size_t i = 0; i < n; ++i) {
+    res[i]->RemoveRx();
+    res[i]->ModifyNP(np);
+    res[i]->SetNumSlots(cts[i]->GetNumSlots());
+    res[i]->SetScale(scale);
+    dst_views[i] = res[i]->ViewVector();
+    src_views[i] = cts[i]->ConstViewVector();
+  }
+  elem_handler_.AddInlineConstBatch(dst_views, np, src_views, ics,
+                                    const_indices);
+}
+
+template <typename word>
+void Context<word>::AffineInlineConstBatch(std::vector<Ct *> &res,
+                                           const std::vector<const Ct *> &cts,
+                                           double a, double b) const {
+  const size_t n = cts.size();
+  AssertTrue(n == res.size(), "AffineInlineConstBatch: size mismatch");
+  if (n == 0) return;
+  const NPInfo np = cts[0]->GetNP();
+  const double scale = cts[0]->GetScale();
+  bool fast_ok = !cts[0]->HasRx() && np.GetNumTotal() <= InlineConst<word>::kMaxLimbs;
+  for (size_t i = 1; fast_ok && i < n; ++i) {
+    fast_ok = !cts[i]->HasRx() && (cts[i]->GetNP() == np) &&
+              (cts[i]->GetScale() == scale);
+  }
+  if (!fast_ok) {
+    for (size_t i = 0; i < n; ++i) {
+      MultInlineConst(*res[i], *cts[i], a, cts[i]->GetScale());
+      AddInlineConst(*res[i], *res[i], b);
+    }
+    return;
+  }
+  const int level = param_.NPToLevel(np);
+  InlineConst<word> ia, ib;
+  encoder_.EncodeConstantHost(ia, level, scale, a, np.num_aux_);
+  encoder_.EncodeConstantHost(ib, level, scale * scale, b, np.num_aux_);
+  std::vector<std::vector<DvView<word>>> dst_views(n);
+  std::vector<std::vector<DvConstView<word>>> src_views(n);
+  for (size_t i = 0; i < n; ++i) {
+    res[i]->RemoveRx();
+    res[i]->ModifyNP(np);
+    res[i]->SetNumSlots(cts[i]->GetNumSlots());
+    res[i]->SetScale(scale * scale);
+    dst_views[i] = res[i]->ViewVector();
+    src_views[i] = cts[i]->ConstViewVector();
+  }
+  elem_handler_.AffineInlineConstBatch(dst_views, np, src_views, ia, ib);
+}
+
+template <typename word>
+void Context<word>::DoubleSubOneInlineBatch(
+    std::vector<Ct *> &res, const std::vector<const Ct *> &cts) const {
+  const size_t n = cts.size();
+  AssertTrue(n == res.size(), "DoubleSubOneInlineBatch: size mismatch");
+  if (n == 0) return;
+  const NPInfo np = cts[0]->GetNP();
+  const double scale = cts[0]->GetScale();
+  bool fast_ok = !cts[0]->HasRx() && np.GetNumTotal() <= InlineConst<word>::kMaxLimbs;
+  for (size_t i = 1; fast_ok && i < n; ++i) {
+    fast_ok = !cts[i]->HasRx() && (cts[i]->GetNP() == np) &&
+              (cts[i]->GetScale() == scale);
+  }
+  if (!fast_ok) {
+    for (size_t i = 0; i < n; ++i) {
+      Add(*res[i], *cts[i], *cts[i]);
+      AddInlineConst(*res[i], *res[i], -1.0);
+    }
+    return;
+  }
+  const int level = param_.NPToLevel(np);
+  InlineConst<word> neg_one;
+  encoder_.EncodeConstantHost(neg_one, level, scale, -1.0, np.num_aux_);
+  std::vector<std::vector<DvView<word>>> dst_views(n);
+  std::vector<std::vector<DvConstView<word>>> src_views(n);
+  for (size_t i = 0; i < n; ++i) {
+    res[i]->RemoveRx();
+    res[i]->ModifyNP(np);
+    res[i]->SetNumSlots(cts[i]->GetNumSlots());
+    res[i]->SetScale(scale);
+    dst_views[i] = res[i]->ViewVector();
+    src_views[i] = cts[i]->ConstViewVector();
+  }
+  elem_handler_.DoubleSubOneInlineBatch(dst_views, np, src_views, neg_one);
+}
+
+template <typename word>
+void Context<word>::SubMultInlineConst(Ct &res, const Ct &a, const Ct &b,
+                                       double number,
+                                       double const_scale) const {
+  AssertSameNP(a, b);
+  AssertSameScale(a, b);
+  AssertTrue(a.HasRx() == b.HasRx(), "SubMultInlineConst: HasRx mismatch");
+  NPInfo np = a.GetNP();
+  const int level = param_.NPToLevel(np);
+  if (np.GetNumTotal() > InlineConst<word>::kMaxLimbs) {
+    Ct diff;
+    Sub(diff, a, b);
+    MultInlineConst(res, diff, number, const_scale);
+    return;
+  }
+  InlineConst<word> ic;
+  encoder_.EncodeConstantHost(ic, level, const_scale, number, np.num_aux_);
+  MatchResultWith(res, a);
+  res.SetNumSlots(Max(a.GetNumSlots(), b.GetNumSlots()));
+  res.SetScale(a.GetScale() * const_scale);
+  auto dst_v = res.ViewVector();
+  elem_handler_.SubMultInlineConst(dst_v, np, a.ConstViewVector(),
+                                   b.ConstViewVector(), ic);
+}
+
+template <typename word>
+void Context<word>::AddBatch(std::vector<Ct *> &res,
+                             const std::vector<const Ct *> &lhs,
+                             const std::vector<const Ct *> &rhs) const {
+  const size_t n = lhs.size();
+  AssertTrue(n == res.size() && n == rhs.size(), "AddBatch: size mismatch");
+  if (n == 0) return;
+  if (n == 1) {
+    Add(*res[0], *lhs[0], *rhs[0]);
+    return;
+  }
+  const NPInfo np = lhs[0]->GetNP();
+  bool fast_ok = !lhs[0]->HasRx() && !rhs[0]->HasRx() && (rhs[0]->GetNP() == np);
+  for (size_t i = 0; fast_ok && i < n; ++i) {
+    fast_ok = !lhs[i]->HasRx() && !rhs[i]->HasRx() &&
+              (lhs[i]->GetNP() == np) && (rhs[i]->GetNP() == np);
+  }
+  if (!fast_ok) {
+    for (size_t i = 0; i < n; ++i) Add(*res[i], *lhs[i], *rhs[i]);
+    return;
+  }
+  std::vector<std::vector<DvView<word>>> dst_v(n);
+  std::vector<std::vector<DvConstView<word>>> lhs_v(n), rhs_v(n);
+  for (size_t i = 0; i < n; ++i) {
+    AssertSameScale(*lhs[i], *rhs[i]);
+    res[i]->RemoveRx();
+    res[i]->ModifyNP(np);
+    res[i]->SetNumSlots(Max(lhs[i]->GetNumSlots(), rhs[i]->GetNumSlots()));
+    res[i]->SetScale(lhs[i]->GetScale());
+    dst_v[i] = res[i]->ViewVector();
+    lhs_v[i] = lhs[i]->ConstViewVector();
+    rhs_v[i] = rhs[i]->ConstViewVector();
+  }
+  elem_handler_.AddBatch(dst_v, np, lhs_v, rhs_v);
+}
+
+template <typename word>
+void Context<word>::AddConstBatch(std::vector<Ct *> &res,
+                                  const std::vector<const Ct *> &cts,
+                                  const Const &b) const {
+  const size_t n = cts.size();
+  AssertTrue(n == res.size(), "AddConstBatch: size mismatch");
+  if (n == 0) return;
+  if (n == 1) {
+    Add(*res[0], *cts[0], b);
+    return;
+  }
+  const NPInfo np = b.GetNP();
+  bool fast_ok = true;
+  for (size_t i = 0; fast_ok && i < n; ++i) {
+    fast_ok = !cts[i]->HasRx() && (cts[i]->GetNP() == np);
+  }
+  if (!fast_ok) {
+    for (size_t i = 0; i < n; ++i) Add(*res[i], *cts[i], b);
+    return;
+  }
+  std::vector<std::vector<DvView<word>>> dst_v(n);
+  std::vector<std::vector<DvConstView<word>>> src_v(n);
+  for (size_t i = 0; i < n; ++i) {
+    AssertSameScale(*cts[i], b);
+    res[i]->RemoveRx();
+    res[i]->ModifyNP(np);
+    res[i]->SetNumSlots(cts[i]->GetNumSlots());
+    res[i]->SetScale(cts[i]->GetScale());
+    dst_v[i] = res[i]->ViewVector();
+    src_v[i] = cts[i]->ConstViewVector();
+  }
+  elem_handler_.AddConstBatch(dst_v, np, src_v, b.ConstView());
+}
+
+template <typename word>
+void Context<word>::MultConstBatch(std::vector<Ct *> &res,
+                                   const std::vector<const Ct *> &cts,
+                                   const Const &b) const {
+  const size_t n = cts.size();
+  AssertTrue(n == res.size(), "MultConstBatch: size mismatch");
+  if (n == 0) return;
+  if (n == 1) {
+    Mult(*res[0], *cts[0], b);
+    return;
+  }
+  const NPInfo np = b.GetNP();
+  bool fast_ok = true;
+  for (size_t i = 0; fast_ok && i < n; ++i) {
+    fast_ok = !cts[i]->HasRx() && (cts[i]->GetNP() == np);
+  }
+  if (!fast_ok) {
+    for (size_t i = 0; i < n; ++i) Mult(*res[i], *cts[i], b);
+    return;
+  }
+  std::vector<std::vector<DvView<word>>> dst_v(n);
+  std::vector<std::vector<DvConstView<word>>> src_v(n);
+  for (size_t i = 0; i < n; ++i) {
+    res[i]->RemoveRx();
+    res[i]->ModifyNP(np);
+    res[i]->SetNumSlots(cts[i]->GetNumSlots());
+    res[i]->SetScale(cts[i]->GetScale() * b.GetScale());
+    dst_v[i] = res[i]->ViewVector();
+    src_v[i] = cts[i]->ConstViewVector();
+  }
+  elem_handler_.MultConstBatch(dst_v, np, src_v, b.ConstView());
+}
+
+template <typename word>
 void Context<word>::Relinearize(Ct &res, const Ct &a, const Evk &key) const {
   AssertTrue(a.HasRx(), "Relinearize requires aux");
   MultKey(res, a, key);
@@ -699,7 +1132,7 @@ void Context<word>::AdjustLevelForMultKey(int &level, const int num_q,
 
 template <typename word>
 void Context<word>::MultKey(Ct &res, const Ct &a, const Evk &key,
-                            int permute_amount) const {
+                            int permute_amount, bool add_identity) const {
   NPInfo np = a.GetNP();
   int level = param_.NPToLevel(np);
   int num_aux = key.GetNP().num_aux_;
@@ -709,7 +1142,7 @@ void Context<word>::MultKey(Ct &res, const Ct &a, const Evk &key,
       level == -1 ? GetDtSModSwitchHandler() : mod_switch_handlers_.at(level);
 
   Ct accum;
-  MultKeyNoModDown(accum, a, key, permute_amount);
+  MultKeyNoModDown(accum, a, key, permute_amount, add_identity);
 
   // Prepare result
   res.RemoveRx();
@@ -1329,7 +1762,8 @@ void Context<word>::MultKeyNoModDown(Ct &accum, const std::vector<Dv> &a_modup,
 template <typename word>
 void Context<word>::MultKeyNoModDown(Ct &accum, const Ct &a,
                                      const Evk &key,
-                                     int permute_amount) const {
+                                     int permute_amount,
+                                     bool add_identity) const {
   NPInfo a_np = a.GetNP();
   AssertTrue(a_np.num_aux_ == 0,
              "MultKeyNoModDown is not supported for ciphertexts with p primes");
@@ -1412,8 +1846,11 @@ void Context<word>::MultKeyNoModDown(Ct &accum, const Ct &a,
       mod_switcher.ModUp(mod_up_result_view, a.AxConstView());
     }
     if (can_fuse) {
+      const word *id_ax =
+          (add_identity && permute_amount != 0) ? a.AxConstView().data() : nullptr;
       MultKeyNoModDown(accum, mod_up_result, a, key, os_ptr, p_prod.data(),
-                       a.BxConstView().data(), nullptr, permute_amount);
+                       a.BxConstView().data(), nullptr, permute_amount, false,
+                       id_ax);
     } else {
       MultKeyNoModDown(accum, mod_up_result, a, key, os_ptr);
       DvView<word> accum_bx_view(accum.bx_.data(), num_q * param_.degree_, 0);
@@ -1934,10 +2371,25 @@ void Context<word>::HRotAdd(Ct &res, const Ct &a, const Ct &b,
     return;
   }
 
+  NPInfo np = a.GetNP();
+  if (&a == &b && !a.HasRx() && np.num_aux_ == 0) {
+    const int num_aux = rot_key.GetNP().num_aux_;
+    const int prime_offset = param_.GetMaxNumTer() - np.num_ter_;
+    const int padded = np.GetNumQ() + prime_offset;
+    const int beta = DivCeil(padded, num_aux);
+    int active = 0;
+    for (int i = 0; i < beta; ++i)
+      if (Min((i + 1) * num_aux, padded) > prime_offset) ++active;
+    if (active > 0 && active <= 5) {
+      MultKey(res, a, rot_key, rot_dist, /*add_identity=*/true);
+      res.SetNumSlots(num_slots);
+      return;
+    }
+  }
+
   Ct tmp;
   MultKey(tmp, a, rot_key);
 
-  NPInfo np = a.GetNP();
   if (b.HasRx()) {
     res.ModifyNP(np);
     res.PrepareRx();
@@ -1962,10 +2414,25 @@ void Context<word>::HConjAdd(Ct &res, const Ct &a, const Ct &b,
   res.SetNumSlots(num_slots);
   res.SetScale(a.GetScale());
 
+  NPInfo np = a.GetNP();
+  if (&a == &b && !a.HasRx() && np.num_aux_ == 0) {
+    const int num_aux = conj_key.GetNP().num_aux_;
+    const int prime_offset = param_.GetMaxNumTer() - np.num_ter_;
+    const int padded = np.GetNumQ() + prime_offset;
+    const int beta = DivCeil(padded, num_aux);
+    int active = 0;
+    for (int i = 0; i < beta; ++i)
+      if (Min((i + 1) * num_aux, padded) > prime_offset) ++active;
+    if (active > 0 && active <= 5) {
+      MultKey(res, a, conj_key, -1, /*add_identity=*/true);
+      res.SetNumSlots(num_slots);
+      return;
+    }
+  }
+
   Ct tmp;
   MultKey(tmp, a, conj_key);
 
-  NPInfo np = a.GetNP();
   if (b.HasRx()) {
     res.ModifyNP(np);
     res.PrepareRx();

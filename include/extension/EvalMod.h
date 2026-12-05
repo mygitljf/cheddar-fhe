@@ -57,6 +57,10 @@ class EvalMod {
    */
   void Evaluate(ConstContextPtr<word> context, Ct &res, const Ct &input,
                 const Evk &mult_key);
+  void EvaluateBatch(ConstContextPtr<word> context,
+                     const std::vector<Ct *> &res,
+                     const std::vector<const Ct *> &inputs,
+                     const Evk &mult_key);
 
   /**
    * @brief Get the polynomial degree of the mod function.

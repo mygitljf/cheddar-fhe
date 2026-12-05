@@ -216,15 +216,29 @@ class EvalPoly {
   bool chebyshev_;
 
   int input_level_;
+  int target_level_ = 0;
   double input_scale_;
   double target_scale_;
 
   BasisMap<word> basis_map_;
   std::shared_ptr<EvalPolyNode<word>> tree_root_ = nullptr;
 
+  struct PolyGraphCache;
+  mutable std::unique_ptr<PolyGraphCache> graph_cache_;
+
   // Preparation & compile methods
   void PreparePlainChebyshevBasis();
   EvalPolyType DetermineType();
+  void EvaluateImpl(ConstContextPtr<word> context, Ct &res, const Ct &input,
+                    const Evk &mult_key) const;
+  void EvaluateBatchImpl(ConstContextPtr<word> context,
+                         const std::vector<Ct *> &res,
+                         const std::vector<const Ct *> &inputs,
+                         const Evk &mult_key) const;
+  bool TryEvaluateWithGraph(ConstContextPtr<word> context,
+                            const std::vector<Ct *> &res,
+                            const std::vector<const Ct *> &inputs,
+                            const Evk &mult_key) const;
 
  public:
   EvalPoly(const std::vector<double> &coefficients, int input_level,
@@ -235,7 +249,10 @@ class EvalPoly {
   EvalPoly &operator=(const EvalPoly &) = delete;
 
   // Just for forwarding cases
-  EvalPoly(EvalPoly &&) = default;
+  EvalPoly(EvalPoly &&) noexcept;
+  ~EvalPoly();
+
+  void ClearGraphCache() const;
 
   int GetPolyDegree() const;
 

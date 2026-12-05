@@ -7,6 +7,7 @@
 #include "core/Parameter.h"
 #include "core/ChaChaRegen.cuh"
 #include "common/ModUpSlices.h"
+#include "common/StreamContext.h"
 
 // ElementWise functions all have the same structure, which we
 
@@ -36,7 +37,8 @@ class ElementWiseHandler {
       const std::vector<std::vector<DvConstView<word>>> &ct_srcs,
       const std::vector<DvConstView<word>> &common_srcs,
       const ModUpOriginalSlices<word> *original_slices = nullptr,
-      const std::vector<int> *original_digits = nullptr) const;
+      const std::vector<int> *original_digits = nullptr,
+      const DvConstView<word> *add_const = nullptr) const;
 
   void PermuteAccumWorker(
       std::vector<DvView<word>> &dst, const NPInfo &np,
@@ -204,7 +206,112 @@ class ElementWiseHandler {
       const std::vector<const uint32_t *> *bx_packed_metas = nullptr) const;
   void CAccum(std::vector<DvView<word>> &dst, const NPInfo &np,
               const std::vector<std::vector<DvConstView<word>>> &ct_srcs,
-              const std::vector<DvConstView<word>> &const_srcs) const;
+              const std::vector<DvConstView<word>> &const_srcs,
+              const DvConstView<word> *add_const = nullptr) const;
+
+  // Cerium-style fused & batched limb kernels (bit-exact, uint4 vectorized).
+  void PairPack(std::vector<DvView<word>> &dst, const NPInfo &np,
+                const std::vector<DvConstView<word>> &a,
+                const std::vector<DvConstView<word>> &b,
+                const DvConstView<word> &src_i_unit) const;
+
+  void UnpackRI(std::vector<DvView<word>> &dst_re,
+                std::vector<DvView<word>> &dst_im, const NPInfo &np,
+                const std::vector<DvConstView<word>> &z,
+                const std::vector<DvConstView<word>> &cj,
+                const DvConstView<word> &src_i_unit) const;
+
+  void UnpackRIBatch(std::vector<std::vector<DvView<word>>> &dst_re,
+                     std::vector<std::vector<DvView<word>>> &dst_im,
+                     const NPInfo &np,
+                     const std::vector<std::vector<DvConstView<word>>> &zs,
+                     const std::vector<std::vector<DvConstView<word>>> &cjs,
+                     const DvConstView<word> &src_i_unit) const;
+
+  void TensorConstAddZ(std::vector<DvView<word>> &dst, const NPInfo &np,
+                       const std::vector<DvConstView<word>> &x,
+                       const std::vector<DvConstView<word>> &y,
+                       const std::vector<DvConstView<word>> *z,
+                       const DvConstView<word> *a, const DvConstView<word> *b,
+                       cudaStream_t stream = cudaStreamLegacy) const;
+
+  void TensorAffineBatch(
+      std::vector<std::vector<DvView<word>>> &dst, const NPInfo &np,
+      const std::vector<std::vector<DvConstView<word>>> &x,
+      const std::vector<std::vector<DvConstView<word>>> &y,
+      const std::vector<std::vector<DvConstView<word>>> *z,
+      const DvConstView<word> *a, const DvConstView<word> *b,
+      cudaStream_t stream = cudaStreamLegacy) const;
+
+  void CAccumBatch(
+      std::vector<std::vector<DvView<word>>> &dsts, const NPInfo &np,
+      const std::vector<std::vector<std::vector<DvConstView<word>>>> &ct_srcs,
+      const std::vector<DvConstView<word>> &const_srcs, bool inplace,
+      const DvConstView<word> *add_const = nullptr) const;
+
+  void MultConstBatch(std::vector<std::vector<DvView<word>>> &dsts,
+                      const NPInfo &np,
+                      const std::vector<std::vector<DvConstView<word>>> &srcs,
+                      const DvConstView<word> &const_src) const;
+
+  void AddBatch(std::vector<std::vector<DvView<word>>> &dsts, const NPInfo &np,
+                const std::vector<std::vector<DvConstView<word>>> &lhs,
+                const std::vector<std::vector<DvConstView<word>>> &rhs) const;
+
+  void AddConstBatch(std::vector<std::vector<DvView<word>>> &dsts,
+                     const NPInfo &np,
+                     const std::vector<std::vector<DvConstView<word>>> &srcs,
+                     const DvConstView<word> &const_src) const;
+
+  void MultInlineConst(std::vector<DvView<word>> &dst, const NPInfo &np,
+                       const std::vector<DvConstView<word>> &src,
+                       const InlineConst<word> &c) const;
+
+  void MultInlineConstBatch(
+      std::vector<std::vector<DvView<word>>> &dsts, const NPInfo &np,
+      const std::vector<std::vector<DvConstView<word>>> &srcs,
+      const std::vector<InlineConst<word>> &cs,
+      const std::vector<int> &const_indices) const;
+
+  void AddInlineConst(std::vector<DvView<word>> &dst, const NPInfo &np,
+                      const std::vector<DvConstView<word>> &src,
+                      const InlineConst<word> &c, bool copy_tail = false) const;
+
+  void AddInlineConstBatch(
+      std::vector<std::vector<DvView<word>>> &dsts, const NPInfo &np,
+      const std::vector<std::vector<DvConstView<word>>> &srcs,
+      const std::vector<InlineConst<word>> &cs,
+      const std::vector<int> &const_indices) const;
+
+  void AffineInlineConstBatch(
+      std::vector<std::vector<DvView<word>>> &dsts, const NPInfo &np,
+      const std::vector<std::vector<DvConstView<word>>> &srcs,
+      const InlineConst<word> &a, const InlineConst<word> &b) const;
+
+  void DoubleSubOneInlineBatch(
+      std::vector<std::vector<DvView<word>>> &dsts, const NPInfo &np,
+      const std::vector<std::vector<DvConstView<word>>> &srcs,
+      const InlineConst<word> &neg_one) const;
+
+  void SubMultInlineConst(std::vector<DvView<word>> &dst, const NPInfo &np,
+                          const std::vector<DvConstView<word>> &a,
+                          const std::vector<DvConstView<word>> &b,
+                          const InlineConst<word> &c) const;
+
+  void PseudoModUpZeroExtend(std::vector<DvView<word>> &dst,
+                             const NPInfo &modup_np,
+                             const std::vector<DvConstView<word>> &src,
+                             const DvConstView<word> &p_prod) const;
+
+  void ModUpToMaxPair(DvView<word> &dst_bx, DvView<word> &dst_ax,
+                      const DvConstView<word> &src_bx,
+                      const DvConstView<word> &src_ax) const;
+
+  void PMultAddPProd(std::vector<DvView<word>> &dst, const NPInfo &np,
+                     const std::vector<DvConstView<word>> &key_src,
+                     const DvConstView<word> &pt_src,
+                     const DvConstView<word> &orig_bx,
+                     const DvConstView<word> &p_prod) const;
 
   // PERSEUS-T2: regenerate one seeded EVK polynomial on the device.
   void FillSeededAx(DeviceVector<word> &dst, const NPInfo &np,

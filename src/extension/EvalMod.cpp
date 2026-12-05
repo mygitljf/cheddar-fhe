@@ -61,6 +61,28 @@ void EvalMod<word>::Evaluate(ConstContextPtr<word> context, Ct &res,
 }
 
 template <typename word>
+void EvalMod<word>::EvaluateBatch(ConstContextPtr<word> context,
+                                  const std::vector<Ct *> &res,
+                                  const std::vector<const Ct *> &inputs,
+                                  const Evk &mult_key) {
+  AssertTrue(res.size() == inputs.size() && !res.empty(),
+             "EvalMod::EvaluateBatch: size mismatch");
+  if (res.size() == 1) {
+    Evaluate(context, *res[0], *inputs[0], mult_key);
+    return;
+  }
+  std::vector<Ct *> res_mut(res.begin(), res.end());
+  context->AddConstBatch(res_mut, inputs, initial_const_);
+  std::vector<const Ct *> cur(res.begin(), res.end());
+  mod_functions_[0].EvaluateBatch(context, res, cur, mult_key);
+  std::vector<const Ct *> empty_z;
+  for (const auto &da : double_angle_) {
+    cur.assign(res.begin(), res.end());
+    da.EvaluateBatch(context, res, cur, cur, empty_z, mult_key);
+  }
+}
+
+template <typename word>
 int EvalMod<word>::GetEvalModPolyDegree(int poly_index /*= 0*/) const {
   return mod_functions_.at(poly_index).GetPolyDegree();
 }
