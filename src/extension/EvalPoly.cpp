@@ -1026,18 +1026,31 @@ void EvalPolyNode<word>::EvaluateBatch(ConstContextPtr<word> context, std::vecto
       std::vector<Ct *> dst;
       for (auto &ct : low_values) dst.push_back(&ct);
       low_->EvaluateBatch(context, dst, basis, mult_key);
-      std::vector<std::vector<DvView<word>>> dst_v(count);
-      std::vector<std::vector<DvConstView<word>>> lhs_v(count), rhs_v(count);
+      bool any_rx = false;
       for (size_t i = 0; i < count; ++i) {
-        AssertSameNP(*accum[i], low_values[i]);
-        context->AssertSameScale(*accum[i], low_values[i]);
-        accum[i]->SetNumSlots(
-            Max(accum[i]->GetNumSlots(), low_values[i].GetNumSlots()));
-        dst_v[i] = accum[i]->ViewVector(0, true);
-        lhs_v[i] = accum[i]->ConstViewVector(0, true);
-        rhs_v[i] = low_values[i].ConstViewVector(0, true);
+        if (accum[i]->HasRx() || low_values[i].HasRx()) {
+          any_rx = true;
+          break;
+        }
       }
-      context->elem_handler_.AddBatch(dst_v, np, lhs_v, rhs_v);
+      if (any_rx) {
+        for (size_t i = 0; i < count; ++i) {
+          context->Add(*accum[i], *accum[i], low_values[i]);
+        }
+      } else {
+        std::vector<std::vector<DvView<word>>> dst_v(count);
+        std::vector<std::vector<DvConstView<word>>> lhs_v(count), rhs_v(count);
+        for (size_t i = 0; i < count; ++i) {
+          AssertSameNP(*accum[i], low_values[i]);
+          context->AssertSameScale(*accum[i], low_values[i]);
+          accum[i]->SetNumSlots(
+              Max(accum[i]->GetNumSlots(), low_values[i].GetNumSlots()));
+          dst_v[i] = accum[i]->ViewVector(0, true);
+          lhs_v[i] = accum[i]->ConstViewVector(0, true);
+          rhs_v[i] = low_values[i].ConstViewVector(0, true);
+        }
+        context->elem_handler_.AddBatch(dst_v, np, lhs_v, rhs_v);
+      }
     } else if (!is_low_zero_) {
       std::vector<std::vector<DvView<word>>> dst_v(count);
       std::vector<std::vector<DvConstView<word>>> src_v(count);
