@@ -1,6 +1,12 @@
 #include "extension/BootContext.h"
 
 #include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <memory>
+#include <utility>
+#include <vector>
 
 #include "common/Assert.h"
 #include "common/CommonUtils.h"
@@ -15,9 +21,152 @@ int Log2Scale(double scale) {
   return static_cast<int>(std::log2(scale) + 0.5);
 }
 
+inline void MixHash(uint64_t &h, uint64_t v) {
+  v += 0x9e3779b97f4a7c15ULL;
+  v = (v ^ (v >> 30)) * 0xbf58476d1ce4e5b9ULL;
+  v = (v ^ (v >> 27)) * 0x94d049bb133111ebULL;
+  v ^= (v >> 31);
+  h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+}
+
+template <typename word>
+uint64_t FingerprintEvk(const cheddar::EvaluationKey<word> &evk) {
+  uint64_t h = 0x517cc1b727220a95ULL;
+  const cheddar::NPInfo np = evk.GetNP();
+  MixHash(h, static_cast<uint64_t>(np.num_main_));
+  MixHash(h, static_cast<uint64_t>(np.num_ter_));
+  MixHash(h, static_cast<uint64_t>(np.num_aux_));
+  MixHash(h, static_cast<uint64_t>(evk.GetBeta()));
+  MixHash(h, static_cast<uint64_t>(evk.IsSeeded() ? 1 : 0));
+  for (const auto &v : evk.bx_) {
+    MixHash(h, reinterpret_cast<uintptr_t>(v.data()));
+    MixHash(h, static_cast<uint64_t>(v.size()));
+  }
+  for (const auto &v : evk.ax_) {
+    MixHash(h, reinterpret_cast<uintptr_t>(v.data()));
+    MixHash(h, static_cast<uint64_t>(v.size()));
+  }
+  if (evk.IsSeeded() && evk.Seed() != nullptr) {
+    for (int i = 0; i < 8; ++i) MixHash(h, static_cast<uint64_t>(evk.Seed()[i]));
+  }
+  return h;
+}
+
 }  // namespace
 
 namespace cheddar {
+
+template <typename word>
+struct BootContext<word>::BootGraphCache {
+  struct Key {
+    int input_num_slots = 0;
+    int num_slots = 0;
+    int num_main = 0;
+    int num_ter = 0;
+    bool min_ks = false;
+    uint64_t evk_fingerprint = 0;
+    bool operator==(const Key &o) const {
+      return input_num_slots == o.input_num_slots &&
+             num_slots == o.num_slots && num_main == o.num_main &&
+             num_ter == o.num_ter && min_ks == o.min_ks &&
+             evk_fingerprint == o.evk_fingerprint;
+    }
+  };
+
+  struct Entry {
+    Key key;
+    cudaGraphExec_t exec = nullptr;
+    Ciphertext<word> stage_in;
+    Ciphertext<word> stage_out;
+    NPInfo in_np{0, 0, 0};
+    NPInfo out_np{0, 0, 0};
+    size_t in_bytes = 0;
+    size_t out_bytes = 0;
+    double out_scale = 0.0;
+    ~Entry() {
+      if (exec != nullptr) {
+        (void)cudaGraphExecDestroy(exec);
+        exec = nullptr;
+      }
+    }
+  };
+
+  static constexpr size_t kMaxEntries = 2;
+
+  cudaStream_t stream = nullptr;
+  cudaEvent_t ready_event = nullptr;
+  cudaEvent_t in_copied_event = nullptr;
+  cudaEvent_t res_ready_event = nullptr;
+  cudaEvent_t done_event = nullptr;
+  std::vector<std::unique_ptr<Entry>> entries;
+  std::map<std::pair<int, bool>, std::vector<int>> required_rot_cache;
+  bool disabled = false;
+
+  bool EnsureInitialized() {
+    if (disabled) return false;
+    if (stream != nullptr) return true;
+    if (cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) != cudaSuccess ||
+        cudaEventCreateWithFlags(&ready_event, cudaEventDisableTiming) != cudaSuccess ||
+        cudaEventCreateWithFlags(&in_copied_event, cudaEventDisableTiming) != cudaSuccess ||
+        cudaEventCreateWithFlags(&res_ready_event, cudaEventDisableTiming) != cudaSuccess ||
+        cudaEventCreateWithFlags(&done_event, cudaEventDisableTiming) != cudaSuccess) {
+      DestroyResources();
+      disabled = true;
+      (void)cudaGetLastError();
+      return false;
+    }
+    return true;
+  }
+
+  void ClearEntries() {
+    if (stream != nullptr) {
+      (void)cudaStreamSynchronize(stream);
+    }
+    entries.clear();
+    int device = 0;
+    if (cudaGetDevice(&device) == cudaSuccess) {
+      (void)cudaDeviceGraphMemTrim(device);
+    }
+  }
+
+  void DestroyResources() {
+    ClearEntries();
+    if (done_event != nullptr) {
+      (void)cudaEventDestroy(done_event);
+      done_event = nullptr;
+    }
+    if (res_ready_event != nullptr) {
+      (void)cudaEventDestroy(res_ready_event);
+      res_ready_event = nullptr;
+    }
+    if (in_copied_event != nullptr) {
+      (void)cudaEventDestroy(in_copied_event);
+      in_copied_event = nullptr;
+    }
+    if (ready_event != nullptr) {
+      (void)cudaEventDestroy(ready_event);
+      ready_event = nullptr;
+    }
+    if (stream != nullptr) {
+      (void)cudaStreamDestroy(stream);
+      stream = nullptr;
+    }
+  }
+
+  ~BootGraphCache() { DestroyResources(); }
+};
+
+template <typename word>
+BootContext<word>::~BootContext() {
+  ClearGraphCache();
+}
+
+template <typename word>
+void BootContext<word>::ClearGraphCache() const {
+  if (graph_cache_) {
+    graph_cache_->ClearEntries();
+  }
+}
 
 template <typename word>
 ContextPtr<word> BootContext<word>::GetContext() {
@@ -315,23 +464,16 @@ void BootContext<word>::EvaluateModBatch(const std::vector<Ct *> &res,
 }
 
 template <typename word>
-void BootContext<word>::Boot(Ct &res, const Ct &input,
-                             const EvkMap<word> &evk_map, bool min_ks) const {
+void BootContext<word>::BootLevelZeroImpl(Ct &res, const Ct &input,
+                                          const EvkMap<word> &evk_map,
+                                          bool min_ks) const {
   int half_degree = this->param_.degree_ / 2;
   int input_num_slots = input.GetNumSlots();
   int num_slots = GetBootEnabledNumSlots(input_num_slots);
   bool full_slot = (num_slots == half_degree);
-  AssertTrue(eval_mod_ != nullptr, "EvalMod not prepared");
-
-  Ct main_ct;
-  int input_level = this->param_.NPToLevel(input.GetNP());
-  if (input_level > 0) {
-    this->LevelDown(main_ct, input, 0);
-    Boot(res, main_ct, evk_map, min_ks);
-    return;
-  }
 
   // 0. Scale up
+  Ct main_ct;
   NPInfo min_np = this->param_.LevelToNP(-1);
   AssertTrue(min_np.IsSubsetOf(input.GetNP()), "Boot: Invalid input NP");
   this->MultUnsafe(main_ct, input, scaleup_const_, -1);
@@ -385,6 +527,230 @@ void BootContext<word>::Boot(Ct &res, const Ct &input,
   res.SetNumSlots(input_num_slots);
   double final_scale = this->param_.GetScale(boot_param_.GetEndLevel());
   res.SetScale(final_scale);
+}
+
+template <typename word>
+void BootContext<word>::Boot(Ct &res, const Ct &input,
+                             const EvkMap<word> &evk_map, bool min_ks) const {
+  int input_num_slots = input.GetNumSlots();
+  int num_slots = GetBootEnabledNumSlots(input_num_slots);
+  AssertTrue(eval_mod_ != nullptr, "EvalMod not prepared");
+
+  int input_level = this->param_.NPToLevel(input.GetNP());
+  if (input_level > 0) {
+    Ct main_ct;
+    this->LevelDown(main_ct, input, 0);
+    Boot(res, main_ct, evk_map, min_ks);
+    return;
+  }
+
+  // 24GB-safe Stream-Ordered Subgraph CUDA Graph for level-0 Boot.
+  if constexpr (std::is_same_v<word, uint32_t>) {
+    if (!IsGraphCapturing() && R1CudaGraphBootEnabled() && !input.HasRx() &&
+        input.GetNP().num_aux_ == 0) {
+      if (!graph_cache_) {
+        graph_cache_ = std::make_unique<BootGraphCache>();
+      }
+      auto &cache = *graph_cache_;
+      if (cache.EnsureInitialized()) {
+        const NPInfo in_np = input.GetNP();
+        const NPInfo out_np = this->param_.LevelToNP(boot_param_.GetEndLevel());
+        const double final_scale = this->param_.GetScale(boot_param_.GetEndLevel());
+
+        // Fingerprint only the EVKs actually read by Boot(num_slots, min_ks).
+        auto &rot_indices = cache.required_rot_cache[{num_slots, min_ks}];
+        if (rot_indices.empty()) {
+          EvkRequest req;
+          AddRequiredRotations(req, num_slots, min_ks);
+          for (const auto &[rot_idx, _lvl] : req) {
+            rot_indices.push_back(rot_idx);
+          }
+        }
+        uint64_t evk_fp = 0xcbf29ce484222325ULL;
+        MixHash(evk_fp, FingerprintEvk(evk_map.GetMultiplicationKey()));
+        MixHash(evk_fp, FingerprintEvk(evk_map.GetConjugationKey()));
+        if (this->param_.IsUsingSparseSecretEncapsulation()) {
+          MixHash(evk_fp, FingerprintEvk(evk_map.GetDenseToSparseKey()));
+          MixHash(evk_fp, FingerprintEvk(evk_map.GetSparseToDenseKey()));
+        }
+        for (int rot_idx : rot_indices) {
+          MixHash(evk_fp, static_cast<uint64_t>(rot_idx));
+          MixHash(evk_fp, FingerprintEvk(evk_map.GetRotationKey(rot_idx)));
+        }
+
+        typename BootGraphCache::Key key{
+            input_num_slots, num_slots, in_np.num_main_,
+            in_np.num_ter_,  min_ks,    evk_fp};
+
+        typename BootGraphCache::Entry *hit = nullptr;
+        for (auto &e : cache.entries) {
+          if (e->key == key) {
+            hit = e.get();
+            break;
+          }
+        }
+
+        if (hit == nullptr) {
+          if (cache.entries.size() >= BootGraphCache::kMaxEntries) {
+            (void)cudaStreamSynchronize(cache.stream);
+            cache.entries.erase(cache.entries.begin());
+            int device = 0;
+            if (cudaGetDevice(&device) == cudaSuccess) {
+              (void)cudaDeviceGraphMemTrim(device);
+            }
+          }
+          auto entry = std::make_unique<typename BootGraphCache::Entry>();
+          entry->key = key;
+          entry->in_np = in_np;
+          entry->out_np = out_np;
+          entry->in_bytes = static_cast<size_t>(in_np.GetNumTotal()) *
+                            this->param_.degree_ * sizeof(word);
+          entry->out_bytes = static_cast<size_t>(out_np.GetNumTotal()) *
+                             this->param_.degree_ * sizeof(word);
+          entry->out_scale = final_scale;
+          entry->stage_in.RemoveRx();
+          entry->stage_in.ModifyNP(in_np);
+          entry->stage_in.SetNumSlots(input_num_slots);
+          entry->stage_in.SetScale(input.GetScale());
+          entry->stage_out.RemoveRx();
+          entry->stage_out.ModifyNP(out_np);
+          entry->stage_out.SetNumSlots(input_num_slots);
+          entry->stage_out.SetScale(final_scale);
+
+          // Ensure async pool allocations for stage buffers settle before capture.
+          (void)cudaStreamSynchronize(cudaStreamLegacy);
+
+          cudaGraph_t graph = nullptr;
+          bool ok = (cudaStreamBeginCapture(
+                         cache.stream, cudaStreamCaptureModeThreadLocal) ==
+                     cudaSuccess);
+          if (ok) {
+            {
+              ScopedGraphCapture scope(cache.stream);
+              try {
+                Ct local_res;
+                BootLevelZeroImpl(local_res, entry->stage_in, evk_map, min_ks);
+                AssertTrue(local_res.GetNP() == out_np && !local_res.HasRx(),
+                           "BootGraph: unexpected output NP");
+                if (cudaMemcpyAsync(entry->stage_out.BxView().data(),
+                                    local_res.BxConstView().data(),
+                                    entry->out_bytes, cudaMemcpyDeviceToDevice,
+                                    cache.stream) != cudaSuccess ||
+                    cudaMemcpyAsync(entry->stage_out.AxView().data(),
+                                    local_res.AxConstView().data(),
+                                    entry->out_bytes, cudaMemcpyDeviceToDevice,
+                                    cache.stream) != cudaSuccess) {
+                  ok = false;
+                }
+              } catch (...) {
+                ok = false;
+              }
+            }
+            cudaError_t end_err = cudaStreamEndCapture(cache.stream, &graph);
+            if (!ok || end_err != cudaSuccess || graph == nullptr) {
+              ok = false;
+              if (graph != nullptr) (void)cudaGraphDestroy(graph);
+              (void)cudaGetLastError();
+            }
+          } else {
+            (void)cudaGetLastError();
+          }
+
+          if (ok) {
+            cudaGraphExec_t exec = nullptr;
+            cudaError_t inst_err =
+                cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0);
+            (void)cudaGraphDestroy(graph);
+            if (inst_err == cudaSuccess && exec != nullptr) {
+              entry->exec = exec;
+              hit = entry.get();
+              cache.entries.push_back(std::move(entry));
+              if (std::getenv("PRISMMOE_R1_GRAPH_TRACE") != nullptr) {
+                std::fprintf(stderr,
+                             "[r1-graph] Boot captured slots=%d in_np=(%d,%d) "
+                             "out_np=(%d,%d) min_ks=%d\n",
+                             num_slots, in_np.num_main_, in_np.num_ter_,
+                             out_np.num_main_, out_np.num_ter_,
+                             min_ks ? 1 : 0);
+              }
+            } else {
+              (void)cudaGetLastError();
+              ok = false;
+            }
+          }
+
+          if (!ok) {
+            if (std::getenv("PRISMMOE_R1_GRAPH_TRACE") != nullptr) {
+              std::fprintf(stderr,
+                           "[r1-graph] Boot capture failed; falling back to eager\n");
+            }
+            cache.disabled = true;
+            BootLevelZeroImpl(res, input, evk_map, min_ks);
+            return;
+          }
+        }
+
+        // Stream-ordered replay with zero host sync.
+        AssertTrue(
+            cudaEventRecord(cache.ready_event, cudaStreamLegacy) == cudaSuccess,
+            "BootGraph: ready_event record failed");
+        AssertTrue(cudaStreamWaitEvent(cache.stream, cache.ready_event, 0) ==
+                       cudaSuccess,
+                   "BootGraph: ready_event wait failed");
+        AssertTrue(cudaMemcpyAsync(hit->stage_in.BxView().data(),
+                                   input.BxConstView().data(), hit->in_bytes,
+                                   cudaMemcpyDeviceToDevice,
+                                   cache.stream) == cudaSuccess,
+                   "BootGraph: stage_in bx copy failed");
+        AssertTrue(cudaMemcpyAsync(hit->stage_in.AxView().data(),
+                                   input.AxConstView().data(), hit->in_bytes,
+                                   cudaMemcpyDeviceToDevice,
+                                   cache.stream) == cudaSuccess,
+                   "BootGraph: stage_in ax copy failed");
+        if (&res == &input) {
+          AssertTrue(cudaEventRecord(cache.in_copied_event, cache.stream) ==
+                         cudaSuccess,
+                     "BootGraph: in_copied_event record failed");
+          AssertTrue(cudaStreamWaitEvent(cudaStreamLegacy,
+                                         cache.in_copied_event, 0) ==
+                         cudaSuccess,
+                     "BootGraph: in_copied_event wait failed");
+        }
+        AssertTrue(cudaGraphLaunch(hit->exec, cache.stream) == cudaSuccess,
+                   "BootGraph: cudaGraphLaunch failed");
+
+        res.RemoveRx();
+        res.ModifyNP(hit->out_np);
+        res.SetNumSlots(input_num_slots);
+        res.SetScale(hit->out_scale);
+        AssertTrue(cudaEventRecord(cache.res_ready_event, cudaStreamLegacy) ==
+                       cudaSuccess,
+                   "BootGraph: res_ready_event record failed");
+        AssertTrue(cudaStreamWaitEvent(cache.stream, cache.res_ready_event, 0) ==
+                       cudaSuccess,
+                   "BootGraph: res_ready_event wait failed");
+        AssertTrue(cudaMemcpyAsync(res.BxView().data(),
+                                   hit->stage_out.BxConstView().data(),
+                                   hit->out_bytes, cudaMemcpyDeviceToDevice,
+                                   cache.stream) == cudaSuccess,
+                   "BootGraph: stage_out bx copy failed");
+        AssertTrue(cudaMemcpyAsync(res.AxView().data(),
+                                   hit->stage_out.AxConstView().data(),
+                                   hit->out_bytes, cudaMemcpyDeviceToDevice,
+                                   cache.stream) == cudaSuccess,
+                   "BootGraph: stage_out ax copy failed");
+        AssertTrue(cudaEventRecord(cache.done_event, cache.stream) ==
+                       cudaSuccess,
+                   "BootGraph: done_event record failed");
+        AssertTrue(cudaStreamWaitEvent(cudaStreamLegacy, cache.done_event, 0) ==
+                       cudaSuccess,
+                   "BootGraph: done_event wait failed");
+        return;
+      }
+    }
+  }
+
+  BootLevelZeroImpl(res, input, evk_map, min_ks);
 }
 
 template <typename word>

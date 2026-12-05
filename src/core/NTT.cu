@@ -4,6 +4,7 @@
 #include "common/ConstantMemory.cuh"
 #include "common/PrimeUtils.h"
 #include "common/PtrList.h"
+#include "common/StreamContext.h"
 #include "core/NTT.h"
 #include "core/FusedModUp.cuh"
 #include "core/ModSwitch.h"
@@ -836,6 +837,7 @@ void NTTHandler<word>::NTT(DvView<word> &dst, const NPInfo &np,
       twiddle_factors_msb_.data() + ter_left * GetMsbSize();
 
   // Phase 1
+  const cudaStream_t stream = ActiveStream();
   int block_dim = GetBlockDim(NTTType::NTT, Phase::Phase1);
   int stage_merging = GetStageMerging(NTTType::NTT, Phase::Phase1);
   dim3 grid_dim(param_.degree_ / (1 << stage_merging) / block_dim,
@@ -847,11 +849,11 @@ void NTTHandler<word>::NTT(DvView<word> &dst, const NPInfo &np,
       InputPtrList<word, 1> src_const_ptr_list;
       src_const_ptr_list.ptrs_[0] = montgomery_converter_.data() + ter_left;
       src_const_ptr_list.extra_ = main_left;
-      kernel::NTTPhase1<word, j><<<grid_dim, block_dim, shared_mem_size>>>(
+      kernel::NTTPhase1<word, j><<<grid_dim, block_dim, shared_mem_size, stream>>>(
           dst_ptr, primes, inv_primes, tw_ptr, main_left, num_q_primes, 0, 0,
           src_ptr_list, src_const_ptr_list);
     } else {
-      kernel::NTTPhase1<word, j><<<grid_dim, block_dim, shared_mem_size>>>(
+      kernel::NTTPhase1<word, j><<<grid_dim, block_dim, shared_mem_size, stream>>>(
           dst_ptr, primes, inv_primes, tw_ptr, main_left, num_q_primes, 0, 0,
           src_ptr_list);
     }
@@ -868,7 +870,7 @@ void NTTHandler<word>::NTT(DvView<word> &dst, const NPInfo &np,
   shared_mem_size = block_dim * (1 << stage_merging) * sizeof(word);
   constexpr_for<min_log_degree_, max_log_degree_ + 1>([&](auto j) {
     if (log_degree != j) return;
-    kernel::NTTPhase2<word, j><<<grid_dim, block_dim, shared_mem_size>>>(
+    kernel::NTTPhase2<word, j><<<grid_dim, block_dim, shared_mem_size, stream>>>(
         dst_ptr, primes, inv_primes, tw_ptr, tw_msb_ptr, main_left,
         num_q_primes, 0, 0, src_ptr_list);
   });
@@ -903,6 +905,7 @@ void NTTHandler<word>::INTT(DvView<word> &dst, const NPInfo &np,
       inv_twiddle_factors_msb_.data() + ter_left * GetMsbSize();
 
   // Phase 1
+  const cudaStream_t stream = ActiveStream();
   int block_dim = GetBlockDim(NTTType::INTT, Phase::Phase1);
   int stage_merging = GetStageMerging(NTTType::INTT, Phase::Phase1);
   dim3 grid_dim(param_.degree_ / (1 << stage_merging) / block_dim,
@@ -911,7 +914,7 @@ void NTTHandler<word>::INTT(DvView<word> &dst, const NPInfo &np,
 
   constexpr_for<min_log_degree_, max_log_degree_ + 1>([&](auto j) {
     if (log_degree != j) return;
-    kernel::INTTPhase1<word, j><<<grid_dim, block_dim, shared_mem_size>>>(
+    kernel::INTTPhase1<word, j><<<grid_dim, block_dim, shared_mem_size, stream>>>(
         dst_ptr, primes, inv_primes, tw_ptr, tw_msb_ptr, main_left,
         num_q_primes, src_ptr_list);
   });
@@ -938,7 +941,7 @@ void NTTHandler<word>::INTT(DvView<word> &dst, const NPInfo &np,
   constexpr_for<min_log_degree_, max_log_degree_ + 1>([&](auto j) {
     if (log_degree != j) return;
     kernel::INTTPhase2<word, j, kernel::MultConst<word>>
-        <<<grid_dim, block_dim, shared_mem_size>>>(
+        <<<grid_dim, block_dim, shared_mem_size, stream>>>(
             dst_ptr, primes, inv_primes, tw_ptr, main_left, num_q_primes,
             src_ptr_list, src_const_ptr_list);
   });
@@ -973,6 +976,7 @@ void NTTHandler<word>::INTTAndMultConst(DvView<word> &dst, const NPInfo &np,
       inv_twiddle_factors_msb_.data() + ter_left * GetMsbSize();
 
   // Phase 1
+  const cudaStream_t stream = ActiveStream();
   int block_dim = GetBlockDim(NTTType::INTT, Phase::Phase1);
   int stage_merging = GetStageMerging(NTTType::INTT, Phase::Phase1);
   dim3 grid_dim(param_.degree_ / (1 << stage_merging) / block_dim,
@@ -981,7 +985,7 @@ void NTTHandler<word>::INTTAndMultConst(DvView<word> &dst, const NPInfo &np,
 
   constexpr_for<min_log_degree_, max_log_degree_ + 1>([&](auto j) {
     if (log_degree != j) return;
-    kernel::INTTPhase1<word, j><<<grid_dim, block_dim, shared_mem_size>>>(
+    kernel::INTTPhase1<word, j><<<grid_dim, block_dim, shared_mem_size, stream>>>(
         dst_ptr, primes, inv_primes, tw_ptr, tw_msb_ptr, main_left,
         num_q_primes, src_ptr_list);
   });
@@ -1004,12 +1008,12 @@ void NTTHandler<word>::INTTAndMultConst(DvView<word> &dst, const NPInfo &np,
     if (log_degree != j) return;
     if (normalize) {
       kernel::INTTPhase2<word, j, kernel::MultConstNormalize<word>>
-          <<<grid_dim, block_dim, shared_mem_size>>>(
+          <<<grid_dim, block_dim, shared_mem_size, stream>>>(
               dst_ptr, primes, inv_primes, tw_ptr, main_left, num_q_primes,
               src_ptr_list, src_const_ptr_list);
     } else {
       kernel::INTTPhase2<word, j, kernel::MultConst<word>>
-          <<<grid_dim, block_dim, shared_mem_size>>>(
+          <<<grid_dim, block_dim, shared_mem_size, stream>>>(
               dst_ptr, primes, inv_primes, tw_ptr, main_left, num_q_primes,
               src_ptr_list, src_const_ptr_list);
     }
@@ -1023,6 +1027,7 @@ void NTTHandler<word>::INTTAndMultConstBatch(
     bool normalize /*= false*/, cudaStream_t stream /*= cudaStreamLegacy*/) const {
   AssertTrue(dst_ptrs != nullptr && src_ptrs != nullptr && batch_size > 0,
              "INTTAndMultConstBatch: invalid batch");
+  stream = ResolveStream(stream);
   using signed_word = make_signed_t<word>;
   const int log_degree = param_.log_degree_;
   const int num_q_primes = np.GetNumQ();
@@ -1123,6 +1128,7 @@ void NTTHandler<word>::NTTForModUp(DvView<word> &dst, const NPInfo &np,
       twiddle_factors_msb_.data() + ter_left * GetMsbSize();
 
   // Phase 1
+  const cudaStream_t stream = ActiveStream();
   int block_dim = GetBlockDim(NTTType::NTT, Phase::Phase1);
   int stage_merging = GetStageMerging(NTTType::NTT, Phase::Phase1);
   dim3 grid_dim(param_.degree_ / (1 << stage_merging) / block_dim,
@@ -1132,14 +1138,14 @@ void NTTHandler<word>::NTTForModUp(DvView<word> &dst, const NPInfo &np,
     if (log_degree != j) return;
     // montgomery_conversion is always false
     if constexpr (kFuseMontgomery) {
-      kernel::NTTPhase1<word, j><<<grid_dim, block_dim, shared_mem_size>>>(
+      kernel::NTTPhase1<word, j><<<grid_dim, block_dim, shared_mem_size, stream>>>(
           dst_ptr, primes, inv_primes, tw_ptr, main_left, num_q_primes,
           skip_start, skip_end, src_ptr_list);
     } else {
       InputPtrList<word, 1> src_const_ptr_list;
       src_const_ptr_list.ptrs_[0] = montgomery_converter_.data() + ter_left;
       src_const_ptr_list.extra_ = main_left;
-      kernel::NTTPhase1<word, j><<<grid_dim, block_dim, shared_mem_size>>>(
+      kernel::NTTPhase1<word, j><<<grid_dim, block_dim, shared_mem_size, stream>>>(
           dst_ptr, primes, inv_primes, tw_ptr, main_left, num_q_primes,
           skip_start, skip_end, src_ptr_list, src_const_ptr_list);
     }
@@ -1156,7 +1162,7 @@ void NTTHandler<word>::NTTForModUp(DvView<word> &dst, const NPInfo &np,
   shared_mem_size = block_dim * (1 << stage_merging) * sizeof(word);
   constexpr_for<min_log_degree_, max_log_degree_ + 1>([&](auto j) {
     if (log_degree != j) return;
-    kernel::NTTPhase2<word, j><<<grid_dim, block_dim, shared_mem_size>>>(
+    kernel::NTTPhase2<word, j><<<grid_dim, block_dim, shared_mem_size, stream>>>(
         dst_ptr, primes, inv_primes, tw_ptr, tw_msb_ptr, main_left,
         num_q_primes, skip_start, skip_end, src_ptr_list);
   });
@@ -1174,6 +1180,7 @@ void NTTHandler<word>::NTTForModUpDigits(const ModUpDigitBatch<word> &batch,
                                          const NPInfo &np, cudaStream_t stream,
                                          bool fuse_conversion, const word *original) const {
   if (batch.count <= 0) return;
+  stream = ResolveStream(stream);
   AssertTrue(batch.count <= ModUpDigitBatch<word>::kMaxDigits,
              "NTTForModUpDigits: batch count exceeds descriptor capacity");
   using signed_word = make_signed_t<word>;
@@ -1312,6 +1319,7 @@ void NTTHandler<word>::NTTForModDown(
       twiddle_factors_msb_.data() + ter_left * GetMsbSize();
 
   // Phase 1
+  const cudaStream_t stream = ActiveStream();
   int block_dim = GetBlockDim(NTTType::NTT, Phase::Phase1);
   int stage_merging = GetStageMerging(NTTType::NTT, Phase::Phase1);
   dim3 grid_dim(param_.degree_ / (1 << stage_merging) / block_dim,
@@ -1321,14 +1329,14 @@ void NTTHandler<word>::NTTForModDown(
     if (log_degree != j) return;
     // montgomery_conversion is always false
     if constexpr (kFuseMontgomery) {
-      kernel::NTTPhase1<word, j><<<grid_dim, block_dim, shared_mem_size>>>(
+      kernel::NTTPhase1<word, j><<<grid_dim, block_dim, shared_mem_size, stream>>>(
           dst_ptr, primes, inv_primes, tw_ptr, main_left, num_q_primes, 0, 0,
           ntt_ptr_list);
     } else {
       InputPtrList<word, 1> src_const_ptr_list;
       src_const_ptr_list.ptrs_[0] = montgomery_converter_.data() + ter_left;
       src_const_ptr_list.extra_ = main_left;
-      kernel::NTTPhase1<word, j><<<grid_dim, block_dim, shared_mem_size>>>(
+      kernel::NTTPhase1<word, j><<<grid_dim, block_dim, shared_mem_size, stream>>>(
           dst_ptr, primes, inv_primes, tw_ptr, main_left, num_q_primes, 0, 0,
           ntt_ptr_list, src_const_ptr_list);
     }
@@ -1343,7 +1351,7 @@ void NTTHandler<word>::NTTForModDown(
   constexpr_for<min_log_degree_, max_log_degree_ + 1>([&](auto j) {
     if (log_degree != j) return;
     kernel::NTTPhase2ForModDown<word, j>
-        <<<grid_dim, block_dim, shared_mem_size>>>(
+        <<<grid_dim, block_dim, shared_mem_size, stream>>>(
             dst_ptr, primes, inv_primes, tw_ptr, tw_msb_ptr, src2_start,
             src2_end, dst_ptr, src2_ptr, inv_p_prod.data(),
             src2_padding.data());
@@ -1396,6 +1404,7 @@ void NTTHandler<word>::INTTForModDown(
   src_const_ptr_list.extra_ = 0;
 
   // Case 1: We only perform INTT on the upper part of src
+  const cudaStream_t stream = ActiveStream();
   if (!intt_on_ter) {
     int num_q_primes = np_src.num_main_ - np_non_intt.num_main_;
 
@@ -1428,7 +1437,7 @@ void NTTHandler<word>::INTTForModDown(
 
     constexpr_for<min_log_degree_, max_log_degree_ + 1>([&](auto j) {
       if (log_degree != j) return;
-      kernel::INTTPhase1<word, j><<<grid_dim, block_dim, shared_mem_size>>>(
+      kernel::INTTPhase1<word, j><<<grid_dim, block_dim, shared_mem_size, stream>>>(
           dst_ptr, primes, inv_primes, tw_ptr, tw_msb_ptr, main_left,
           num_q_primes, src_ptr_list);
     });
@@ -1446,7 +1455,7 @@ void NTTHandler<word>::INTTForModDown(
     constexpr_for<min_log_degree_, max_log_degree_ + 1>([&](auto j) {
       if (log_degree != j) return;
       kernel::INTTPhase2<word, j, kernel::MultConstNormalize<word>>
-          <<<grid_dim, block_dim, shared_mem_size>>>(
+          <<<grid_dim, block_dim, shared_mem_size, stream>>>(
               dst_ptr, primes, inv_primes, tw_ptr, main_left, num_q_primes,
               src_ptr_list, src_const_ptr_list);
     });
@@ -1482,7 +1491,7 @@ void NTTHandler<word>::INTTForModDown(
 
     constexpr_for<min_log_degree_, max_log_degree_ + 1>([&](auto j) {
       if (log_degree != j) return;
-      kernel::INTTPhase1<word, j><<<grid_dim, block_dim, shared_mem_size>>>(
+      kernel::INTTPhase1<word, j><<<grid_dim, block_dim, shared_mem_size, stream>>>(
           dst_ptr, primes, inv_primes, tw_ptr, tw_msb_ptr, tw_y_extra,
           num_q_primes, src_ptr_list);
     });
@@ -1500,7 +1509,7 @@ void NTTHandler<word>::INTTForModDown(
     constexpr_for<min_log_degree_, max_log_degree_ + 1>([&](auto j) {
       if (log_degree != j) return;
       kernel::INTTPhase2<word, j, kernel::MultConstNormalize<word>>
-          <<<grid_dim, block_dim, shared_mem_size>>>(
+          <<<grid_dim, block_dim, shared_mem_size, stream>>>(
               dst_ptr, primes, inv_primes, tw_ptr, tw_y_extra, num_q_primes,
               src_ptr_list, src_const_ptr_list);
     });
@@ -1514,6 +1523,7 @@ void NTTHandler<word>::INTTForModDownBatch(
     const NPInfo& np_non_intt, const DvConstView<word>& src_const,
     cudaStream_t stream) const {
   AssertTrue(dst_ptrs && src_ptrs && batch_size > 0, "INTTForModDownBatch: invalid batch");
+  stream = ResolveStream(stream);
   if (dst_views) {
     for (int i = 0; i < batch_size; ++i)
       AssertTrue(dst_views[i].data() == dst_ptrs[i],
@@ -1626,6 +1636,7 @@ void NTTHandler<word>::NTTForModDownBatch(
                  src1_ptrs != nullptr && src2_ptrs != nullptr &&
                  batch_size > 0,
              "NTTForModDownBatch: invalid batch");
+  stream = ResolveStream(stream);
   const int degree = param_.degree_;
   for (int i = 0; i < batch_size; ++i)
     AssertTrue(dst_views[i].data() == dst_ptrs[i],

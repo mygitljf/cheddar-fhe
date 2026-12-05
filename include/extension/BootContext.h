@@ -55,6 +55,9 @@ class BootContext : public Context<word>,
   std::unique_ptr<EvalMod<word>> eval_mod_;
   BootExecutionPlan execution_plan_;
 
+  struct BootGraphCache;
+  mutable std::unique_ptr<BootGraphCache> graph_cache_;
+
   BootContext(const Parameter<word> &, const BootParameter &,
               const BootExecutionPlan & = BootExecutionPlan());
 
@@ -70,6 +73,8 @@ class BootContext : public Context<word>,
   void EvaluateModBatch(const std::vector<Ct *> &res,
                         const std::vector<const Ct *> &inputs,
                         const Evk &mult_key) const;
+  void BootLevelZeroImpl(Ct &res, const Ct &input, const EvkMap<word> &evk_map,
+                         bool min_ks) const;
 
   ContextPtr<word> GetContext();
   ConstContextPtr<word> GetContext() const;
@@ -94,9 +99,11 @@ class BootContext : public Context<word>,
   BootContext(const BootContext &) = delete;
   BootContext &operator=(const BootContext &) = delete;
 
-  BootContext(BootContext &&) = default;
+  BootContext(BootContext &&) = delete;
 
-  virtual ~BootContext() = default;
+  virtual ~BootContext();
+
+  void ClearGraphCache() const;
 
   // To perform bootstrapping, follow the following steps.
 
