@@ -782,14 +782,17 @@ __global__ void PAccumSeededBatchKernel(
 // Destination-owned gather-sum kernel for seeded EVKs (blockDim = 64 = 2 warps).
 // Each warp owns one 256-element output tile. For each rotation step s (up to 8),
 // all 256 source coefficients lie in one 256-aligned source tile, so ChaCha and
-// bx loads run once per step/digit and are reused across all kBatch ciphertexts.
+// Fused multi-step seeded key-switch sum (HoistRotateSumBatch):
+// Eliminates intermediate accum RMW traffic and matches Stored
+// MultKeyFusedSumBatchKernel while keeping zero register spills and only
+// 2 KiB/warp SMEM (s_perm_b + s_perm_a), enabling high SM89 warp occupancy.
 template <int kBatch, bool kAccum, bool kAddIdentity>
 __global__ void MultKeyFusedSumBatchSeededKernel(
     const __grid_constant__ MultKeyFusedSumSeededParams<kBatch> params,
     const uint32_t *primes, const int32_t *inv_primes,
     const uint64_t *mu_primes, int num_q_primes) {
   extern __shared__ uint32_t smem[];
-  constexpr int kWarps = 2;
+  constexpr int kWarps = 4;
   const int warp = threadIdx.x >> 5;
   const int lane = threadIdx.x & 31;
   const int log_degree = cm_log_degree();
@@ -804,17 +807,13 @@ __global__ void MultKeyFusedSumBatchSeededKernel(
       (!aux && params.p_prod != nullptr) ? basic::StreamingLoadConst(params.p_prod + limb) : 0u;
 
   const int n_dig = params.num_digits;
-  uint32_t *s_sum_b = smem;
-  uint32_t *s_sum_a = s_sum_b + kWarps * kBatch * 256;
-  uint32_t *s_perm_b = s_sum_a + kWarps * kBatch * 256;
-  uint32_t *s_perm_a = s_perm_b + kWarps * 256;
-  uint32_t *s_ax = s_perm_a + kWarps * 256;
-  uint32_t *s_bx = s_ax + kWarps * n_dig * 256;
+  uint32_t *pb = smem + warp * 512;
+  uint32_t *pa = pb + 256;
 
+  uint32_t sum_b[kBatch][8];
+  uint32_t sum_a[kBatch][8];
 #pragma unroll
   for (int b = 0; b < kBatch; ++b) {
-    uint32_t *sb_ptr = s_sum_b + (warp * kBatch + b) * 256;
-    uint32_t *sa_ptr = s_sum_a + (warp * kBatch + b) * 256;
 #pragma unroll
     for (int v = 0; v < 8; ++v) {
       const int idx = out_first + v * 32 + lane;
@@ -833,8 +832,8 @@ __global__ void MultKeyFusedSumBatchSeededKernel(
                 sa, basic::MultMontgomery(__ldg(params.add_ax[b] + idx), pp, q, qi), q);
         }
       }
-      sb_ptr[v * 32 + lane] = sb;
-      sa_ptr[v * 32 + lane] = sa;
+      sum_b[b][v] = sb;
+      sum_a[b][v] = sa;
     }
   }
 
@@ -842,6 +841,18 @@ __global__ void MultKeyFusedSumBatchSeededKernel(
   for (int s = 0; s < params.num_steps; ++s) {
     const uint32_t factor = params.galois_factor[s];
     const uint32_t source_tile = hoist_fused::SourceTile(out_x, factor, log_degree);
+    // Precompute the 8 intra-tile gather indices once per step into 2 registers.
+    uint32_t sl_pack0 = 0u, sl_pack1 = 0u;
+#pragma unroll
+    for (int v = 0; v < 4; ++v) {
+      const uint32_t sl0 = hoist_fused::SourceWithinTile(
+          out_x + static_cast<uint32_t>(v * 32 + lane), factor, log_degree);
+      const uint32_t sl1 = hoist_fused::SourceWithinTile(
+          out_x + static_cast<uint32_t>((v + 4) * 32 + lane), factor, log_degree);
+      sl_pack0 |= (sl0 << (v * 8));
+      sl_pack1 |= (sl1 << (v * 8));
+    }
+
     const int src_i = (limb << log_degree) + static_cast<int>(source_tile) + lane;
     const int key_i = src_i + (aux ? params.key_extra[s] : 0);
     const uint32_t absolute = static_cast<uint32_t>(key_i + params.front_offset);
@@ -865,81 +876,61 @@ __global__ void MultKeyFusedSumBatchSeededKernel(
 
 #pragma unroll 1
     for (int d = 0; d < n_dig; ++d) {
-      uint32_t random[8];
-      seeded::Random8WithMuFast(random, params.seeds[s], counter,
+      uint32_t ka[8];
+      seeded::Random8WithMuFast(ka, params.seeds[s], counter,
                                 static_cast<uint32_t>(params.digits[d]), q, mu);
-      uint32_t *ax_dst = s_ax + (d * kWarps + warp) * 256;
-      uint32_t *bx_dst = s_bx + (d * kWarps + warp) * 256;
+      uint32_t kb[8];
       const uint32_t *kb_base = params.key_bx[s][d];
       const uint32_t *pk_slice = kb_base + pk_tile_word_off;
       const uint32_t *kb_ptr = kb_base + key_i;
 #pragma unroll
       for (int v = 0; v < 8; ++v) {
-        ax_dst[v * 32 + lane] = random[v];
-        bx_dst[v * 32 + lane] =
-            packed_bx
-                ? seeded::UnpackBxWarpSlice(pk_slice + v * pk_bw, pk_bw, pk_mask,
-                                            pk_w_idx, pk_w_next, pk_b_off, lane)
-                : __ldg(kb_ptr + v * 32);
+        kb[v] = packed_bx
+                    ? seeded::UnpackBxWarpSlice(pk_slice + v * pk_bw, pk_bw, pk_mask,
+                                                pk_w_idx, pk_w_next, pk_b_off, lane)
+                    : __ldg(kb_ptr + v * 32);
       }
-    }
-    __syncwarp();
 
 #pragma unroll
-    for (int b = 0; b < kBatch; ++b) {
-      uint32_t rb[8]{}, ra[8]{};
-#pragma unroll 1
-      for (int d = 0; d < n_dig; ++d) {
-        const uint32_t *ax_src = s_ax + (d * kWarps + warp) * 256;
-        const uint32_t *bx_src = s_bx + (d * kWarps + warp) * 256;
+      for (int b = 0; b < kBatch; ++b) {
         const bool orig = limb >= params.orig_start[b][d] && limb < params.orig_end[b][d];
         const uint32_t *m_ptr = orig ? params.orig_ptr[b][d] : params.modup[b][d];
         const int m_base = src_i + (!orig && aux ? params.modup_extra[b][d] : 0);
+        const bool add_orig_bx =
+            (d == 0) && !aux && (params.p_prod != nullptr) && (params.add_bx[b] != nullptr);
 #pragma unroll
         for (int v = 0; v < 8; ++v) {
           const uint32_t m = __ldg(m_ptr + m_base + v * 32);
-          const uint32_t kb = bx_src[v * 32 + lane];
-          const uint32_t ka = ax_src[v * 32 + lane];
-          rb[v] = basic::Add(rb[v], basic::MultMontgomery(m, kb, q, qi), q);
-          ra[v] = basic::Add(ra[v], basic::MultMontgomery(m, ka, q, qi), q);
+          uint32_t tb = basic::MultMontgomery(m, kb[v], q, qi);
+          if (add_orig_bx) {
+            tb = basic::Add(
+                tb, basic::MultMontgomery(__ldg(params.add_bx[b] + src_i + v * 32), pp, q, qi), q);
+          }
+          pb[v * 32 + lane] = tb;
+          pa[v * 32 + lane] = basic::MultMontgomery(m, ka[v], q, qi);
         }
-      }
-      if (!aux && params.p_prod != nullptr && params.add_bx[b] != nullptr) {
+        __syncwarp();
 #pragma unroll
-        for (int v = 0; v < 8; ++v)
-          rb[v] = basic::Add(
-              rb[v], basic::MultMontgomery(__ldg(params.add_bx[b] + src_i + v * 32), pp, q, qi), q);
+        for (int v = 0; v < 4; ++v) {
+          const uint32_t sl0 = (sl_pack0 >> (v * 8)) & 255u;
+          const uint32_t sl1 = (sl_pack1 >> (v * 8)) & 255u;
+          sum_b[b][v] = basic::Add(sum_b[b][v], pb[sl0], q);
+          sum_a[b][v] = basic::Add(sum_a[b][v], pa[sl0], q);
+          sum_b[b][v + 4] = basic::Add(sum_b[b][v + 4], pb[sl1], q);
+          sum_a[b][v + 4] = basic::Add(sum_a[b][v + 4], pa[sl1], q);
+        }
+        __syncwarp();
       }
-      uint32_t *pb = s_perm_b + warp * 256;
-      uint32_t *pa = s_perm_a + warp * 256;
-#pragma unroll
-      for (int v = 0; v < 8; ++v) {
-        pb[v * 32 + lane] = rb[v];
-        pa[v * 32 + lane] = ra[v];
-      }
-      __syncwarp();
-      uint32_t *sb_ptr = s_sum_b + (warp * kBatch + b) * 256;
-      uint32_t *sa_ptr = s_sum_a + (warp * kBatch + b) * 256;
-#pragma unroll
-      for (int v = 0; v < 8; ++v) {
-        const uint32_t sl = hoist_fused::SourceWithinTile(
-            out_x + static_cast<uint32_t>(v * 32 + lane), factor, log_degree);
-        sb_ptr[v * 32 + lane] = basic::Add(sb_ptr[v * 32 + lane], pb[sl], q);
-        sa_ptr[v * 32 + lane] = basic::Add(sa_ptr[v * 32 + lane], pa[sl], q);
-      }
-      __syncwarp();
     }
   }
 
 #pragma unroll
   for (int b = 0; b < kBatch; ++b) {
-    const uint32_t *sb_ptr = s_sum_b + (warp * kBatch + b) * 256;
-    const uint32_t *sa_ptr = s_sum_a + (warp * kBatch + b) * 256;
 #pragma unroll
     for (int v = 0; v < 8; ++v) {
       const int idx = out_first + v * 32 + lane;
-      params.dst_b[b][idx] = sb_ptr[v * 32 + lane];
-      params.dst_a[b][idx] = sa_ptr[v * 32 + lane];
+      params.dst_b[b][idx] = sum_b[b][v];
+      params.dst_a[b][idx] = sum_a[b][v];
     }
   }
 }
@@ -3411,12 +3402,12 @@ void ElementWiseHandler<word>::MultKeyFusedSumBatchSeeded(
                    static_cast<int>(modup_srcs.size()) == batch_total &&
                    static_cast<int>(orig_bxs.size()) == batch_total,
                "MultKeyFusedSumBatchSeeded: size mismatch");
-    AssertTrue(param_.degree_ % 512 == 0,
-               "MultKeyFusedSumBatchSeeded requires degree multiple of 512");
+    AssertTrue(param_.degree_ % 1024 == 0,
+               "MultKeyFusedSumBatchSeeded requires degree multiple of 1024");
 
     const int q_size = np.GetNumQ() * param_.degree_;
     const int total_count = np.GetNumTotal() * param_.degree_;
-    const int grid_dim = total_count / (64 * 8);
+    const int grid_dim = total_count / (128 * 8);
     const uint32_t *primes = param_.GetPrimesPtr(np);
     const int32_t *inv_primes = param_.GetInvPrimesPtr(np);
     const uint64_t *mu_primes = param_.GetMuPrimesPtr(np);
@@ -3473,12 +3464,9 @@ void ElementWiseHandler<word>::MultKeyFusedSumBatchSeeded(
           }
         }
       }
-      const size_t smem_bytes =
-          (2u * static_cast<size_t>(kBatch) + 2u +
-           2u * static_cast<size_t>(num_digits)) *
-          2u * 256u * sizeof(uint32_t);
+      const size_t smem_bytes = 4u * 512u * sizeof(uint32_t);
       kernel::MultKeyFusedSumBatchSeededKernel<kBatch, kAccum, kIdentity>
-          <<<grid_dim, 64, smem_bytes>>>(params, primes, inv_primes, mu_primes, nq);
+          <<<grid_dim, 128, smem_bytes>>>(params, primes, inv_primes, mu_primes, nq);
     };
 
     for (int step_base = 0; step_base < step_total;

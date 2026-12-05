@@ -1006,12 +1006,20 @@ void Context<word>::HoistRotateSumBatch(
   const bool fused_stored = use_original && all_stored;
   const bool fused_seeded =
       use_original && all_compact_seed && std::is_same_v<word, uint32_t> &&
-      (param_.degree_ % 512 == 0);
-  const size_t b_tile = std::min<size_t>(
-      8, ComputeKsL2TileBatch(cts.size(), np.GetNumQ(), num_aux,
-                              static_cast<int>(active_digits.size()),
-                              param_.degree_, sizeof(word),
-                              !(fused_stored || fused_seeded)));
+      (param_.degree_ % 1024 == 0);
+  size_t nonzero_steps = 0;
+  for (int distance : normalized)
+    if (distance != 0) ++nonzero_steps;
+  // When > 8 steps split across multiple step_base passes, keeping b_tile = 8
+  // reuses each 8-key step pass hot across kBatch=4 sub-launches.
+  const size_t b_tile =
+      ((fused_stored || fused_seeded) && nonzero_steps > 8)
+          ? std::min<size_t>(8, cts.size())
+          : std::min<size_t>(
+                8, ComputeKsL2TileBatch(cts.size(), np.GetNumQ(), num_aux,
+                                        static_cast<int>(active_digits.size()),
+                                        param_.degree_, sizeof(word),
+                                        !(fused_stored || fused_seeded)));
 
   for (size_t base = 0; base < cts.size(); base += b_tile) {
     const size_t chunk = std::min(b_tile, cts.size() - base);
