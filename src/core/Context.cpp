@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <cstring>
 #include <type_traits>
 
 #include "common/Assert.h"
@@ -64,7 +65,9 @@ auto BatchKeyViews(const EvaluationKey<word> &key, const std::vector<int> &digit
 }
 
 // Opt-in L2 batch-KS tiling budget (MiB) via CHEDDAR_W8_KS_L2_TILE_MB (0 = off;
-// e.g. 56 for SM_89 72 MiB L2). Keeps ModUp+accum working set L2-resident.
+// e.g. 56 or 60 for SM_89 72 MiB L2). Keeps ModUp/accum working sets L2-resident
+// while aligning tiles to power-of-two kBatch widths (2, 4, 8) to avoid
+// redundant EVK reads and ChaCha PRNG passes.
 size_t KsL2TileBudgetBytes() {
   static const size_t bytes = []() -> size_t {
     const char *env = std::getenv("CHEDDAR_W8_KS_L2_TILE_MB");
@@ -75,17 +78,41 @@ size_t KsL2TileBudgetBytes() {
   return bytes;
 }
 
+bool HoistL2JointMode() {
+  static const bool joint = []() -> bool {
+    const char *env = std::getenv("CHEDDAR_W8_HOIST_L2_MODE");
+    return env != nullptr && std::strcmp(env, "joint") == 0;
+  }();
+  return joint;
+}
+
+size_t FloorPow2Tile(size_t raw) {
+  if (raw <= 2) return 2;
+  size_t p = 2;
+  while ((p << 1) <= raw && (p << 1) <= 16) p <<= 1;
+  return p;
+}
+
+// Stage-aware L2 tile sizing:
+// - joint_modup_accum == false: ModUp -> MultKey -> ModDown handoffs are
+//   sequential (S=1 or fused-sum kernel), so peak single-stage L2 footprint per
+//   CT is max(active_digits, 2) * (num_q + num_aux) * degree * word_bytes.
+// - joint_modup_accum == true: ModUp is reused across multiple separate kernels
+//   while accum is live, so joint footprint is (active_digits + 2) * poly_bytes.
 size_t ComputeKsL2TileBatch(size_t total_B, int num_q, int num_aux,
-                            int active_digits, int degree, size_t word_bytes) {
+                            int active_digits, int degree, size_t word_bytes,
+                            bool joint_modup_accum = false) {
   const size_t budget = KsL2TileBudgetBytes();
   if (budget == 0 || total_B <= 2 || active_digits <= 0) return total_B;
-  const size_t per_ct = static_cast<size_t>(active_digits + 2) *
-                        static_cast<size_t>(num_q + num_aux) *
-                        static_cast<size_t>(degree) * word_bytes;
+  const size_t poly_bytes = static_cast<size_t>(num_q + num_aux) *
+                            static_cast<size_t>(degree) * word_bytes;
+  const size_t factor =
+      joint_modup_accum
+          ? static_cast<size_t>(active_digits + 2)
+          : static_cast<size_t>(active_digits > 2 ? active_digits : 2);
+  const size_t per_ct = factor * poly_bytes;
   if (per_ct == 0) return total_B;
-  size_t tile = budget / per_ct;
-  if (tile < 2) tile = 2;
-  if (tile > 2 && (tile & 1)) --tile;
+  const size_t tile = FloorPow2Tile(budget / per_ct);
   return tile < total_B ? tile : total_B;
 }
 
@@ -976,9 +1003,18 @@ void Context<word>::HoistRotateSumBatch(
   const DvConstView<word> p_prod = GetPProd(p_prod_np);
   const NPInfo np_accum(np.num_main_, np.num_ter_, num_aux);
   const bool seed_identity = identity_count != 0;
+  const bool fused_stored = use_original && all_stored;
+  const bool fused_seeded =
+      use_original && all_compact_seed && std::is_same_v<word, uint32_t> &&
+      (param_.degree_ % 512 == 0);
+  const size_t b_tile = std::min<size_t>(
+      8, ComputeKsL2TileBatch(cts.size(), np.GetNumQ(), num_aux,
+                              static_cast<int>(active_digits.size()),
+                              param_.degree_, sizeof(word),
+                              !(fused_stored || fused_seeded)));
 
-  for (size_t base = 0; base < cts.size(); base += 8) {
-    const size_t chunk = std::min<size_t>(8, cts.size() - base);
+  for (size_t base = 0; base < cts.size(); base += b_tile) {
+    const size_t chunk = std::min(b_tile, cts.size() - base);
     std::vector<std::vector<Dv>> mod_up_results(chunk);
     std::vector<std::vector<DvView<word>>> mod_up_views(chunk);
     std::vector<DvConstView<word>> src_views;
@@ -1035,10 +1071,6 @@ void Context<word>::HoistRotateSumBatch(
         identity_axs[b] = cts[base + b]->AxConstView().data();
     }
 
-    const bool fused_stored = use_original && all_stored;
-    const bool fused_seeded =
-        use_original && all_compact_seed && std::is_same_v<word, uint32_t> &&
-        (param_.degree_ % 512 == 0);
     if (fused_stored) {
       std::vector<std::vector<std::vector<DvConstView<word>>>> key_steps;
       std::vector<std::vector<int>> original_digits;
@@ -1745,6 +1777,23 @@ void Context<word>::HoistedRotBatch(
     return;
   }
 
+  {
+    const size_t b_tile = ComputeKsL2TileBatch(
+        B, num_q, num_aux, static_cast<int>(active_digits.size()),
+        param_.degree_, sizeof(word), S >= 2 && HoistL2JointMode());
+    if (b_tile >= 2 && b_tile < B) {
+      for (size_t off = 0; off < B; off += b_tile) {
+        const size_t n = std::min(b_tile, B - off);
+        std::vector<std::vector<Ct *>> sub_res(res.begin() + off,
+                                               res.begin() + off + n);
+        std::vector<const Ct *> sub_cts(cts.begin() + off,
+                                        cts.begin() + off + n);
+        HoistedRotBatch(sub_res, sub_cts, rot_keys, rot_dists);
+      }
+      return;
+    }
+  }
+
   const auto &mod_switcher = mod_switch_handlers_.at(level);
   const DvConstView<word> p_prod = GetPProd(a_np);
   const NPInfo np_accum(a_np.num_main_, a_np.num_ter_, num_aux);
@@ -1793,9 +1842,11 @@ void Context<word>::HoistedRotBatch(
       : (250ULL << 20);
   const size_t poly_limit = std::min<size_t>(32, accum_cap_bytes / poly_bytes);
   // The 24g profile uses a 1536 or 2048 MiB async pool. Avoid growing
-  // the per-level ModDown workspace across multiple steps in that pool.
+  // the per-level ModDown workspace across multiple steps unless L2 tiling
+  // already caps the working set within l2_budget.
   const char *pool_mb = std::getenv("CHEDDAR_ASYNC_POOL_MB");
-  const size_t max_steps = pool_mb && std::atol(pool_mb) <= 2048 ? 1 : 4;
+  const size_t max_steps =
+      (l2_budget == 0 && pool_mb && std::atol(pool_mb) <= 2048) ? 1 : 4;
   const size_t chunk = std::max<size_t>(1, std::min({S, max_steps, poly_limit / (2 * B)}));
   std::vector<Ct> accum(chunk * B);
   std::vector<std::vector<std::vector<DvView<word>>>> accum_views(chunk);
@@ -1956,6 +2007,31 @@ void Context<word>::HMultRescaleBatch(
         rhs[i]->HasRx()) {
       for (size_t j = 0; j < res.size(); ++j)
         HMult(*res[j], *lhs[j], *rhs[j], mult_key, true);
+      return;
+    }
+  }
+  {
+    const NPInfo h_np = lhs[0]->GetNP();
+    const int num_q = h_np.GetNumQ();
+    int lvl = param_.NPToLevel(h_np);
+    const int num_aux = mult_key.GetNP().num_aux_;
+    AdjustLevelForMultKey(lvl, num_q, num_aux);
+    const int po = (lvl == -1) ? 0 : (param_.GetMaxNumTer() - h_np.num_ter_);
+    const int padded = num_q + po;
+    const int beta = DivCeil(padded, num_aux);
+    int active = 0;
+    for (int i = 0; i < beta; ++i)
+      if (Min((i + 1) * num_aux, padded) > po) ++active;
+    const size_t tile = ComputeKsL2TileBatch(res.size(), num_q, num_aux, active,
+                                             param_.degree_, sizeof(word));
+    if (tile >= 2 && tile < res.size()) {
+      for (size_t off = 0; off < res.size(); off += tile) {
+        const size_t n = std::min(tile, res.size() - off);
+        std::vector<Ct *> sub_res(res.begin() + off, res.begin() + off + n);
+        std::vector<const Ct *> sub_lhs(lhs.begin() + off, lhs.begin() + off + n);
+        std::vector<const Ct *> sub_rhs(rhs.begin() + off, rhs.begin() + off + n);
+        HMultRescaleBatch(sub_res, sub_lhs, sub_rhs, mult_key);
+      }
       return;
     }
   }
