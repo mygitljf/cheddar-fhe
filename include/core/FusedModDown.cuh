@@ -91,14 +91,83 @@ NTTPhase1Stages(make_signed_t<word> *local, make_signed_t<word> *temp,
   }
 }
 
+template <int log_degree, int kStageMerging, int kLogWarpBatching>
+__device__ __forceinline__ void
+NTTPhase1StagesShoup(uint32_t *local, uint32_t *temp, uint32_t *dst_limb,
+                     const uint2 *w, uint32_t prime) {
+  constexpr int kNumStages =
+      NTTLaunchConfig<log_degree, NTTType::NTT, Phase::Phase1>::RadixStages();
+  constexpr int kPerThreadElems = 1 << kStageMerging;
+  constexpr int kTailStages = (kNumStages - 1) % kStageMerging + 1;
+  constexpr bool kUseSwiz = log_degree == 16 && kNumStages == 7 &&
+                            kStageMerging == 4 && kLogWarpBatching == 4;
+  const int stage_group_idx = threadIdx.x >> kLogWarpBatching;
+  const int batch_idx = threadIdx.x & ((1 << kLogWarpBatching) - 1);
+  int final_tw_idx = (1 << (kNumStages - kStageMerging)) + stage_group_idx;
+  int tw_idx = final_tw_idx >> (kNumStages - kStageMerging);
+  int sm_log_stride = kNumStages - kStageMerging + kLogWarpBatching;
+
+  MultiRadixNTTFirstShoup<kPerThreadElems, kTailStages>(local, tw_idx, w,
+                                                        prime);
+#pragma unroll
+  for (int j = 0; j < kPerThreadElems; j++) {
+    if constexpr (kUseSwiz)
+      temp[SwizNTT7(threadIdx.x + (j << sm_log_stride))] = local[j];
+    else
+      temp[threadIdx.x + (j << sm_log_stride)] = local[j];
+  }
+  __syncthreads();
+  sm_log_stride -= kTailStages;
+
+  constexpr int num_main_iters = (kNumStages - kTailStages) / kStageMerging;
+#pragma unroll
+  for (int i = num_main_iters - 1; i >= 0; i--) {
+    int sm_idx =
+        ((threadIdx.x >> sm_log_stride) << (sm_log_stride + kStageMerging)) +
+        (threadIdx.x & ((1 << sm_log_stride) - 1));
+#pragma unroll
+    for (int j = 0; j < kPerThreadElems; j++) {
+      if constexpr (kUseSwiz)
+        local[j] = temp[SwizNTT7(sm_idx + (j << sm_log_stride))];
+      else
+        local[j] = temp[sm_idx + (j << sm_log_stride)];
+    }
+
+    int stage_tw_idx = final_tw_idx >> (kStageMerging * i);
+    MultiRadixNTTShoup<kPerThreadElems, kStageMerging>(local, stage_tw_idx, w,
+                                                       prime);
+    if (i == 0)
+      break;
+#pragma unroll
+    for (int j = 0; j < kPerThreadElems; j++) {
+      if constexpr (kUseSwiz)
+        temp[SwizNTT7(sm_idx + (j << sm_log_stride))] = local[j];
+      else
+        temp[sm_idx + (j << sm_log_stride)] = local[j];
+    }
+    __syncthreads();
+    sm_log_stride -= kStageMerging;
+  }
+
+  int dst_idx =
+      batch_idx +
+      (stage_group_idx << ((log_degree - kNumStages) + kStageMerging)) +
+      (blockIdx.x << kLogWarpBatching);
+
+#pragma unroll
+  for (int i = 0; i < kPerThreadElems; i++) {
+    dst_limb[dst_idx + (i << (log_degree - kNumStages))] = local[i];
+  }
+}
+
 // Dedicated Rescale (sources == 1) fused bconv + NTT Phase 1 kernel:
 // zero SMEM weight staging, zero int64 accumulator, single 8 KiB SMEM tile
 // per block -> 12 blocks/SM (100% occupancy on SM89/SM120).
-template <int merge = 4, int batching = 4>
+template <bool kShoup = false, int merge = 4, int batching = 4>
 __global__ __maxnreg__(48) void FusedRescaleNTTPhase1Pair(
     const __grid_constant__ BatchPtrList<int32_t> batch, const uint32_t *primes,
-    const int32_t *inverses, const uint32_t *twiddle, const int32_t *bconv,
-    int dst_len) {
+    const int32_t *inverses, const uint32_t *twiddle,
+    const uint2 *twiddle_shoup, const int32_t *bconv, int dst_len) {
   constexpr int log_degree = 16;
   constexpr int stages = 7;
   constexpr int elems = 1 << merge;
@@ -122,45 +191,66 @@ __global__ __maxnreg__(48) void FusedRescaleNTTPhase1Pair(
                        blockIdx.x * columns + ((4 * v) % columns);
     const int4 values4 = *reinterpret_cast<const int4 *>(src + offset);
     alignas(16) int32_t out4[4];
-    out4[0] = basic::ReduceMontgomery<uint32_t>(
-        basic::detail::__mult_wide<int32_t>(values4.x, w), q, inv_q);
-    out4[1] = basic::ReduceMontgomery<uint32_t>(
-        basic::detail::__mult_wide<int32_t>(values4.y, w), q, inv_q);
-    out4[2] = basic::ReduceMontgomery<uint32_t>(
-        basic::detail::__mult_wide<int32_t>(values4.z, w), q, inv_q);
-    out4[3] = basic::ReduceMontgomery<uint32_t>(
-        basic::detail::__mult_wide<int32_t>(values4.w, w), q, inv_q);
+    out4[0] = static_cast<int32_t>(basic::ReduceMontgomery<uint32_t>(
+        basic::detail::__mult_wide<int32_t>(values4.x, w), q, inv_q));
+    out4[1] = static_cast<int32_t>(basic::ReduceMontgomery<uint32_t>(
+        basic::detail::__mult_wide<int32_t>(values4.y, w), q, inv_q));
+    out4[2] = static_cast<int32_t>(basic::ReduceMontgomery<uint32_t>(
+        basic::detail::__mult_wide<int32_t>(values4.z, w), q, inv_q));
+    out4[3] = static_cast<int32_t>(basic::ReduceMontgomery<uint32_t>(
+        basic::detail::__mult_wide<int32_t>(values4.w, w), q, inv_q));
     basic::VectorizedMove<int32_t, 4>(workspace + 4 * v, out4);
   }
   __syncthreads();
 
-  int32_t local[elems];
-#pragma unroll
-  for (int i = 0; i < elems; ++i) {
-    local[i] = workspace[tx + i * threads];
-  }
-  __syncthreads();
   const int offset = y << log_degree;
-  NTTPhase1Stages<uint32_t, log_degree, merge, batching>(
-      local, workspace, batch.dst[blockIdx.z] + offset, twiddle + offset, q,
-      inv_q);
+  constexpr int kShoupStride = degree >> 3;
+  if constexpr (kShoup) {
+    uint32_t *uwork = reinterpret_cast<uint32_t *>(workspace);
+    uint32_t local[elems];
+#pragma unroll
+    for (int i = 0; i < elems; ++i) {
+      local[i] = uwork[tx + i * threads];
+    }
+    __syncthreads();
+    NTTPhase1StagesShoup<log_degree, merge, batching>(
+        local, uwork,
+        reinterpret_cast<uint32_t *>(batch.dst[blockIdx.z]) + offset,
+        twiddle_shoup + y * kShoupStride, q);
+  } else {
+    int32_t local[elems];
+#pragma unroll
+    for (int i = 0; i < elems; ++i) {
+      local[i] = workspace[tx + i * threads];
+    }
+    __syncthreads();
+    NTTPhase1Stages<uint32_t, log_degree, merge, batching>(
+        local, workspace, batch.dst[blockIdx.z] + offset, twiddle + offset, q,
+        inv_q);
+  }
+}
+
+__device__ __forceinline__ void ModDownClampAccHi32(int64_t &acc, uint32_t q,
+                                                    int32_t hq) {
+  uint32_t lo_u;
+  int32_t hi_s;
+  asm("mov.b64 {%0, %1}, %2;" : "=r"(lo_u), "=r"(hi_s) : "l"(acc));
+  if (hi_s < -hq) hi_s += static_cast<int32_t>(q);
+  else if (hi_s > hq) hi_s -= static_cast<int32_t>(q);
+  asm("mov.b64 %0, {%1, %2};" : "=l"(acc) : "r"(lo_u), "r"(hi_s));
 }
 
 // Tile adjacent output limbs with 100% coalesced int4 loads and wide s32
-// products (matching FusedModUp.cuh). Uses dynamic SMEM for both the NTT
-// phase-1 tile workspace and bconv weights so all source counts share a single
-// zero-spill specialization per Tile. kFixedSources > 0 eliminates runtime
-// loop bounds and branchy normalization checks (e.g. P=12 for short_d4).
-template <int Tile, bool kNeedNorm, int kFixedSources = 0, int merge = 4,
-          int batching = 4>
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
-__global__ __maxnreg__(Tile <= 2 ? 80 : 96) void FusedModSwitchNTTPhase1Pair(
-#else
-__global__ __maxnreg__(Tile <= 2 ? 64 : (Tile == 3 ? 80 : 96)) void FusedModSwitchNTTPhase1Pair(
-#endif
+// products. Uses pure Tile * 8 KiB SMEM (bconv weights read via warp-uniform
+// __ldg, eliminating SM_120 occupancy cliffs). Specializes kFixedSources for
+// short_d4 hot counts (2, 12, 14, 17).
+template <int Tile, bool kNeedNorm, int kFixedSources = 0, bool kShoup = false,
+          int merge = 4, int batching = 4>
+__global__ __maxnreg__(Tile <= 2 ? 80 : (Tile == 3 ? 96 : 128)) void FusedModSwitchNTTPhase1Pair(
     const __grid_constant__ BatchPtrList<int32_t> batch, const uint32_t *primes,
-    const int32_t *inverses, const uint32_t *twiddle, const int32_t *bconv,
-    int sources_arg, int dst_len) {
+    const int32_t *inverses, const uint32_t *twiddle,
+    const uint2 *twiddle_shoup, const int32_t *bconv, int sources_arg,
+    int dst_len) {
   constexpr int log_degree = 16;
   constexpr int stages = 7;
   constexpr int elems = 1 << merge;
@@ -168,30 +258,40 @@ __global__ __maxnreg__(Tile <= 2 ? 64 : (Tile == 3 ? 80 : 96)) void FusedModSwit
   constexpr int columns = 1 << batching;
   constexpr int tile_words = threads * elems;
   constexpr int degree = 1 << log_degree;
+  constexpr int kShoupStride = degree >> 3;
   const int sources = (kFixedSources > 0) ? kFixedSources : sources_arg;
 
   extern __shared__ __align__(16) int32_t workspace[];
-  int32_t *weights = workspace + Tile * tile_words;
   const int y = blockIdx.y * Tile;
   const int tx = threadIdx.x;
   const int active = min(Tile, dst_len - y);
   if (active <= 0) return;
 
+  const int32_t *bconv_base = bconv + y * sources;
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 1200
+  int32_t *weights = workspace + Tile * tile_words;
   for (int idx = tx; idx < Tile * sources; idx += threads) {
     const int t_idx = idx / sources;
     const int j_idx = idx - t_idx * sources;
     const int clamped_t = min(t_idx, active - 1);
-    weights[idx] = bconv[(y + clamped_t) * sources + j_idx];
+    weights[idx] = bconv_base[clamped_t * sources + j_idx];
   }
   __syncthreads();
-
+#endif
   uint32_t q[Tile];
   int32_t inv_q[Tile];
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+  const int32_t *bw[Tile];
+#endif
 #pragma unroll
   for (int t = 0; t < Tile; ++t) {
-    const int limb = y + min(t, active - 1);
+    const int ct = min(t, active - 1);
+    const int limb = y + ct;
     q[t] = basic::StreamingLoadConst(primes + limb);
     inv_q[t] = basic::StreamingLoadConst(inverses + limb);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    bw[t] = bconv_base + ct * sources;
+#endif
   }
 
   const int32_t *src = batch.src[blockIdx.z];
@@ -202,7 +302,11 @@ __global__ __maxnreg__(Tile <= 2 ? 64 : (Tile == 3 ? 80 : 96)) void FusedModSwit
     int64_t acc[Tile][4]{};
     int4 values4 = *reinterpret_cast<const int4 *>(src + offset);
     if constexpr (kFixedSources > 0) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 1200
 #pragma unroll
+#else
+#pragma unroll 4
+#endif
       for (int j = 0; j < kFixedSources; ++j) {
         int4 next_values4 = values4;
         if (j + 1 < kFixedSources) {
@@ -211,18 +315,20 @@ __global__ __maxnreg__(Tile <= 2 ? 64 : (Tile == 3 ? 80 : 96)) void FusedModSwit
         }
 #pragma unroll
         for (int t = 0; t < Tile; ++t) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 1200
           const int32_t w = weights[t * kFixedSources + j];
+#else
+          const int32_t w = basic::StreamingLoadConst(bw[t] + j);
+#endif
           acc[t][0] += basic::detail::__mult_wide<int32_t>(values4.x, w);
           acc[t][1] += basic::detail::__mult_wide<int32_t>(values4.y, w);
           acc[t][2] += basic::detail::__mult_wide<int32_t>(values4.z, w);
           acc[t][3] += basic::detail::__mult_wide<int32_t>(values4.w, w);
-          if (kNeedNorm && j >= 7 && (j & 3) == 3) {
-            const int64_t bound = static_cast<int64_t>(q[t]) << 32;
-            const int64_t half_b = bound >> 1;
+          if (kNeedNorm && j >= 7 && (j & 3) == 3 && j + 1 < kFixedSources) {
+            const int32_t hq = static_cast<int32_t>(q[t] >> 1);
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
-              if (acc[t][i] < 0) acc[t][i] += bound;
-              if (acc[t][i] >= half_b) acc[t][i] -= bound;
+              ModDownClampAccHi32(acc[t][i], q[t], hq);
             }
           }
         }
@@ -238,19 +344,21 @@ __global__ __maxnreg__(Tile <= 2 ? 64 : (Tile == 3 ? 80 : 96)) void FusedModSwit
         }
 #pragma unroll
         for (int t = 0; t < Tile; ++t) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 1200
           const int32_t w = weights[t * sources + j];
+#else
+          const int32_t w = basic::StreamingLoadConst(bw[t] + j);
+#endif
           acc[t][0] += basic::detail::__mult_wide<int32_t>(values4.x, w);
           acc[t][1] += basic::detail::__mult_wide<int32_t>(values4.y, w);
           acc[t][2] += basic::detail::__mult_wide<int32_t>(values4.z, w);
           acc[t][3] += basic::detail::__mult_wide<int32_t>(values4.w, w);
           if constexpr (kNeedNorm) {
-            if (j >= 7 && (j & 3) == 3) {
-              const int64_t bound = static_cast<int64_t>(q[t]) << 32;
-              const int64_t half_b = bound >> 1;
+            if (j >= 7 && (j & 3) == 3 && j + 1 < sources) {
+              const int32_t hq = static_cast<int32_t>(q[t] >> 1);
 #pragma unroll
               for (int i = 0; i < 4; ++i) {
-                if (acc[t][i] < 0) acc[t][i] += bound;
-                if (acc[t][i] >= half_b) acc[t][i] -= bound;
+                ModDownClampAccHi32(acc[t][i], q[t], hq);
               }
             }
           }
@@ -261,17 +369,10 @@ __global__ __maxnreg__(Tile <= 2 ? 64 : (Tile == 3 ? 80 : 96)) void FusedModSwit
 #pragma unroll
     for (int t = 0; t < Tile; ++t) {
       alignas(16) int32_t out4[4];
-      const int64_t bound = static_cast<int64_t>(q[t]) << 32;
-      const int64_t half_b = bound >> 1;
 #pragma unroll
       for (int i = 0; i < 4; ++i) {
-        if constexpr (kNeedNorm && (kFixedSources == 0 || (kFixedSources & 3) != 0)) {
-          if ((sources & 3) != 0) {
-            if (acc[t][i] < 0) acc[t][i] += bound;
-            if (acc[t][i] >= half_b) acc[t][i] -= bound;
-          }
-        }
-        out4[i] = basic::ReduceMontgomery<uint32_t>(acc[t][i], q[t], inv_q[t]);
+        out4[i] = static_cast<int32_t>(
+            basic::ReduceMontgomeryS64Wide(acc[t][i], q[t], inv_q[t]));
       }
       basic::VectorizedMove<int32_t, 4>(workspace + t * tile_words + 4 * v, out4);
     }
@@ -281,16 +382,30 @@ __global__ __maxnreg__(Tile <= 2 ? 64 : (Tile == 3 ? 80 : 96)) void FusedModSwit
 #pragma unroll
   for (int t = 0; t < Tile; ++t) {
     if (t >= active) break;
-    int32_t local[elems];
-#pragma unroll
-    for (int i = 0; i < elems; ++i) {
-      local[i] = workspace[t * tile_words + tx + i * threads];
-    }
-    __syncthreads();
     const int offset = (y + t) << log_degree;
-    NTTPhase1Stages<uint32_t, log_degree, merge, batching>(
-        local, workspace, batch.dst[blockIdx.z] + offset, twiddle + offset,
-        q[t], inv_q[t]);
+    if constexpr (kShoup) {
+      uint32_t *uwork = reinterpret_cast<uint32_t *>(workspace);
+      uint32_t local[elems];
+#pragma unroll
+      for (int i = 0; i < elems; ++i) {
+        local[i] = uwork[t * tile_words + tx + i * threads];
+      }
+      __syncthreads();
+      NTTPhase1StagesShoup<log_degree, merge, batching>(
+          local, uwork,
+          reinterpret_cast<uint32_t *>(batch.dst[blockIdx.z]) + offset,
+          twiddle_shoup + (y + t) * kShoupStride, q[t]);
+    } else {
+      int32_t local[elems];
+#pragma unroll
+      for (int i = 0; i < elems; ++i) {
+        local[i] = workspace[t * tile_words + tx + i * threads];
+      }
+      __syncthreads();
+      NTTPhase1Stages<uint32_t, log_degree, merge, batching>(
+          local, workspace, batch.dst[blockIdx.z] + offset, twiddle + offset,
+          q[t], inv_q[t]);
+    }
   }
 }
 } // namespace kernel
@@ -298,49 +413,170 @@ __global__ __maxnreg__(Tile <= 2 ? 64 : (Tile == 3 ? 80 : 96)) void FusedModSwit
 inline int FusedModDownTilePref() {
   static const int pref = []() -> int {
     const char *v = std::getenv("CHEDDAR_FUSED_MODDOWN_TILE");
-    if (!v || v[0] == '\0') return 3;
+    if (!v || v[0] == '\0') return 4;
     const int t = std::atoi(v);
     if (t == 2 || t == 3 || t == 4) return t;
-    return 3;
+    return 4;
   }();
   return pref;
 }
 
+inline bool IsSm120OrNewer() {
+  static const bool sm120 = []() -> bool {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+      (void)cudaGetLastError();
+      return false;
+    }
+    int major = 0;
+    if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) !=
+        cudaSuccess) {
+      (void)cudaGetLastError();
+      return false;
+    }
+    return major >= 12;
+  }();
+  return sm120;
+}
+
+inline bool UseModSwitchMaxSmemCarveout() {
+  static const bool enabled = []() -> bool {
+    if (IsSm120OrNewer()) return true;
+    const char *env = std::getenv("CHEDDAR_SM89_MODSWITCH_CARVEOUT");
+    if (env != nullptr && env[0] != '\0') return std::atoi(env) != 0;
+    return false;
+  }();
+  return enabled;
+}
+
+inline void ConfigureFusedModDownCarveout() {
+  if (!UseModSwitchMaxSmemCarveout()) return;
+  auto set_max_smem = [](const void *fn) {
+    (void)cudaFuncSetAttribute(
+        fn, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+  };
+  auto reg_shoup = [&](auto shoup_tag) {
+    constexpr bool kS = decltype(shoup_tag)::value;
+    set_max_smem(reinterpret_cast<const void *>(
+        &kernel::FusedModSwitchNTTPhase1Pair<3, true, 12, kS>));
+    set_max_smem(reinterpret_cast<const void *>(
+        &kernel::FusedModSwitchNTTPhase1Pair<4, true, 12, kS>));
+    set_max_smem(reinterpret_cast<const void *>(
+        &kernel::FusedModSwitchNTTPhase1Pair<3, true, 14, kS>));
+    set_max_smem(reinterpret_cast<const void *>(
+        &kernel::FusedModSwitchNTTPhase1Pair<4, true, 14, kS>));
+    set_max_smem(reinterpret_cast<const void *>(
+        &kernel::FusedModSwitchNTTPhase1Pair<3, true, 17, kS>));
+    set_max_smem(reinterpret_cast<const void *>(
+        &kernel::FusedModSwitchNTTPhase1Pair<4, true, 17, kS>));
+    set_max_smem(reinterpret_cast<const void *>(
+        &kernel::FusedModSwitchNTTPhase1Pair<3, true, 0, kS>));
+    set_max_smem(reinterpret_cast<const void *>(
+        &kernel::FusedModSwitchNTTPhase1Pair<4, true, 0, kS>));
+    set_max_smem(reinterpret_cast<const void *>(
+        &kernel::FusedModSwitchNTTPhase1Pair<3, false, 2, kS>));
+    set_max_smem(reinterpret_cast<const void *>(
+        &kernel::FusedModSwitchNTTPhase1Pair<4, false, 2, kS>));
+    set_max_smem(reinterpret_cast<const void *>(
+        &kernel::FusedModSwitchNTTPhase1Pair<3, false, 5, kS>));
+    set_max_smem(reinterpret_cast<const void *>(
+        &kernel::FusedModSwitchNTTPhase1Pair<4, false, 5, kS>));
+  };
+  reg_shoup(std::false_type{});
+  reg_shoup(std::true_type{});
+  (void)cudaGetLastError();
+}
+
 inline void LaunchFusedModDown(const BatchPtrList<int32_t> &batch,
                                const uint32_t *primes, const int32_t *inverses,
-                               const uint32_t *twiddle, const int32_t *bconv,
+                               const uint32_t *twiddle,
+                               const uint2 *twiddle_shoup, const int32_t *bconv,
                                int sources, int limbs, int count,
                                cudaStream_t stream) {
+  const bool use_shoup = (twiddle_shoup != nullptr);
   if (sources == 1) {
-    kernel::FusedRescaleNTTPhase1Pair<>
-        <<<dim3(32, limbs, count), 128, 8192, stream>>>(
-            batch, primes, inverses, twiddle, bconv, limbs);
+    if (use_shoup) {
+      kernel::FusedRescaleNTTPhase1Pair<true>
+          <<<dim3(32, limbs, count), 128, 8192, stream>>>(
+              batch, primes, inverses, twiddle, twiddle_shoup, bconv, limbs);
+    } else {
+      kernel::FusedRescaleNTTPhase1Pair<false>
+          <<<dim3(32, limbs, count), 128, 8192, stream>>>(
+              batch, primes, inverses, twiddle, twiddle_shoup, bconv, limbs);
+    }
     return;
   }
   const int tile_pref = FusedModDownTilePref();
+  const bool is_sm120 = IsSm120OrNewer();
   auto launch = [&](auto tile_tag, auto norm_tag, auto fixed_src_tag) {
     constexpr int kTile = decltype(tile_tag)::value;
     constexpr bool kNorm = decltype(norm_tag)::value;
     constexpr int kFixed = decltype(fixed_src_tag)::value;
     const int smem_bytes =
-        kTile * (8192 + sources * static_cast<int>(sizeof(int32_t)));
-    kernel::FusedModSwitchNTTPhase1Pair<kTile, kNorm, kFixed>
-        <<<dim3(32, (limbs + kTile - 1) / kTile, count), 128, smem_bytes,
-           stream>>>(batch, primes, inverses, twiddle, bconv, sources, limbs);
+        is_sm120
+            ? (kTile * 8192)
+            : (kTile * (8192 + sources * static_cast<int>(sizeof(int32_t))));
+    if (use_shoup) {
+      kernel::FusedModSwitchNTTPhase1Pair<kTile, kNorm, kFixed, true>
+          <<<dim3(32, (limbs + kTile - 1) / kTile, count), 128, smem_bytes,
+             stream>>>(batch, primes, inverses, twiddle, twiddle_shoup, bconv,
+                       sources, limbs);
+    } else {
+      kernel::FusedModSwitchNTTPhase1Pair<kTile, kNorm, kFixed, false>
+          <<<dim3(32, (limbs + kTile - 1) / kTile, count), 128, smem_bytes,
+             stream>>>(batch, primes, inverses, twiddle, twiddle_shoup, bconv,
+                       sources, limbs);
+    }
+  };
+  auto launch_fixed_norm = [&](auto fixed_tag) {
+    if (tile_pref == 4 && limbs >= 4) {
+      launch(std::integral_constant<int, 4>{}, std::true_type{}, fixed_tag);
+    } else if (tile_pref >= 3 && limbs >= 3) {
+      launch(std::integral_constant<int, 3>{}, std::true_type{}, fixed_tag);
+    } else if (limbs >= 2) {
+      launch(std::integral_constant<int, 2>{}, std::true_type{}, fixed_tag);
+    } else {
+      launch(std::integral_constant<int, 1>{}, std::true_type{}, fixed_tag);
+    }
   };
   if (sources == 12) {
-    if (tile_pref == 4 && limbs >= 4) {
-      launch(std::integral_constant<int, 4>{}, std::true_type{},
-             std::integral_constant<int, 12>{});
-    } else if (tile_pref >= 3 && limbs >= 3) {
-      launch(std::integral_constant<int, 3>{}, std::true_type{},
-             std::integral_constant<int, 12>{});
+    launch_fixed_norm(std::integral_constant<int, 12>{});
+    return;
+  }
+  if (sources == 14) {
+    launch_fixed_norm(std::integral_constant<int, 14>{});
+    return;
+  }
+  if (sources == 17) {
+    launch_fixed_norm(std::integral_constant<int, 17>{});
+    return;
+  }
+  if (sources == 2) {
+    if (limbs >= 4) {
+      launch(std::integral_constant<int, 4>{}, std::false_type{},
+             std::integral_constant<int, 2>{});
+    } else if (limbs >= 3) {
+      launch(std::integral_constant<int, 3>{}, std::false_type{},
+             std::integral_constant<int, 2>{});
     } else if (limbs >= 2) {
-      launch(std::integral_constant<int, 2>{}, std::true_type{},
-             std::integral_constant<int, 12>{});
+      launch(std::integral_constant<int, 2>{}, std::false_type{},
+             std::integral_constant<int, 2>{});
     } else {
-      launch(std::integral_constant<int, 1>{}, std::true_type{},
-             std::integral_constant<int, 12>{});
+      launch(std::integral_constant<int, 1>{}, std::false_type{},
+             std::integral_constant<int, 2>{});
+    }
+    return;
+  }
+  if (sources == 5) {
+    if (limbs >= 3) {
+      launch(std::integral_constant<int, 3>{}, std::false_type{},
+             std::integral_constant<int, 5>{});
+    } else if (limbs >= 2) {
+      launch(std::integral_constant<int, 2>{}, std::false_type{},
+             std::integral_constant<int, 5>{});
+    } else {
+      launch(std::integral_constant<int, 1>{}, std::false_type{},
+             std::integral_constant<int, 5>{});
     }
     return;
   }

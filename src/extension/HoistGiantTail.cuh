@@ -203,7 +203,7 @@ __global__ void GiantHotPermuteAddKernel(
 // destination tile, so reordering through per-warp shared memory yields 100%
 // coalesced global RMW and stores.
 template <bool accumulate, bool use_original_slices, bool kPackedBx = false>
-__global__ __maxnreg__(84) void GiantSeededPermuteAddKernel(
+__global__ void GiantSeededPermuteAddKernel(
     uint32_t *dst_b, uint32_t *dst_a, const uint32_t *primes,
     const int32_t *inv_primes, const uint64_t *mu_primes, int num_q,
     const int count, const __grid_constant__ GiantTailPack pack) {
@@ -238,10 +238,18 @@ __global__ __maxnreg__(84) void GiantSeededPermuteAddKernel(
     pk_b_off = bit_pos & 31u;
     pk_tile_word_off = limb_off + (src_x0 >> 5) * pk_bw;
   }
-  uint32_t rb[8] = {}, ra[8] = {};
+  uint64_t rb_acc[8] = {}, ra_acc[8] = {};
+  const uint64_t q_shift = static_cast<uint64_t>(q) << 32;
 #pragma unroll 1
   for (int j = 0; j < 5; ++j) {
     if (j >= count) break;
+    if (j == 4) {
+#pragma unroll
+      for (int v = 0; v < 8; ++v) {
+        if (rb_acc[v] >= q_shift) rb_acc[v] -= q_shift;
+        if (ra_acc[v] >= q_shift) ra_acc[v] -= q_shift;
+      }
+    }
     uint32_t random[8];
     seeded::Random8WithMuFast(random, pack.seed.words, counter,
                               static_cast<uint32_t>(j + pack.polynomial_offset),
@@ -262,9 +270,15 @@ __global__ __maxnreg__(84) void GiantSeededPermuteAddKernel(
       } else {
         b = __ldg(kb_ptr + v * 32);
       }
-      rb[v] = basic::Add(rb[v], basic::MultMontgomery(m, b, q, qi), q);
-      ra[v] = basic::Add(ra[v], basic::MultMontgomery(m, random[v], q, qi), q);
+      rb_acc[v] += static_cast<uint64_t>(m) * b;
+      ra_acc[v] += static_cast<uint64_t>(m) * random[v];
     }
+  }
+  uint32_t rb[8], ra[8];
+#pragma unroll
+  for (int v = 0; v < 8; ++v) {
+    rb[v] = basic::ReduceMontgomeryU64(rb_acc[v], q, qi);
+    ra[v] = basic::ReduceMontgomeryU64(ra_acc[v], q, qi);
   }
   if (pack.ct_bx != nullptr) {
 #pragma unroll
@@ -278,6 +292,7 @@ __global__ __maxnreg__(84) void GiantSeededPermuteAddKernel(
       ~255u;
   const size_t out_base =
       (size_t(limb) << log_degree) + dst_tile_x + static_cast<size_t>(lane);
+  uint32_t dl_pack0 = 0u, dl_pack1 = 0u;
 #pragma unroll
   for (int v = 0; v < 8; ++v) {
     const uint32_t x = src_x0 + static_cast<uint32_t>(v * 32 + lane);
@@ -286,6 +301,8 @@ __global__ __maxnreg__(84) void GiantSeededPermuteAddKernel(
             (basic::BitReverse(x, log_degree + 1) + 1u) * pack.galois - 1u,
             log_degree + 1) &
         255u;
+    if (v < 4) dl_pack0 |= (dst_local << (v * 8));
+    else dl_pack1 |= (dst_local << ((v - 4) * 8));
     s_perm[warp][dst_local] = rb[v];
   }
   __syncwarp();
@@ -299,12 +316,9 @@ __global__ __maxnreg__(84) void GiantSeededPermuteAddKernel(
   __syncwarp();
 #pragma unroll
   for (int v = 0; v < 8; ++v) {
-    const uint32_t x = src_x0 + static_cast<uint32_t>(v * 32 + lane);
     const uint32_t dst_local =
-        basic::BitReverse(
-            (basic::BitReverse(x, log_degree + 1) + 1u) * pack.galois - 1u,
-            log_degree + 1) &
-        255u;
+        (v < 4) ? ((dl_pack0 >> (v * 8)) & 255u)
+                : ((dl_pack1 >> ((v - 4) * 8)) & 255u);
     s_perm[warp][dst_local] = ra[v];
   }
   __syncwarp();

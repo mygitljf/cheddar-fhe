@@ -33,22 +33,34 @@ struct alignas(sizeof(word) * width) Coefficients {
   __device__ static Coefficients Load(const word *ptr) {
     if constexpr (width == 1) {
       return Coefficients{{basic::StreamingLoad(ptr)}};
+    } else if constexpr (std::is_same_v<word, uint32_t> && width == 4) {
+      const uint4 v = __ldg(reinterpret_cast<const uint4 *>(ptr));
+      return Coefficients{{v.x, v.y, v.z, v.w}};
     } else {
       return *reinterpret_cast<const Coefficients *>(ptr);
     }
   }
   __device__ void Store(word *ptr) const {
-    *reinterpret_cast<Coefficients *>(ptr) = *this;
+    if constexpr (std::is_same_v<word, uint32_t> && width == 4) {
+      *reinterpret_cast<uint4 *>(ptr) =
+          make_uint4(lane[0], lane[1], lane[2], lane[3]);
+    } else {
+      *reinterpret_cast<Coefficients *>(ptr) = *this;
+    }
   }
 };
 
 template <typename word>
 constexpr int key_width = sizeof(word) == 4 ? 4 : 1;
 
-// Keep elem_width = 1 with __ldg (StreamingLoad) to preserve full SM occupancy
-// (256 blocks/limb) and avoid L1 cache pollution on low-level elementwise ops.
+// Keep elem_width = 1 on unbatched ops to preserve full SM occupancy
+// (256 blocks/limb) on low-level ops; use batch_elem_width = 4 (uint4 __ldg)
+// on grid-z batched kernels where grid.z saturates all SMs.
 template <typename word>
 constexpr int elem_width = 1;
+
+template <typename word>
+constexpr int batch_elem_width = sizeof(word) == 4 ? 4 : 1;
 
 template <typename word, int width>
 __device__ __forceinline__ Coefficients<word, width> PermuteScatterLanes(
@@ -535,6 +547,40 @@ __device__ __forceinline__ void StorePermutedTileComp(
   __syncwarp();
 }
 
+template <bool kAccum, bool kIdentity>
+__device__ __forceinline__ void StorePermutedTileCompPacked(
+    uint32_t *dst, const uint32_t vals[8], uint32_t *s_perm,
+    uint32_t dl_pack0, uint32_t dl_pack1, uint32_t dst_tile_x, int limb,
+    int log_degree, uint32_t q, int32_t qi, bool aux, const uint32_t *p_prod,
+    const uint32_t *id_ptr, int lane) {
+#pragma unroll
+  for (int v = 0; v < 4; ++v) {
+    s_perm[(dl_pack0 >> (v * 8)) & 255u] = vals[v];
+    s_perm[(dl_pack1 >> (v * 8)) & 255u] = vals[v + 4];
+  }
+  __syncwarp();
+  const size_t base = (static_cast<size_t>(limb) << log_degree) + dst_tile_x +
+                      static_cast<size_t>(lane);
+  const uint32_t pp =
+      (kIdentity && !aux && p_prod != nullptr) ? basic::StreamingLoadConst(p_prod + limb) : 0u;
+#pragma unroll
+  for (int v = 0; v < 8; ++v) {
+    uint32_t out_v = s_perm[v * 32 + lane];
+    const size_t out_idx = base + static_cast<size_t>(v * 32);
+    if constexpr (kAccum) {
+      out_v = basic::Add(out_v, dst[out_idx], q);
+    }
+    if constexpr (kIdentity) {
+      if (!aux && p_prod != nullptr && id_ptr != nullptr) {
+        out_v = basic::Add(
+            out_v, basic::MultMontgomery(__ldg(id_ptr + out_idx), pp, q, qi), q);
+      }
+    }
+    dst[out_idx] = out_v;
+  }
+  __syncwarp();
+}
+
 // Coalesced 256-tile Hot/Stored batch key-switch kernel (INN-W2B-1A):
 // Replaces uncoalesced scatter stores in MultKeyFusedStoredBatchKernel and
 // eliminates ChaCha12 + 44 KiB SMEM staging from PAccumSeededBatchKernel when
@@ -848,35 +894,104 @@ __global__ void PAccumSeededBatchKernel(
   const uint32_t pk_tile_word_off =
       kPackedBx ? (pk_limb_off + (src_x0 >> 5) * pk_bw) : 0u;
 
+  const uint64_t q_shift = static_cast<uint64_t>(q) << 32;
+  uint32_t dl_pack0 = 0u, dl_pack1 = 0u;
+  if constexpr (do_permute) {
+#pragma unroll
+    for (int v = 0; v < 4; ++v) {
+      const uint32_t x0 = src_x0 + static_cast<uint32_t>(v * 32 + lane);
+      const uint32_t r0 = basic::BitReverse(x0, log_degree + 1) + 1u;
+      const uint32_t dl0 =
+          basic::BitReverse(r0 * params.inv_galois_factor - 1u, log_degree + 1) & 255u;
+      const uint32_t x1 = src_x0 + static_cast<uint32_t>((v + 4) * 32 + lane);
+      const uint32_t r1 = basic::BitReverse(x1, log_degree + 1) + 1u;
+      const uint32_t dl1 =
+          basic::BitReverse(r1 * params.inv_galois_factor - 1u, log_degree + 1) & 255u;
+      dl_pack0 |= (dl0 << (v * 8));
+      dl_pack1 |= (dl1 << (v * 8));
+    }
+  }
+
   if constexpr (kBatch <= 2) {
     uint32_t rb[kBatch][8]{}, ra[kBatch][8]{};
+    if constexpr (kBatch == 1) {
+      uint64_t rb_acc[1][8]{}, ra_acc[1][8]{};
 #pragma unroll 1
-    for (int d = 0; d < params.num_digits; ++d) {
-      const auto &digit = params.digits[d];
-      const int key_i = i + (aux ? digit.key_extra : 0);
-      const uint32_t absolute = static_cast<uint32_t>(key_i + key.front_offset);
-      uint32_t random[8];
-      seeded::Random8WithMuFast(random, key.seed,
-                                (absolute >> 8) * 32u + (absolute & 31u),
-                                static_cast<uint32_t>(key.digits[d]), q, mu);
-      const uint32_t *pk_slice = digit.bx + pk_tile_word_off;
+      for (int d = 0; d < params.num_digits; ++d) {
+        if (d >= 4) {
+#pragma unroll
+          for (int v = 0; v < 8; ++v) {
+            if (rb_acc[0][v] >= q_shift) rb_acc[0][v] -= q_shift;
+            if (ra_acc[0][v] >= q_shift) ra_acc[0][v] -= q_shift;
+          }
+        }
+        const auto &digit = params.digits[d];
+        const int key_i = i + (aux ? digit.key_extra : 0);
+        const uint32_t absolute = static_cast<uint32_t>(key_i + key.front_offset);
+        uint32_t random[8];
+        seeded::Random8WithMuFast(random, key.seed,
+                                  (absolute >> 8) * 32u + (absolute & 31u),
+                                  static_cast<uint32_t>(key.digits[d]), q, mu);
+        const uint32_t *pk_slice = digit.bx + pk_tile_word_off;
+        const bool orig = limb >= params.orig_start[0][d] && limb < params.orig_end[0][d];
+        const auto *src = orig ? params.orig_ptr[0][d] : params.modup[0][d];
+        const int extra = !orig && aux ? params.modup_extra[0][d] : 0;
+        const uint32_t *m_base_ptr0 = src + i + extra;
+#pragma unroll
+        for (int v = 0; v < 8; ++v) {
+          uint32_t kb;
+          if constexpr (kPackedBx) {
+            kb = seeded::UnpackBxWarpSlice(pk_slice + v * pk_bw, pk_bw, pk_mask,
+                                           pk_w_idx, pk_w_next, pk_b_off, lane);
+          } else {
+            kb = __ldg(digit.bx + key_i + v * 32);
+          }
+          const uint32_t m = __ldg(m_base_ptr0 + v * 32);
+          rb_acc[0][v] += static_cast<uint64_t>(m) * kb;
+          ra_acc[0][v] += static_cast<uint64_t>(m) * random[v];
+        }
+      }
 #pragma unroll
       for (int v = 0; v < 8; ++v) {
-        uint32_t kb;
-        if constexpr (kPackedBx) {
-          kb = seeded::UnpackBxWarpSlice(pk_slice + v * pk_bw, pk_bw, pk_mask,
-                                         pk_w_idx, pk_w_next, pk_b_off, lane);
-        } else {
-          kb = __ldg(digit.bx + key_i + v * 32);
-        }
+        rb[0][v] = basic::ReduceMontgomeryU64(rb_acc[0][v], q, qi);
+        ra[0][v] = basic::ReduceMontgomeryU64(ra_acc[0][v], q, qi);
+      }
+    } else {
+#pragma unroll 1
+      for (int d = 0; d < params.num_digits; ++d) {
+        const auto &digit = params.digits[d];
+        const int key_i = i + (aux ? digit.key_extra : 0);
+        const uint32_t absolute = static_cast<uint32_t>(key_i + key.front_offset);
+        uint32_t random[8];
+        seeded::Random8WithMuFast(random, key.seed,
+                                  (absolute >> 8) * 32u + (absolute & 31u),
+                                  static_cast<uint32_t>(key.digits[d]), q, mu);
+        const uint32_t *pk_slice = digit.bx + pk_tile_word_off;
+        const uint32_t *m_base_ptr[kBatch];
 #pragma unroll
         for (int b = 0; b < kBatch; ++b) {
           const bool orig = limb >= params.orig_start[b][d] && limb < params.orig_end[b][d];
           const auto *src = orig ? params.orig_ptr[b][d] : params.modup[b][d];
           const int extra = !orig && aux ? params.modup_extra[b][d] : 0;
-          const uint32_t m = __ldg(src + i + v * 32 + extra);
-          rb[b][v] = basic::Add(rb[b][v], basic::MultMontgomery(m, kb, q, qi), q);
-          ra[b][v] = basic::Add(ra[b][v], basic::MultMontgomery(m, random[v], q, qi), q);
+          m_base_ptr[b] = src + i + extra;
+        }
+#pragma unroll
+        for (int v = 0; v < 8; ++v) {
+          uint32_t kb;
+          if constexpr (kPackedBx) {
+            kb = seeded::UnpackBxWarpSlice(pk_slice + v * pk_bw, pk_bw, pk_mask,
+                                           pk_w_idx, pk_w_next, pk_b_off, lane);
+          } else {
+            kb = __ldg(digit.bx + key_i + v * 32);
+          }
+#pragma unroll
+          for (int b = 0; b < kBatch; ++b) {
+            const uint32_t m = __ldg(m_base_ptr[b] + v * 32);
+            const uint32_t pb = basic::MultMontgomery(m, kb, q, qi);
+            const uint32_t pa = basic::MultMontgomery(m, random[v], q, qi);
+            rb[b][v] = (d == 0) ? pb : basic::Add(rb[b][v], pb, q);
+            ra[b][v] = (d == 0) ? pa : basic::Add(ra[b][v], pa, q);
+          }
         }
       }
     }
@@ -903,12 +1018,12 @@ __global__ void PAccumSeededBatchKernel(
       uint32_t *s_perm = smem + warp * 256;
 #pragma unroll
       for (int b = 0; b < kBatch; ++b) {
-        StorePermutedTileComp<kAccum, kIdentity>(
-            params.dst_b[b], rb[b], s_perm, src_x0, dst_tile_x, limb, log_degree,
-            params.inv_galois_factor, q, qi, aux, params.p_prod, params.add_bx[b], lane);
-        StorePermutedTileComp<kAccum, kIdentity>(
-            params.dst_a[b], ra[b], s_perm, src_x0, dst_tile_x, limb, log_degree,
-            params.inv_galois_factor, q, qi, aux, params.p_prod, params.add_ax[b], lane);
+        StorePermutedTileCompPacked<kAccum, kIdentity>(
+            params.dst_b[b], rb[b], s_perm, dl_pack0, dl_pack1, dst_tile_x, limb,
+            log_degree, q, qi, aux, params.p_prod, params.add_bx[b], lane);
+        StorePermutedTileCompPacked<kAccum, kIdentity>(
+            params.dst_a[b], ra[b], s_perm, dl_pack0, dl_pack1, dst_tile_x, limb,
+            log_degree, q, qi, aux, params.p_prod, params.add_ax[b], lane);
       }
     } else {
 #pragma unroll
@@ -968,9 +1083,19 @@ __global__ void PAccumSeededBatchKernel(
     __syncwarp();
 #pragma unroll 1
     for (int b0 = 0; b0 < kBatch; b0 += 2) {
-      uint32_t rb[2][8]{}, ra[2][8]{};
+      uint64_t rb_acc[2][8]{}, ra_acc[2][8]{};
 #pragma unroll 1
       for (int d = 0; d < n_dig; ++d) {
+        if (d >= 4) {
+#pragma unroll
+          for (int sub = 0; sub < 2; ++sub) {
+#pragma unroll
+            for (int v = 0; v < 8; ++v) {
+              if (rb_acc[sub][v] >= q_shift) rb_acc[sub][v] -= q_shift;
+              if (ra_acc[sub][v] >= q_shift) ra_acc[sub][v] -= q_shift;
+            }
+          }
+        }
         const uint32_t *ax_src = s_ax + (d * 4 + warp) * 256;
         const uint32_t *bx_src = s_bx + (d * 4 + warp) * 256;
         const bool orig0 = limb >= params.orig_start[b0][d] && limb < params.orig_end[b0][d];
@@ -985,10 +1110,19 @@ __global__ void PAccumSeededBatchKernel(
           const uint32_t ka = ax_src[v * 32 + lane];
           const uint32_t m0 = __ldg(src0 + i + v * 32 + extra0);
           const uint32_t m1 = __ldg(src1 + i + v * 32 + extra1);
-          rb[0][v] = basic::Add(rb[0][v], basic::MultMontgomery(m0, kb, q, qi), q);
-          ra[0][v] = basic::Add(ra[0][v], basic::MultMontgomery(m0, ka, q, qi), q);
-          rb[1][v] = basic::Add(rb[1][v], basic::MultMontgomery(m1, kb, q, qi), q);
-          ra[1][v] = basic::Add(ra[1][v], basic::MultMontgomery(m1, ka, q, qi), q);
+          rb_acc[0][v] += static_cast<uint64_t>(m0) * kb;
+          ra_acc[0][v] += static_cast<uint64_t>(m0) * ka;
+          rb_acc[1][v] += static_cast<uint64_t>(m1) * kb;
+          ra_acc[1][v] += static_cast<uint64_t>(m1) * ka;
+        }
+      }
+      uint32_t rb[2][8], ra[2][8];
+#pragma unroll
+      for (int sub = 0; sub < 2; ++sub) {
+#pragma unroll
+        for (int v = 0; v < 8; ++v) {
+          rb[sub][v] = basic::ReduceMontgomeryU64(rb_acc[sub][v], q, qi);
+          ra[sub][v] = basic::ReduceMontgomeryU64(ra_acc[sub][v], q, qi);
         }
       }
       if (!aux && params.p_prod != nullptr) {
@@ -1017,12 +1151,12 @@ __global__ void PAccumSeededBatchKernel(
 #pragma unroll
         for (int sub = 0; sub < 2; ++sub) {
           const int b = b0 + sub;
-          StorePermutedTileComp<kAccum, kIdentity>(
-              params.dst_b[b], rb[sub], s_perm, src_x0, dst_tile_x, limb, log_degree,
-              params.inv_galois_factor, q, qi, aux, params.p_prod, params.add_bx[b], lane);
-          StorePermutedTileComp<kAccum, kIdentity>(
-              params.dst_a[b], ra[sub], s_perm, src_x0, dst_tile_x, limb, log_degree,
-              params.inv_galois_factor, q, qi, aux, params.p_prod, params.add_ax[b], lane);
+          StorePermutedTileCompPacked<kAccum, kIdentity>(
+              params.dst_b[b], rb[sub], s_perm, dl_pack0, dl_pack1, dst_tile_x,
+              limb, log_degree, q, qi, aux, params.p_prod, params.add_bx[b], lane);
+          StorePermutedTileCompPacked<kAccum, kIdentity>(
+              params.dst_a[b], ra[sub], s_perm, dl_pack0, dl_pack1, dst_tile_x,
+              limb, log_degree, q, qi, aux, params.p_prod, params.add_ax[b], lane);
         }
       } else {
 #pragma unroll
@@ -1084,36 +1218,39 @@ __global__ void MultKeyFusedSumBatchSeededKernel(
       (!aux && params.p_prod != nullptr) ? basic::StreamingLoadConst(params.p_prod + limb) : 0u;
 
   const int n_dig = params.num_digits;
+  const uint64_t q_shift = static_cast<uint64_t>(q) << 32;
   // Layout: per warp, kBatch pairs of 256-word tiles [b][2][256] = kBatch * 512 words.
   uint32_t *w_sum = smem + warp * (kBatch * 512);
 
+  if constexpr (kAccum || kAddIdentity) {
 #pragma unroll
-  for (int b = 0; b < kBatch; ++b) {
-    uint32_t *sb_tile = w_sum + b * 512;
-    uint32_t *sa_tile = sb_tile + 256;
+    for (int b = 0; b < kBatch; ++b) {
+      uint32_t *sb_tile = w_sum + b * 512;
+      uint32_t *sa_tile = sb_tile + 256;
 #pragma unroll
-    for (int v = 0; v < 8; ++v) {
-      const int idx = out_first + v * 32 + lane;
-      uint32_t sb = 0u, sa = 0u;
-      if constexpr (kAccum) {
-        sb = params.dst_b[b][idx];
-        sa = params.dst_a[b][idx];
-      }
-      if constexpr (kAddIdentity) {
-        if (!aux && params.p_prod != nullptr) {
-          if (params.add_bx[b] != nullptr)
-            sb = basic::Add(
-                sb, basic::MultMontgomery(__ldg(params.add_bx[b] + idx), pp, q, qi), q);
-          if (params.add_ax[b] != nullptr)
-            sa = basic::Add(
-                sa, basic::MultMontgomery(__ldg(params.add_ax[b] + idx), pp, q, qi), q);
+      for (int v = 0; v < 8; ++v) {
+        const int idx = out_first + v * 32 + lane;
+        uint32_t sb = 0u, sa = 0u;
+        if constexpr (kAccum) {
+          sb = params.dst_b[b][idx];
+          sa = params.dst_a[b][idx];
         }
+        if constexpr (kAddIdentity) {
+          if (!aux && params.p_prod != nullptr) {
+            if (params.add_bx[b] != nullptr)
+              sb = basic::Add(
+                  sb, basic::MultMontgomery(__ldg(params.add_bx[b] + idx), pp, q, qi), q);
+            if (params.add_ax[b] != nullptr)
+              sa = basic::Add(
+                  sa, basic::MultMontgomery(__ldg(params.add_ax[b] + idx), pp, q, qi), q);
+          }
+        }
+        sb_tile[v * 32 + lane] = sb;
+        sa_tile[v * 32 + lane] = sa;
       }
-      sb_tile[v * 32 + lane] = sb;
-      sa_tile[v * 32 + lane] = sa;
     }
+    __syncwarp();
   }
-  __syncwarp();
 
 #pragma unroll 1
   for (int s = 0; s < params.num_steps; ++s) {
@@ -1155,66 +1292,155 @@ __global__ void MultKeyFusedSumBatchSeededKernel(
       }
     }
 
+    if constexpr (kBatch == 1) {
+      uint64_t step_b[kBatch][8]{}, step_a[kBatch][8]{};
 #pragma unroll 1
-    for (int d = 0; d < n_dig; ++d) {
-      uint32_t ka[8];
-      const uint32_t *ka_base = params.key_ax[s][d];
-      if (ka_base != nullptr) {
-        const uint32_t *ka_ptr = ka_base + key_i;
+      for (int d = 0; d < n_dig; ++d) {
+        if (d >= 4) {
 #pragma unroll
-        for (int v = 0; v < 8; ++v) ka[v] = __ldg(ka_ptr + v * 32);
-      } else {
-        seeded::Random8WithMuFast(ka, params.seeds[s], counter,
-                                  static_cast<uint32_t>(params.digits[d]), q, mu);
-      }
-      uint32_t kb[8];
-      const uint32_t *kb_base = params.key_bx[s][d];
-      const uint32_t *pk_slice = kb_base + pk_tile_word_off;
-      const uint32_t *kb_ptr = kb_base + key_i;
+          for (int b = 0; b < kBatch; ++b) {
 #pragma unroll
-      for (int v = 0; v < 8; ++v) {
-        if constexpr (kPackedBx) {
-          kb[v] = packed_bx
-                      ? seeded::UnpackBxWarpSlice(pk_slice + v * pk_bw, pk_bw, pk_mask,
-                                                  pk_w_idx, pk_w_next, pk_b_off, lane)
-                      : __ldg(kb_ptr + v * 32);
+            for (int v = 0; v < 8; ++v) {
+              if (step_b[b][v] >= q_shift) step_b[b][v] -= q_shift;
+              if (step_a[b][v] >= q_shift) step_a[b][v] -= q_shift;
+            }
+          }
+        }
+        uint32_t ka[8];
+        const uint32_t *ka_base = params.key_ax[s][d];
+        if (ka_base != nullptr) {
+          const uint32_t *ka_ptr = ka_base + key_i;
+#pragma unroll
+          for (int v = 0; v < 8; ++v) ka[v] = __ldg(ka_ptr + v * 32);
         } else {
-          kb[v] = __ldg(kb_ptr + v * 32);
+          seeded::Random8WithMuFast(ka, params.seeds[s], counter,
+                                    static_cast<uint32_t>(params.digits[d]), q, mu);
+        }
+        uint32_t kb[8];
+        const uint32_t *kb_base = params.key_bx[s][d];
+        const uint32_t *pk_slice = kb_base + pk_tile_word_off;
+        const uint32_t *kb_ptr = kb_base + key_i;
+#pragma unroll
+        for (int v = 0; v < 8; ++v) {
+          if constexpr (kPackedBx) {
+            kb[v] = packed_bx
+                        ? seeded::UnpackBxWarpSlice(pk_slice + v * pk_bw, pk_bw, pk_mask,
+                                                    pk_w_idx, pk_w_next, pk_b_off, lane)
+                        : __ldg(kb_ptr + v * 32);
+          } else {
+            kb[v] = __ldg(kb_ptr + v * 32);
+          }
+        }
+#pragma unroll
+        for (int b = 0; b < kBatch; ++b) {
+          const bool orig = limb >= params.orig_start[b][d] && limb < params.orig_end[b][d];
+          const uint32_t *m_ptr = orig ? params.orig_ptr[b][d] : params.modup[b][d];
+          const int m_base = src_i + (!orig && aux ? params.modup_extra[b][d] : 0);
+#pragma unroll
+          for (int v = 0; v < 8; ++v) {
+            const uint32_t m = __ldg(m_ptr + m_base + v * 32);
+            step_b[b][v] += static_cast<uint64_t>(m) * kb[v];
+            step_a[b][v] += static_cast<uint64_t>(m) * ka[v];
+          }
         }
       }
-
+      const bool first_write = (!kAccum && !kAddIdentity && s == 0);
 #pragma unroll
       for (int b = 0; b < kBatch; ++b) {
         uint32_t *sb_tile = w_sum + b * 512;
         uint32_t *sa_tile = sb_tile + 256;
-        const bool orig = limb >= params.orig_start[b][d] && limb < params.orig_end[b][d];
-        const uint32_t *m_ptr = orig ? params.orig_ptr[b][d] : params.modup[b][d];
-        const int m_base = src_i + (!orig && aux ? params.modup_extra[b][d] : 0);
         const bool add_orig_bx =
-            (d == 0) && !aux && (params.p_prod != nullptr) && (params.add_bx[b] != nullptr);
+            !aux && (params.p_prod != nullptr) && (params.add_bx[b] != nullptr);
 #pragma unroll
         for (int v = 0; v < 4; ++v) {
           const uint32_t dl0 = (dl_pack0 >> (v * 8)) & 255u;
-          const uint32_t m0 = __ldg(m_ptr + m_base + v * 32);
-          uint32_t tb0 = basic::MultMontgomery(m0, kb[v], q, qi);
+          uint32_t tb0 = basic::ReduceMontgomeryU64(step_b[b][v], q, qi);
+          uint32_t ta0 = basic::ReduceMontgomeryU64(step_a[b][v], q, qi);
           if (add_orig_bx) {
             tb0 = basic::Add(
                 tb0, basic::MultMontgomery(__ldg(params.add_bx[b] + src_i + v * 32), pp, q, qi), q);
           }
-          sb_tile[dl0] = basic::Add(sb_tile[dl0], tb0, q);
-          sa_tile[dl0] = basic::Add(sa_tile[dl0], basic::MultMontgomery(m0, ka[v], q, qi), q);
+          sb_tile[dl0] = first_write ? tb0 : basic::Add(sb_tile[dl0], tb0, q);
+          sa_tile[dl0] = first_write ? ta0 : basic::Add(sa_tile[dl0], ta0, q);
 
           const uint32_t dl1 = (dl_pack1 >> (v * 8)) & 255u;
-          const uint32_t m1 = __ldg(m_ptr + m_base + (v + 4) * 32);
-          uint32_t tb1 = basic::MultMontgomery(m1, kb[v + 4], q, qi);
+          uint32_t tb1 = basic::ReduceMontgomeryU64(step_b[b][v + 4], q, qi);
+          uint32_t ta1 = basic::ReduceMontgomeryU64(step_a[b][v + 4], q, qi);
           if (add_orig_bx) {
             tb1 = basic::Add(
                 tb1,
                 basic::MultMontgomery(__ldg(params.add_bx[b] + src_i + (v + 4) * 32), pp, q, qi),
                 q);
           }
-          sb_tile[dl1] = basic::Add(sb_tile[dl1], tb1, q);
-          sa_tile[dl1] = basic::Add(sa_tile[dl1], basic::MultMontgomery(m1, ka[v + 4], q, qi), q);
+          sb_tile[dl1] = first_write ? tb1 : basic::Add(sb_tile[dl1], tb1, q);
+          sa_tile[dl1] = first_write ? ta1 : basic::Add(sa_tile[dl1], ta1, q);
+        }
+      }
+    } else {
+#pragma unroll 1
+      for (int d = 0; d < n_dig; ++d) {
+        const bool first_write = (!kAccum && !kAddIdentity && s == 0 && d == 0);
+        uint32_t ka[8];
+        const uint32_t *ka_base = params.key_ax[s][d];
+        if (ka_base != nullptr) {
+          const uint32_t *ka_ptr = ka_base + key_i;
+#pragma unroll
+          for (int v = 0; v < 8; ++v) ka[v] = __ldg(ka_ptr + v * 32);
+        } else {
+          seeded::Random8WithMuFast(ka, params.seeds[s], counter,
+                                    static_cast<uint32_t>(params.digits[d]), q, mu);
+        }
+        uint32_t kb[8];
+        const uint32_t *kb_base = params.key_bx[s][d];
+        const uint32_t *pk_slice = kb_base + pk_tile_word_off;
+        const uint32_t *kb_ptr = kb_base + key_i;
+#pragma unroll
+        for (int v = 0; v < 8; ++v) {
+          if constexpr (kPackedBx) {
+            kb[v] = packed_bx
+                        ? seeded::UnpackBxWarpSlice(pk_slice + v * pk_bw, pk_bw, pk_mask,
+                                                    pk_w_idx, pk_w_next, pk_b_off, lane)
+                        : __ldg(kb_ptr + v * 32);
+          } else {
+            kb[v] = __ldg(kb_ptr + v * 32);
+          }
+        }
+
+#pragma unroll
+        for (int b = 0; b < kBatch; ++b) {
+          uint32_t *sb_tile = w_sum + b * 512;
+          uint32_t *sa_tile = sb_tile + 256;
+          const bool orig = limb >= params.orig_start[b][d] && limb < params.orig_end[b][d];
+          const uint32_t *m_ptr = orig ? params.orig_ptr[b][d] : params.modup[b][d];
+          const int m_base = src_i + (!orig && aux ? params.modup_extra[b][d] : 0);
+          const bool add_orig_bx =
+              (d == 0) && !aux && (params.p_prod != nullptr) && (params.add_bx[b] != nullptr);
+#pragma unroll
+          for (int v = 0; v < 4; ++v) {
+            const uint32_t dl0 = (dl_pack0 >> (v * 8)) & 255u;
+            const uint32_t m0 = __ldg(m_ptr + m_base + v * 32);
+            uint32_t tb0 = basic::MultMontgomery(m0, kb[v], q, qi);
+            const uint32_t ta0 = basic::MultMontgomery(m0, ka[v], q, qi);
+            if (add_orig_bx) {
+              tb0 = basic::Add(
+                  tb0, basic::MultMontgomery(__ldg(params.add_bx[b] + src_i + v * 32), pp, q, qi), q);
+            }
+            sb_tile[dl0] = first_write ? tb0 : basic::Add(sb_tile[dl0], tb0, q);
+            sa_tile[dl0] = first_write ? ta0 : basic::Add(sa_tile[dl0], ta0, q);
+
+            const uint32_t dl1 = (dl_pack1 >> (v * 8)) & 255u;
+            const uint32_t m1 = __ldg(m_ptr + m_base + (v + 4) * 32);
+            uint32_t tb1 = basic::MultMontgomery(m1, kb[v + 4], q, qi);
+            const uint32_t ta1 = basic::MultMontgomery(m1, ka[v + 4], q, qi);
+            if (add_orig_bx) {
+              tb1 = basic::Add(
+                  tb1,
+                  basic::MultMontgomery(__ldg(params.add_bx[b] + src_i + (v + 4) * 32), pp, q, qi),
+                  q);
+            }
+            sb_tile[dl1] = first_write ? tb1 : basic::Add(sb_tile[dl1], tb1, q);
+            sa_tile[dl1] = first_write ? ta1 : basic::Add(sa_tile[dl1], ta1, q);
+          }
         }
       }
     }
@@ -1544,37 +1770,80 @@ __global__ void PAccumSeededKernel(word *dst_b, word *dst_a,
   }
   word rb[8] = {};
   word ra[8] = {};
+  if constexpr (std::is_same_v<word, uint32_t>) {
+    uint64_t rb_acc[8] = {};
+    uint64_t ra_acc[8] = {};
+    const uint64_t q_shift = static_cast<uint64_t>(q) << 32;
 #pragma unroll 1
-  for (int j = 0; j < num_accum; ++j) {
-    const auto &in = inputs.v[j];
-    const size_t key_i = i + (prime_index >= num_q_primes ? in.bx_extra : 0);
-    const size_t mod_i = i + (prime_index >= num_q_primes ? in.modup_extra : 0);
-    const size_t absolute = key_i + static_cast<size_t>(front_offset);
-    uint32_t random[8];
-    seeded::Random8WithMuFast(
-        random, in.seed,
-        static_cast<uint32_t>((absolute >> 8) * 32u + (absolute & 31u)),
-        static_cast<uint32_t>(in.digit), static_cast<uint32_t>(q), mu);
-    const bool use_orig = use_original_slices && original_ptr != nullptr &&
-                          prime_index >= in.orig_start &&
-                          prime_index < in.orig_end;
-    const word *digit_ptr = use_orig ? original_ptr : in.modup;
-    const size_t digit_base = use_orig ? i : mod_i;
-    const uint32_t *pk_slice =
-        kPackedBx ? (reinterpret_cast<const uint32_t *>(in.bx) + pk_tile_word_off) : nullptr;
+    for (int j = 0; j < num_accum; ++j) {
+      if (j >= 4) {
+#pragma unroll
+        for (int v = 0; v < 8; ++v) {
+          if (rb_acc[v] >= q_shift) rb_acc[v] -= q_shift;
+          if (ra_acc[v] >= q_shift) ra_acc[v] -= q_shift;
+        }
+      }
+      const auto &in = inputs.v[j];
+      const size_t key_i = i + (prime_index >= num_q_primes ? in.bx_extra : 0);
+      const size_t mod_i = i + (prime_index >= num_q_primes ? in.modup_extra : 0);
+      const size_t absolute = key_i + static_cast<size_t>(front_offset);
+      uint32_t random[8];
+      seeded::Random8WithMuFast(
+          random, in.seed,
+          static_cast<uint32_t>((absolute >> 8) * 32u + (absolute & 31u)),
+          static_cast<uint32_t>(in.digit), static_cast<uint32_t>(q), mu);
+      const bool use_orig = use_original_slices && original_ptr != nullptr &&
+                            prime_index >= in.orig_start &&
+                            prime_index < in.orig_end;
+      const uint32_t *digit_ptr = use_orig ? original_ptr : in.modup;
+      const size_t digit_base = use_orig ? i : mod_i;
+      const uint32_t *pk_slice =
+          kPackedBx ? (reinterpret_cast<const uint32_t *>(in.bx) + pk_tile_word_off) : nullptr;
+#pragma unroll
+      for (int v = 0; v < 8; ++v) {
+        const size_t offset = v * 32;
+        const uint32_t m = __ldg(digit_ptr + digit_base + offset);
+        uint32_t b;
+        if constexpr (kPackedBx) {
+          b = seeded::UnpackBxWarpSlice(pk_slice + v * pk_bw, pk_bw, pk_mask,
+                                        pk_w_idx, pk_w_next, pk_b_off, lane);
+        } else {
+          b = __ldg(in.bx + key_i + offset);
+        }
+        rb_acc[v] += static_cast<uint64_t>(m) * b;
+        ra_acc[v] += static_cast<uint64_t>(m) * random[v];
+      }
+    }
 #pragma unroll
     for (int v = 0; v < 8; ++v) {
-      const size_t offset = v * 32;
-      const word m = __ldg(digit_ptr + digit_base + offset);
-      word b;
-      if constexpr (kPackedBx && std::is_same_v<word, uint32_t>) {
-        b = seeded::UnpackBxWarpSlice(pk_slice + v * pk_bw, pk_bw, pk_mask,
-                                      pk_w_idx, pk_w_next, pk_b_off, lane);
-      } else {
-        b = __ldg(in.bx + key_i + offset);
+      rb[v] = basic::ReduceMontgomeryU64(rb_acc[v], q, qi);
+      ra[v] = basic::ReduceMontgomeryU64(ra_acc[v], q, qi);
+    }
+  } else {
+#pragma unroll 1
+    for (int j = 0; j < num_accum; ++j) {
+      const auto &in = inputs.v[j];
+      const size_t key_i = i + (prime_index >= num_q_primes ? in.bx_extra : 0);
+      const size_t mod_i = i + (prime_index >= num_q_primes ? in.modup_extra : 0);
+      const size_t absolute = key_i + static_cast<size_t>(front_offset);
+      uint32_t random[8];
+      seeded::Random8WithMuFast(
+          random, in.seed,
+          static_cast<uint32_t>((absolute >> 8) * 32u + (absolute & 31u)),
+          static_cast<uint32_t>(in.digit), static_cast<uint32_t>(q), mu);
+      const bool use_orig = use_original_slices && original_ptr != nullptr &&
+                            prime_index >= in.orig_start &&
+                            prime_index < in.orig_end;
+      const word *digit_ptr = use_orig ? original_ptr : in.modup;
+      const size_t digit_base = use_orig ? i : mod_i;
+#pragma unroll
+      for (int v = 0; v < 8; ++v) {
+        const size_t offset = v * 32;
+        const word m = __ldg(digit_ptr + digit_base + offset);
+        const word b = __ldg(in.bx + key_i + offset);
+        rb[v] = basic::Add(rb[v], basic::MultMontgomery(m, b, q, qi), q);
+        ra[v] = basic::Add(ra[v], basic::MultMontgomery(m, static_cast<word>(random[v]), q, qi), q);
       }
-      rb[v] = basic::Add(rb[v], basic::MultMontgomery(m, b, q, qi), q);
-      ra[v] = basic::Add(ra[v], basic::MultMontgomery(m, static_cast<word>(random[v]), q, qi), q);
     }
   }
   const bool add_orig = (prime_index < num_q_primes) && (p_prod != nullptr);
@@ -1607,12 +1876,15 @@ __global__ void PAccumSeededKernel(word *dst_b, word *dst_a,
           ~255u;
       const size_t out_base = (static_cast<size_t>(prime_index) << log_degree) +
                               dst_tile_x + static_cast<size_t>(lane);
+      uint32_t dl_pack0 = 0u, dl_pack1 = 0u;
 #pragma unroll
       for (int v = 0; v < 8; ++v) {
         const uint32_t x_idx = src_x0 + static_cast<uint32_t>(v * 32 + lane);
         const uint32_t x_rev = basic::BitReverse(x_idx, log_degree + 1) + 1u;
         const uint32_t dst_local =
             basic::BitReverse(x_rev * inv_galois_factor - 1u, log_degree + 1) & 255u;
+        if (v < 4) dl_pack0 |= (dst_local << (v * 8));
+        else dl_pack1 |= (dst_local << ((v - 4) * 8));
         s_perm[dst_local] = rb[v];
       }
       __syncwarp();
@@ -1628,10 +1900,9 @@ __global__ void PAccumSeededKernel(word *dst_b, word *dst_a,
       __syncwarp();
 #pragma unroll
       for (int v = 0; v < 8; ++v) {
-        const uint32_t x_idx = src_x0 + static_cast<uint32_t>(v * 32 + lane);
-        const uint32_t x_rev = basic::BitReverse(x_idx, log_degree + 1) + 1u;
         const uint32_t dst_local =
-            basic::BitReverse(x_rev * inv_galois_factor - 1u, log_degree + 1) & 255u;
+            (v < 4) ? ((dl_pack0 >> (v * 8)) & 255u)
+                    : ((dl_pack1 >> ((v - 4) * 8)) & 255u);
         s_perm[dst_local] = ra[v];
       }
       __syncwarp();
@@ -2005,52 +2276,119 @@ __global__ void CPAccum(OutputPtrList<word, num_poly> dst, const word *primes,
   const bool aux_part = (prime_index >= num_q_primes);
 
   Vec result[num_poly]{};
-  if (c0_ptr != nullptr) {
-    const int c0_idx = aux_part ? (prime_index + c0_extra) : prime_index;
-    const word c0 = basic::StreamingLoadConst(c0_ptr + c0_idx);
+  if constexpr (std::is_same_v<word, uint32_t> && sizeof...(PtrLists) >= 2) {
+    uint64_t acc[num_poly][width]{};
+    const uint64_t q_shift = static_cast<uint64_t>(prime) << 32;
+    int term_idx = 0;
+    (
+        [&] {
+          if (term_idx > 0 && (term_idx & 1) == 0) {
 #pragma unroll
-    for (int l = 0; l < width; ++l) result[0].lane[l] = c0;
-  }
+            for (int j = 0; j < num_poly; ++j) {
+#pragma unroll
+              for (int l = 0; l < width; ++l) {
+                if (acc[j][l] >= q_shift) acc[j][l] -= q_shift;
+              }
+            }
+          }
+          const int src_index = aux_part ? (i + srcs.extra_) : i;
+          if constexpr (const_accum) {
+            const int common_index =
+                aux_part ? (prime_index + srcs.common_extra_) : prime_index;
+            const uint32_t common_temp =
+                basic::StreamingLoadConst(srcs.common_ptr_ + common_index);
+#pragma unroll
+            for (int j = 0; j < num_poly; j++) {
+              const Vec sv = Vec::Load(srcs.ptrs_[j] + src_index);
+#pragma unroll
+              for (int l = 0; l < width; ++l) {
+                acc[j][l] += static_cast<uint64_t>(common_temp) * sv.lane[l];
+              }
+            }
+          } else {
+            int common_index = aux_part ? (i + srcs.common_extra_) : i;
+            const word *common_ptr = srcs.common_ptr_;
+            if (srcs.orig_ptr_ != nullptr &&
+                prime_index >= srcs.orig_start_ && prime_index < srcs.orig_end_) {
+              common_ptr = srcs.orig_ptr_;
+              common_index = i;
+            }
+            const Vec cv = Vec::Load(common_ptr + common_index);
+#pragma unroll
+            for (int j = 0; j < num_poly; j++) {
+              const Vec sv = Vec::Load(srcs.ptrs_[j] + src_index);
+#pragma unroll
+              for (int l = 0; l < width; ++l) {
+                acc[j][l] += static_cast<uint64_t>(cv.lane[l]) * sv.lane[l];
+              }
+            }
+          }
+          ++term_idx;
+        }(),
+        ...);
+#pragma unroll
+    for (int j = 0; j < num_poly; ++j) {
+#pragma unroll
+      for (int l = 0; l < width; ++l) {
+        result[j].lane[l] = basic::ReduceMontgomeryU64(acc[j][l], prime, inv_prime);
+      }
+    }
+    if (c0_ptr != nullptr) {
+      const int c0_idx = aux_part ? (prime_index + c0_extra) : prime_index;
+      const word c0 = basic::StreamingLoadConst(c0_ptr + c0_idx);
+#pragma unroll
+      for (int l = 0; l < width; ++l) {
+        result[0].lane[l] = basic::Add(result[0].lane[l], c0, prime);
+      }
+    }
+  } else {
+    if (c0_ptr != nullptr) {
+      const int c0_idx = aux_part ? (prime_index + c0_extra) : prime_index;
+      const word c0 = basic::StreamingLoadConst(c0_ptr + c0_idx);
+#pragma unroll
+      for (int l = 0; l < width; ++l) result[0].lane[l] = c0;
+    }
 
-  (
-      [&] {
-        const int src_index = aux_part ? (i + srcs.extra_) : i;
-        if constexpr (const_accum) {
-          const int common_index = aux_part ? (prime_index + srcs.common_extra_) : prime_index;
-          const word common_temp =
-              basic::StreamingLoadConst(srcs.common_ptr_ + common_index);
+    (
+        [&] {
+          const int src_index = aux_part ? (i + srcs.extra_) : i;
+          if constexpr (const_accum) {
+            const int common_index = aux_part ? (prime_index + srcs.common_extra_) : prime_index;
+            const word common_temp =
+                basic::StreamingLoadConst(srcs.common_ptr_ + common_index);
 #pragma unroll
-          for (int j = 0; j < num_poly; j++) {
-            const Vec sv = Vec::Load(srcs.ptrs_[j] + src_index);
+            for (int j = 0; j < num_poly; j++) {
+              const Vec sv = Vec::Load(srcs.ptrs_[j] + src_index);
 #pragma unroll
-            for (int l = 0; l < width; ++l) {
-              const word mult =
-                  basic::MultMontgomery(common_temp, sv.lane[l], prime, inv_prime);
-              result[j].lane[l] = basic::Add(result[j].lane[l], mult, prime);
+              for (int l = 0; l < width; ++l) {
+                const word mult =
+                    basic::MultMontgomery(common_temp, sv.lane[l], prime, inv_prime);
+                result[j].lane[l] = basic::Add(result[j].lane[l], mult, prime);
+              }
+            }
+          } else {
+            int common_index = aux_part ? (i + srcs.common_extra_) : i;
+            const word *common_ptr = srcs.common_ptr_;
+            if (srcs.orig_ptr_ != nullptr &&
+                prime_index >= srcs.orig_start_ && prime_index < srcs.orig_end_) {
+              common_ptr = srcs.orig_ptr_;
+              common_index = i;
+            }
+            const Vec cv = Vec::Load(common_ptr + common_index);
+#pragma unroll
+            for (int j = 0; j < num_poly; j++) {
+              const Vec sv = Vec::Load(srcs.ptrs_[j] + src_index);
+#pragma unroll
+              for (int l = 0; l < width; ++l) {
+                const word mult =
+                    basic::MultMontgomery(cv.lane[l], sv.lane[l], prime, inv_prime);
+                result[j].lane[l] = basic::Add(result[j].lane[l], mult, prime);
+              }
             }
           }
-        } else {
-          int common_index = aux_part ? (i + srcs.common_extra_) : i;
-          const word *common_ptr = srcs.common_ptr_;
-          if (srcs.orig_ptr_ != nullptr &&
-              prime_index >= srcs.orig_start_ && prime_index < srcs.orig_end_) {
-            common_ptr = srcs.orig_ptr_;
-            common_index = i;
-          }
-          const Vec cv = Vec::Load(common_ptr + common_index);
-#pragma unroll
-          for (int j = 0; j < num_poly; j++) {
-            const Vec sv = Vec::Load(srcs.ptrs_[j] + src_index);
-#pragma unroll
-            for (int l = 0; l < width; ++l) {
-              const word mult =
-                  basic::MultMontgomery(cv.lane[l], sv.lane[l], prime, inv_prime);
-              result[j].lane[l] = basic::Add(result[j].lane[l], mult, prime);
-            }
-          }
-        }
-      }(),
-      ...);
+        }(),
+        ...);
+  }
 
 #pragma unroll
   for (int j = 0; j < num_poly; j++) {
@@ -2086,58 +2424,127 @@ __global__ void CPAccumAdd(OutputPtrList<word, num_poly> dst,
 
   Vec result[num_poly];
   const int src0_index = aux_part ? (i + src0.extra_) : i;
+  if constexpr (std::is_same_v<word, uint32_t> && sizeof...(PtrLists) >= 2) {
+    uint64_t acc[num_poly][width]{};
+    const uint64_t q_shift = static_cast<uint64_t>(prime) << 32;
+    int term_idx = 0;
+    (
+        [&] {
+          if (term_idx > 0 && (term_idx & 1) == 0) {
 #pragma unroll
-  for (int j = 0; j < num_poly; j++) {
-    result[j] = Vec::Load(src0.ptrs_[j] + src0_index);
-  }
-  if (c0_ptr != nullptr) {
-    const int c0_idx = aux_part ? (prime_index + c0_extra) : prime_index;
-    const word c0 = basic::StreamingLoadConst(c0_ptr + c0_idx);
+            for (int j = 0; j < num_poly; ++j) {
 #pragma unroll
-    for (int l = 0; l < width; ++l) {
-      result[0].lane[l] = basic::Add(result[0].lane[l], c0, prime);
+              for (int l = 0; l < width; ++l) {
+                if (acc[j][l] >= q_shift) acc[j][l] -= q_shift;
+              }
+            }
+          }
+          const int src_index = aux_part ? (i + srcs.extra_) : i;
+          if constexpr (const_accum) {
+            const int common_index =
+                aux_part ? (prime_index + srcs.common_extra_) : prime_index;
+            const uint32_t common_temp =
+                basic::StreamingLoadConst(srcs.common_ptr_ + common_index);
+#pragma unroll
+            for (int j = 0; j < num_poly; j++) {
+              const Vec sv = Vec::Load(srcs.ptrs_[j] + src_index);
+#pragma unroll
+              for (int l = 0; l < width; ++l) {
+                acc[j][l] += static_cast<uint64_t>(common_temp) * sv.lane[l];
+              }
+            }
+          } else {
+            int common_index = aux_part ? (i + srcs.common_extra_) : i;
+            const word *common_ptr = srcs.common_ptr_;
+            if (srcs.orig_ptr_ != nullptr &&
+                prime_index >= srcs.orig_start_ && prime_index < srcs.orig_end_) {
+              common_ptr = srcs.orig_ptr_;
+              common_index = i;
+            }
+            const Vec cv = Vec::Load(common_ptr + common_index);
+#pragma unroll
+            for (int j = 0; j < num_poly; j++) {
+              const Vec sv = Vec::Load(srcs.ptrs_[j] + src_index);
+#pragma unroll
+              for (int l = 0; l < width; ++l) {
+                acc[j][l] += static_cast<uint64_t>(cv.lane[l]) * sv.lane[l];
+              }
+            }
+          }
+          ++term_idx;
+        }(),
+        ...);
+#pragma unroll
+    for (int j = 0; j < num_poly; j++) {
+      const Vec s0 = Vec::Load(src0.ptrs_[j] + src0_index);
+#pragma unroll
+      for (int l = 0; l < width; ++l) {
+        const word prod = basic::ReduceMontgomeryU64(acc[j][l], prime, inv_prime);
+        result[j].lane[l] = basic::Add(s0.lane[l], prod, prime);
+      }
     }
-  }
+    if (c0_ptr != nullptr) {
+      const int c0_idx = aux_part ? (prime_index + c0_extra) : prime_index;
+      const word c0 = basic::StreamingLoadConst(c0_ptr + c0_idx);
+#pragma unroll
+      for (int l = 0; l < width; ++l) {
+        result[0].lane[l] = basic::Add(result[0].lane[l], c0, prime);
+      }
+    }
+  } else {
+#pragma unroll
+    for (int j = 0; j < num_poly; j++) {
+      result[j] = Vec::Load(src0.ptrs_[j] + src0_index);
+    }
+    if (c0_ptr != nullptr) {
+      const int c0_idx = aux_part ? (prime_index + c0_extra) : prime_index;
+      const word c0 = basic::StreamingLoadConst(c0_ptr + c0_idx);
+#pragma unroll
+      for (int l = 0; l < width; ++l) {
+        result[0].lane[l] = basic::Add(result[0].lane[l], c0, prime);
+      }
+    }
 
-  (
-      [&] {
-        const int src_index = aux_part ? (i + srcs.extra_) : i;
-        if constexpr (const_accum) {
-          const int common_index = aux_part ? (prime_index + srcs.common_extra_) : prime_index;
-          const word common_temp =
-              basic::StreamingLoadConst(srcs.common_ptr_ + common_index);
+    (
+        [&] {
+          const int src_index = aux_part ? (i + srcs.extra_) : i;
+          if constexpr (const_accum) {
+            const int common_index = aux_part ? (prime_index + srcs.common_extra_) : prime_index;
+            const word common_temp =
+                basic::StreamingLoadConst(srcs.common_ptr_ + common_index);
 #pragma unroll
-          for (int j = 0; j < num_poly; j++) {
-            const Vec sv = Vec::Load(srcs.ptrs_[j] + src_index);
+            for (int j = 0; j < num_poly; j++) {
+              const Vec sv = Vec::Load(srcs.ptrs_[j] + src_index);
 #pragma unroll
-            for (int l = 0; l < width; ++l) {
-              const word mult =
-                  basic::MultMontgomery(common_temp, sv.lane[l], prime, inv_prime);
-              result[j].lane[l] = basic::Add(result[j].lane[l], mult, prime);
+              for (int l = 0; l < width; ++l) {
+                const word mult =
+                    basic::MultMontgomery(common_temp, sv.lane[l], prime, inv_prime);
+                result[j].lane[l] = basic::Add(result[j].lane[l], mult, prime);
+              }
+            }
+          } else {
+            int common_index = aux_part ? (i + srcs.common_extra_) : i;
+            const word *common_ptr = srcs.common_ptr_;
+            if (srcs.orig_ptr_ != nullptr &&
+                prime_index >= srcs.orig_start_ && prime_index < srcs.orig_end_) {
+              common_ptr = srcs.orig_ptr_;
+              common_index = i;
+            }
+            const Vec cv = Vec::Load(common_ptr + common_index);
+#pragma unroll
+            for (int j = 0; j < num_poly; j++) {
+              const Vec sv = Vec::Load(srcs.ptrs_[j] + src_index);
+#pragma unroll
+              for (int l = 0; l < width; ++l) {
+                const word mult =
+                    basic::MultMontgomery(cv.lane[l], sv.lane[l], prime, inv_prime);
+                result[j].lane[l] = basic::Add(result[j].lane[l], mult, prime);
+              }
             }
           }
-        } else {
-          int common_index = aux_part ? (i + srcs.common_extra_) : i;
-          const word *common_ptr = srcs.common_ptr_;
-          if (srcs.orig_ptr_ != nullptr &&
-              prime_index >= srcs.orig_start_ && prime_index < srcs.orig_end_) {
-            common_ptr = srcs.orig_ptr_;
-            common_index = i;
-          }
-          const Vec cv = Vec::Load(common_ptr + common_index);
-#pragma unroll
-          for (int j = 0; j < num_poly; j++) {
-            const Vec sv = Vec::Load(srcs.ptrs_[j] + src_index);
-#pragma unroll
-            for (int l = 0; l < width; ++l) {
-              const word mult =
-                  basic::MultMontgomery(cv.lane[l], sv.lane[l], prime, inv_prime);
-              result[j].lane[l] = basic::Add(result[j].lane[l], mult, prime);
-            }
-          }
-        }
-      }(),
-      ...);
+        }(),
+        ...);
+  }
 
 #pragma unroll
   for (int j = 0; j < num_poly; j++) {
@@ -2672,14 +3079,13 @@ __global__ void PairPackKernel(OutputPtrList<word, num_poly> dst,
 }
 
 // Fused complex UnpackRI: re = z + cj, im = i * (cj - z) (aliasing-safe).
-template <typename word, int num_poly>
+template <typename word, int num_poly, int width = elem_width<word>>
 __device__ __forceinline__ void UnpackRIImpl(
     OutputPtrList<word, num_poly> dst_re, OutputPtrList<word, num_poly> dst_im,
     const word *primes, const make_signed_t<word> *inv_primes, int num_q_primes,
     const InputPtrList<word, num_poly> z,
     const InputPtrList<word, num_poly> cj,
     const InputPtrList<word, 1> i_unit) {
-  constexpr int width = elem_width<word>;
   using Vec = Coefficients<word, width>;
   const int log_degree = cm_log_degree();
   const int half_degree = 1 << (log_degree - 1);
@@ -2742,8 +3148,9 @@ __global__ void UnpackRIBatchKernel(
     const word *primes, const make_signed_t<word> *inv_primes, int num_q_primes,
     const InputPtrList<word, 1> i_unit) {
   const int b = blockIdx.z;
-  UnpackRIImpl<word, 2>(params.dst_re[b], params.dst_im[b], primes, inv_primes,
-                        num_q_primes, params.z[b], params.cj[b], i_unit);
+  UnpackRIImpl<word, 2, batch_elem_width<word>>(
+      params.dst_re[b], params.dst_im[b], primes, inv_primes, num_q_primes,
+      params.z[b], params.cj[b], i_unit);
 }
 
 // Batched leaf CAccum (+ optional inplace + optional c0 scalar add into bx).
@@ -2777,30 +3184,77 @@ __global__ void CAccumBatchKernel(
       basic::StreamingLoadConst(inv_primes + prime_index);
 
   Vec res0{}, res1{};
-  if (params.inplace) {
-    res0 = Vec::Load(params.dst[b].ptrs_[0] + i);
-    res1 = Vec::Load(params.dst[b].ptrs_[1] + i);
-  }
-  if (params.c0_ptr != nullptr) {
-    const word c0 = basic::StreamingLoadConst(params.c0_ptr + prime_index);
-#pragma unroll
-    for (int l = 0; l < width; ++l) {
-      res0.lane[l] = basic::Add(res0.lane[l], c0, prime);
-    }
-  }
+  if constexpr (std::is_same_v<word, uint32_t>) {
+    uint64_t acc0[width]{}, acc1[width]{};
+    const uint64_t q_shift = static_cast<uint64_t>(prime) << 32;
 #pragma unroll 1
-  for (int t = 0; t < params.num_terms; ++t) {
-    const word c = basic::StreamingLoadConst(params.const_ptr[t] + prime_index);
-    const Vec s0 = Vec::Load(params.src[b][t].ptrs_[0] + i);
-    const Vec s1 = Vec::Load(params.src[b][t].ptrs_[1] + i);
+    for (int t = 0; t < params.num_terms; ++t) {
+      if (t > 0 && (t & 1) == 0) {
 #pragma unroll
-    for (int l = 0; l < width; ++l) {
-      res0.lane[l] = basic::Add(
-          res0.lane[l], basic::MultMontgomery(c, s0.lane[l], prime, inv_prime),
-          prime);
-      res1.lane[l] = basic::Add(
-          res1.lane[l], basic::MultMontgomery(c, s1.lane[l], prime, inv_prime),
-          prime);
+        for (int l = 0; l < width; ++l) {
+          if (acc0[l] >= q_shift) acc0[l] -= q_shift;
+          if (acc1[l] >= q_shift) acc1[l] -= q_shift;
+        }
+      }
+      const uint32_t c = basic::StreamingLoadConst(params.const_ptr[t] + prime_index);
+      const Vec s0 = Vec::Load(params.src[b][t].ptrs_[0] + i);
+      const Vec s1 = Vec::Load(params.src[b][t].ptrs_[1] + i);
+#pragma unroll
+      for (int l = 0; l < width; ++l) {
+        acc0[l] += static_cast<uint64_t>(c) * s0.lane[l];
+        acc1[l] += static_cast<uint64_t>(c) * s1.lane[l];
+      }
+    }
+    if (params.inplace) {
+      const Vec d0 = Vec::Load(params.dst[b].ptrs_[0] + i);
+      const Vec d1 = Vec::Load(params.dst[b].ptrs_[1] + i);
+#pragma unroll
+      for (int l = 0; l < width; ++l) {
+        res0.lane[l] = basic::Add(
+            d0.lane[l], basic::ReduceMontgomeryU64(acc0[l], prime, inv_prime), prime);
+        res1.lane[l] = basic::Add(
+            d1.lane[l], basic::ReduceMontgomeryU64(acc1[l], prime, inv_prime), prime);
+      }
+    } else {
+#pragma unroll
+      for (int l = 0; l < width; ++l) {
+        res0.lane[l] = basic::ReduceMontgomeryU64(acc0[l], prime, inv_prime);
+        res1.lane[l] = basic::ReduceMontgomeryU64(acc1[l], prime, inv_prime);
+      }
+    }
+    if (params.c0_ptr != nullptr) {
+      const word c0 = basic::StreamingLoadConst(params.c0_ptr + prime_index);
+#pragma unroll
+      for (int l = 0; l < width; ++l) {
+        res0.lane[l] = basic::Add(res0.lane[l], c0, prime);
+      }
+    }
+  } else {
+    if (params.inplace) {
+      res0 = Vec::Load(params.dst[b].ptrs_[0] + i);
+      res1 = Vec::Load(params.dst[b].ptrs_[1] + i);
+    }
+    if (params.c0_ptr != nullptr) {
+      const word c0 = basic::StreamingLoadConst(params.c0_ptr + prime_index);
+#pragma unroll
+      for (int l = 0; l < width; ++l) {
+        res0.lane[l] = basic::Add(res0.lane[l], c0, prime);
+      }
+    }
+#pragma unroll 1
+    for (int t = 0; t < params.num_terms; ++t) {
+      const word c = basic::StreamingLoadConst(params.const_ptr[t] + prime_index);
+      const Vec s0 = Vec::Load(params.src[b][t].ptrs_[0] + i);
+      const Vec s1 = Vec::Load(params.src[b][t].ptrs_[1] + i);
+#pragma unroll
+      for (int l = 0; l < width; ++l) {
+        res0.lane[l] = basic::Add(
+            res0.lane[l], basic::MultMontgomery(c, s0.lane[l], prime, inv_prime),
+            prime);
+        res1.lane[l] = basic::Add(
+            res1.lane[l], basic::MultMontgomery(c, s1.lane[l], prime, inv_prime),
+            prime);
+      }
     }
   }
   res0.Store(params.dst[b].ptrs_[0] + i);
@@ -4462,10 +4916,30 @@ void ElementWiseHandler<word>::MultKeyFusedBatch(
                 : ((2u * static_cast<size_t>(num_accum) + (kPerm ? 1u : 0u)) *
                    4u * 256u * sizeof(uint32_t));
         if (bx_packed_meta != nullptr) {
+          if constexpr (kBatch >= 4) {
+            static bool carveout_set_pk = false;
+            if (!carveout_set_pk && !IsGraphCapturing()) {
+              (void)cudaFuncSetAttribute(
+                  kernel::PAccumSeededBatchKernel<kBatch, kRx, kPerm, kAccum,
+                                                  kIdentity, true>,
+                  cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+              carveout_set_pk = true;
+            }
+          }
           kernel::PAccumSeededBatchKernel<kBatch, kRx, kPerm, kAccum, kIdentity, true>
               <<<total_count / (128 * 8), 128, smem_bytes, stream>>>(
                   params, key, primes, inv_primes, param_.GetMuPrimesPtr(np), nq);
         } else {
+          if constexpr (kBatch >= 4) {
+            static bool carveout_set = false;
+            if (!carveout_set && !IsGraphCapturing()) {
+              (void)cudaFuncSetAttribute(
+                  kernel::PAccumSeededBatchKernel<kBatch, kRx, kPerm, kAccum,
+                                                  kIdentity, false>,
+                  cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+              carveout_set = true;
+            }
+          }
           kernel::PAccumSeededBatchKernel<kBatch, kRx, kPerm, kAccum, kIdentity, false>
               <<<total_count / (128 * 8), 128, smem_bytes, stream>>>(
                   params, key, primes, inv_primes, param_.GetMuPrimesPtr(np), nq);
@@ -4788,7 +5262,7 @@ void ElementWiseHandler<word>::MultKeyFusedSumBatchSeeded(
         if (params.bx_packed_meta[s] != nullptr) any_packed_step = true;
       }
       if (any_packed_step) {
-        if constexpr (kBatch >= 4) {
+        if constexpr (kBatch >= 2) {
           static bool carveout_set_pk = false;
           if (!carveout_set_pk && !IsGraphCapturing()) {
             (void)cudaFuncSetAttribute(
@@ -4802,7 +5276,7 @@ void ElementWiseHandler<word>::MultKeyFusedSumBatchSeeded(
             <<<batch_grid, kThreads, smem_bytes, ActiveStream()>>>(
                 params, primes, inv_primes, mu_primes, nq);
       } else {
-        if constexpr (kBatch >= 4) {
+        if constexpr (kBatch >= 2) {
           static bool carveout_set = false;
           if (!carveout_set && !IsGraphCapturing()) {
             (void)cudaFuncSetAttribute(
@@ -5363,7 +5837,7 @@ void ElementWiseHandler<word>::UnpackRIBatch(
   const int num_q = np.GetNumQ();
   const int q_size = num_q * param_.degree_;
   const int blocks = np.GetNumTotal() * param_.degree_ /
-                     (kernel_block_dim_ * kernel::elem_width<word>);
+                     (kernel_block_dim_ * kernel::batch_elem_width<word>);
   const cudaStream_t stream = ActiveStream();
   InputPtrList<word, 1> iu(src_i_unit);
   iu.extra_ = src_i_unit.QSize() - q_size;

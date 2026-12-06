@@ -94,7 +94,9 @@ struct NTTLaunchConfig {
                                   : CHEDDAR_NTT16_INV_P2_BATCH;
   }
 
-  CHEDDAR_NTT_HD static constexpr int LsbSize() { return 32; }
+  CHEDDAR_NTT_HD static constexpr int LsbSize() {
+    return log_degree >= 12 ? 256 : 32;
+  }
   CHEDDAR_NTT_HD static constexpr bool OFTwiddle() { return true; }
   CHEDDAR_NTT_HD static constexpr int BlockDim() {
     return 1 << (RadixStages() - StageMerging() + LogWarpBatching());

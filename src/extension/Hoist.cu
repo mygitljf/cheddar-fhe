@@ -339,10 +339,12 @@ __global__ void BSSeededKernel(
       pseudo[v] = __ldg(input_bx_pseudo_modup + i + v * 32);
   }
 
+  const uint64_t q_shift = static_cast<uint64_t>(q) << 32;
+
 #pragma unroll 1
   for (int k = 0; k < num_rotations; ++k) {
-    uint32_t rb[8] = {};
-    uint32_t ra[8] = {};
+    uint64_t rb_acc[8] = {};
+    uint64_t ra_acc[8] = {};
     const size_t key_i = i + (prime_index >= num_q_primes ? pack.key_extra[k] : 0);
     const size_t absolute = key_i + (size_t(pack.prime_offset) << log_degree);
     const uint32_t counter =
@@ -368,6 +370,15 @@ __global__ void BSSeededKernel(
 #pragma unroll 1
     for (int j = 0; j < padded; ++j) {
       if (j >= num_accum) break;
+      if constexpr (padded > 4) {
+        if (j == 4) {
+#pragma unroll
+          for (int v = 0; v < 8; ++v) {
+            if (rb_acc[v] >= q_shift) rb_acc[v] -= q_shift;
+            if (ra_acc[v] >= q_shift) ra_acc[v] -= q_shift;
+          }
+        }
+      }
       uint32_t random[8];
       const uint32_t *ka_base = pack.key_a[k][j];
       if (ka_base != nullptr) {
@@ -395,9 +406,15 @@ __global__ void BSSeededKernel(
         } else {
           b = __ldg(kb_ptr + v * 32);
         }
-        rb[v] = basic::Add(rb[v], basic::MultMontgomery(m, b, q, qi), q);
-        ra[v] = basic::Add(ra[v], basic::MultMontgomery(m, random[v], q, qi), q);
+        rb_acc[v] += static_cast<uint64_t>(m) * b;
+        ra_acc[v] += static_cast<uint64_t>(m) * random[v];
       }
+    }
+    uint32_t rb[8], ra[8];
+#pragma unroll
+    for (int v = 0; v < 8; ++v) {
+      rb[v] = basic::ReduceMontgomeryU64(rb_acc[v], q, qi);
+      ra[v] = basic::ReduceMontgomeryU64(ra_acc[v], q, qi);
     }
     if (prime_index < num_q_primes) {
 #pragma unroll
@@ -412,6 +429,7 @@ __global__ void BSSeededKernel(
         ~255u;
     const size_t out_base =
         (static_cast<size_t>(prime_index) << log_degree) + dst_tile_x + lane;
+    uint32_t dl_pack0 = 0u, dl_pack1 = 0u;
 #pragma unroll
     for (int v = 0; v < 8; ++v) {
       const uint32_t x = src_x0 + static_cast<uint32_t>(v * 32 + lane);
@@ -419,6 +437,8 @@ __global__ void BSSeededKernel(
           basic::BitReverse((basic::BitReverse(x, log_degree + 1) + 1u) * gf - 1u,
                             log_degree + 1) &
           255u;
+      if (v < 4) dl_pack0 |= (dst_local << (v * 8));
+      else dl_pack1 |= (dst_local << ((v - 4) * 8));
       s_perm[dst_local] = rb[v];
     }
     __syncwarp();
@@ -428,11 +448,9 @@ __global__ void BSSeededKernel(
     __syncwarp();
 #pragma unroll
     for (int v = 0; v < 8; ++v) {
-      const uint32_t x = src_x0 + static_cast<uint32_t>(v * 32 + lane);
       const uint32_t dst_local =
-          basic::BitReverse((basic::BitReverse(x, log_degree + 1) + 1u) * gf - 1u,
-                            log_degree + 1) &
-          255u;
+          (v < 4) ? ((dl_pack0 >> (v * 8)) & 255u)
+                  : ((dl_pack1 >> ((v - 4) * 8)) & 255u);
       s_perm[dst_local] = ra[v];
     }
     __syncwarp();
@@ -1136,12 +1154,38 @@ void HoistHandler<word>::BSFusedKeyMult(
         auto launch_bs_seeded = [&](auto pad_tag, auto orig_tag) {
           constexpr int kPad = decltype(pad_tag)::value;
           constexpr bool kOrig = decltype(orig_tag)::value;
+          auto maybe_set_carveout = [](auto *fn) {
+            if constexpr (kPad >= 2) {
+              static bool configured = false;
+              if (!configured && !IsGraphCapturing()) {
+                static const bool enable_carveout = []() {
+                  const char *env = std::getenv("CHEDDAR_BS_CARVEOUT");
+                  if (env != nullptr && env[0] != '\0')
+                    return std::atoi(env) != 0;
+                  int dev = 0;
+                  cudaDeviceProp prop{};
+                  if (cudaGetDevice(&dev) == cudaSuccess &&
+                      cudaGetDeviceProperties(&prop, dev) == cudaSuccess) {
+                    return prop.major >= 12;
+                  }
+                  return false;
+                }();
+                if (enable_carveout) {
+                  cudaFuncSetAttribute(
+                      fn, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+                }
+                configured = true;
+              }
+            }
+          };
           if (any_packed_bx) {
+            maybe_set_carveout(kernel::BSSeededKernel<kPad, kOrig, true>);
             kernel::BSSeededKernel<kPad, kOrig, true>
                 <<<coalesced_blocks, 128, smem_bytes, stream>>>(
                     num_accum, batch_rotations, primes, inv_primes, mu_primes,
                     num_q_primes, input_bx_pseudo_modup.data(), batch_pack);
           } else {
+            maybe_set_carveout(kernel::BSSeededKernel<kPad, kOrig, false>);
             kernel::BSSeededKernel<kPad, kOrig, false>
                 <<<coalesced_blocks, 128, smem_bytes, stream>>>(
                     num_accum, batch_rotations, primes, inv_primes, mu_primes,

@@ -102,6 +102,7 @@ class Context {
   // memory_pool_).
   mutable DeviceVector<word> ks_modup_arena_;
   mutable DeviceVector<word> ks_accum_arena_;
+  mutable DeviceVector<word> ks_tensor_arena_;
   // Persistent bounded LRU CUDA Graph cache for EvalPoly (declared last so it
   // tears down before memory_pool_).
   mutable std::shared_ptr<void> shared_poly_graph_cache_;
@@ -524,6 +525,14 @@ class Context {
                         const word *orig_ax = nullptr,
                         int permute_amount = 0, bool accumulate = false,
                         const word *identity_ax = nullptr) const;
+  void MultKeyNoModDownToViews(
+      std::vector<DvView<word>> &accum_views,
+      const std::vector<DvConstView<word>> &a_modup_views,
+      const NPInfo &a_orig_np, const Evk &key,
+      const ModUpOriginalSlices<word> *original_slices = nullptr,
+      const word *p_prod = nullptr, const word *orig_bx = nullptr,
+      const word *orig_ax = nullptr, int permute_amount = 0,
+      bool accumulate = false, const word *identity_ax = nullptr) const;
   void MultKeyNoModDown(Ct &accum, const Ct &a, const Evk &key,
                         int permute_amount = 0,
                         bool add_identity = false) const;
@@ -531,6 +540,16 @@ class Context {
                              const std::vector<const Ct *> &cts,
                              const Evk &key, int permute_amount = 0,
                              bool add_identity = false) const;
+  void MultKeyNoModDownBatchToViews(
+      std::vector<std::vector<DvView<word>>> &accum_views,
+      std::vector<Ct> &fallback_accum, const std::vector<const Ct *> &cts,
+      const Evk &key, int permute_amount = 0,
+      bool add_identity = false) const;
+  void RelinearizeRescaleBatchViews(
+      std::vector<Ct *> &res,
+      const std::vector<std::vector<DvView<word>>> &tensor_views,
+      const NPInfo &r_np, const std::vector<double> &scales,
+      const std::vector<int> &num_slots, const Evk &key) const;
 
   // Hybrid Hot-EVK cache promotion (INN-W2B-1A): lazily materializes ax_ for
   // frequently reused seeded EVKs within CHEDDAR_HOT_EVK_BUDGET_MB while

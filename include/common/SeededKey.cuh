@@ -121,6 +121,59 @@ __device__ __forceinline__ uint32_t ReduceRaw64(uint64_t raw, uint32_t q,
                          static_cast<uint32_t>(raw >> 32), q, mu);
 }
 
+// Hot-path ChaCha block with compile-time retry == 0: unrolls all 4 double-
+// rounds for ChaCha8 to eliminate loop control and fold x[14]=x[15]=0 in r=0.
+__host__ __device__ __forceinline__ void BlockZeroRetry(
+    uint32_t x[16], const uint32_t seed[8], uint32_t counter, uint32_t domain) {
+  x[0] = 0x61707865u;
+  x[1] = 0x3320646eu;
+  x[2] = 0x79622d32u;
+  x[3] = 0x6b206574u;
+  x[4] = seed[0];
+  x[5] = seed[1];
+  x[6] = seed[2];
+  x[7] = seed[3];
+  x[8] = seed[4];
+  x[9] = seed[5];
+  x[10] = seed[6];
+  x[11] = seed[7];
+  x[12] = counter;
+  x[13] = domain;
+  x[14] = 0u;
+  x[15] = 0u;
+#if defined(__CUDA_ARCH__)
+#if CHEDDAR_SEEDED_CHACHA_ROUNDS == 8
+#pragma unroll
+#else
+#pragma unroll 1
+#endif
+#endif
+  for (int r = 0; r < CHEDDAR_SEEDED_CHACHA_ROUNDS / 2; ++r) {
+    Quarter(x[0], x[4], x[8], x[12]);
+    Quarter(x[1], x[5], x[9], x[13]);
+    Quarter(x[2], x[6], x[10], x[14]);
+    Quarter(x[3], x[7], x[11], x[15]);
+    Quarter(x[0], x[5], x[10], x[15]);
+    Quarter(x[1], x[6], x[11], x[12]);
+    Quarter(x[2], x[7], x[8], x[13]);
+    Quarter(x[3], x[4], x[9], x[14]);
+  }
+  x[0] += 0x61707865u;
+  x[1] += 0x3320646eu;
+  x[2] += 0x79622d32u;
+  x[3] += 0x6b206574u;
+  x[4] += seed[0];
+  x[5] += seed[1];
+  x[6] += seed[2];
+  x[7] += seed[3];
+  x[8] += seed[4];
+  x[9] += seed[5];
+  x[10] += seed[6];
+  x[11] += seed[7];
+  x[12] += counter;
+  x[13] += domain;
+}
+
 // Fast 8-sample generator using precomputed mu = floor((2^64 - 1) / q).
 // Because r = (2^64 - 1) % q < q < 2^32, limit = mu * q always has
 // upper 32 bits equal to 0xFFFFFFFFu and lower 32 bits equal to
@@ -131,7 +184,7 @@ __device__ __forceinline__ void Random8WithMuFast(uint32_t values[8],
                                                   uint32_t domain, uint32_t q,
                                                   uint64_t mu) {
   uint32_t block[16];
-  Block(block, seed, counter, domain);
+  BlockZeroRetry(block, seed, counter, domain);
   // limit = mu * q always has upper 32 bits == 0xFFFFFFFFu, so raw >= limit
   // implies hi == 0xFFFFFFFFu (prob <= 8 / 2^32 ~ 1.86e-9 across all 8 lanes).
   const bool any_hi_max =

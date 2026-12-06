@@ -1324,8 +1324,9 @@ void ModSwitchHandler<word>::ModDownBatchWorker(
           : (type == ModDownType::Rescale
                  ? rescale_inv_prime_prod_.ConstView()
                  : mod_down_rescale_inv_prime_prod_.ConstView());
+  const bool has_restore = (rescale_restore_end_ > rescale_restore_start_);
   DvConstView<word> padding =
-      type == ModDownType::ModDown
+      (type == ModDownType::ModDown || !has_restore)
           ? DvConstView<word>(nullptr, 0)
           : (type == ModDownType::Rescale ? rescale_padding_.ConstView()
                                           : mod_down_rescale_padding_.ConstView());
@@ -1487,12 +1488,13 @@ void ModSwitchHandler<word>::ModDownWorker(DvView<word> &dst,
            : (type == ModDownType::Rescale
                   ? rescale_inv_prime_prod_.ConstView()
                   : mod_down_rescale_inv_prime_prod_.ConstView()));
+  const bool has_restore = (rescale_restore_end_ > rescale_restore_start_);
   DvConstView<word> src2_padding(
-      (type == ModDownType::ModDown
-           ? DvConstView<word>(nullptr, 0, 0)
-           : (type == ModDownType::Rescale
-                  ? rescale_padding_.ConstView()
-                  : mod_down_rescale_padding_.ConstView())));
+      (type == ModDownType::ModDown || !has_restore)
+          ? DvConstView<word>(nullptr, 0, 0)
+          : (type == ModDownType::Rescale
+                 ? rescale_padding_.ConstView()
+                 : mod_down_rescale_padding_.ConstView()));
 
   // Prepared offseted src2
   int src2_offset = Max(0, np_src.num_ter_ - np_dst.num_ter_);

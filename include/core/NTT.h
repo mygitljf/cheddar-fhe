@@ -32,6 +32,8 @@ class NTTHandler {
   Dv twiddle_factors_msb_;
   Dv inv_twiddle_factors_;
   Dv inv_twiddle_factors_msb_;
+  Dv twiddle_factors_shoup_;
+  Dv inv_twiddle_factors_shoup_;
   Dv inv_degree_;
   Dv inv_degree_mont_;
   Dv montgomery_converter_;

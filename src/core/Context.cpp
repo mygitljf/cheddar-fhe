@@ -149,7 +149,13 @@ size_t ComputeKsL2TileBatch(size_t total_B, int num_q, int num_aux,
     if (env == nullptr || env[0] == '\0') return true;
     return std::atoi(env) != 0;
   }();
-  const bool use_joint = joint_modup_accum || force_joint;
+  static const int joint_min_q = []() -> int {
+    const char *env = std::getenv("CHEDDAR_W8_KS_L2_JOINT_MIN_Q");
+    if (env == nullptr || env[0] == '\0') return 0;
+    return std::atoi(env);
+  }();
+  const bool use_joint =
+      joint_modup_accum || (force_joint && num_q >= joint_min_q);
   const size_t factor =
       use_joint
           ? static_cast<size_t>(active_digits + 2)
@@ -1163,8 +1169,85 @@ void Context<word>::MultKey(Ct &res, const Ct &a, const Evk &key,
   const auto &mod_switcher =
       level == -1 ? GetDtSModSwitchHandler() : mod_switch_handlers_.at(level);
 
+  const int prime_offset =
+      ((level == -1) ? 0 : (param_.GetMaxNumTer() - np.num_ter_));
+  const int padded_num_q = num_q + prime_offset;
+  const int beta = DivCeil(padded_num_q, num_aux);
+  int active_count = 0;
+  for (int i = 0; i < beta; ++i) {
+    if (Min((i + 1) * num_aux, padded_num_q) > prime_offset) ++active_count;
+  }
+  const NPInfo np_accum(np.num_main_, np.num_ter_, num_aux);
+  const bool use_arena =
+      !IsGraphCapturing() && np.num_aux_ == 0 && active_count > 0 && active_count <= 5;
+
   Ct accum;
-  MultKeyNoModDown(accum, a, key, permute_amount, add_identity);
+  const word *source_ptrs[2] = {nullptr, nullptr};
+  if (use_arena) {
+    const size_t poly_words =
+        static_cast<size_t>(num_q + num_aux) * param_.degree_;
+    const size_t modup_words = static_cast<size_t>(active_count) * poly_words;
+    if (ks_modup_arena_.size() < modup_words)
+      ks_modup_arena_.ResetSize(static_cast<int>(modup_words));
+    if (ks_accum_arena_.size() < 2u * poly_words)
+      ks_accum_arena_.ResetSize(static_cast<int>(2u * poly_words));
+    word *modup_ptr = ks_modup_arena_.data();
+    word *acc_ptr = ks_accum_arena_.data();
+
+    std::vector<DvView<word>> mod_up_views;
+    std::vector<DvConstView<word>> mod_up_const_views;
+    mod_up_views.reserve(beta);
+    mod_up_const_views.reserve(beta);
+    size_t slot = 0;
+    for (int i = 0; i < beta; ++i) {
+      if (Min((i + 1) * num_aux, padded_num_q) <= prime_offset) {
+        mod_up_views.emplace_back(nullptr, 0, 0);
+        mod_up_const_views.emplace_back(nullptr, 0, 0);
+      } else {
+        mod_up_views.emplace_back(modup_ptr + slot * poly_words,
+                                  static_cast<int>(poly_words),
+                                  num_aux * param_.degree_);
+        mod_up_const_views.emplace_back(modup_ptr + slot * poly_words,
+                                        static_cast<int>(poly_words),
+                                        num_aux * param_.degree_);
+        ++slot;
+      }
+    }
+    DvConstView<word> p_prod =
+        (level == -1) ? p_prod_dts_.ConstView(0) : GetPProd(np);
+    ModUpOriginalSlices<word> original_slices;
+    const bool use_original = CanUseHoistOriginalSlices<word>(
+        level, beta, prime_offset, num_aux, param_.degree_, key.IsSeeded());
+    const ModUpOriginalSlices<word> *os_ptr = nullptr;
+    const DvConstView<word> src_poly =
+        a.HasRx() ? a.RxConstView() : a.AxConstView();
+    if (use_original) {
+      original_slices = mod_switcher.ModUpForHoist(mod_up_views, src_poly,
+                                                   cudaStreamLegacy);
+      os_ptr = &original_slices;
+    } else {
+      mod_switcher.ModUp(mod_up_views, src_poly);
+    }
+    std::vector<DvView<word>> accum_views;
+    accum_views.reserve(2);
+    accum_views.emplace_back(acc_ptr, static_cast<int>(poly_words),
+                             num_aux * param_.degree_);
+    accum_views.emplace_back(acc_ptr + poly_words, static_cast<int>(poly_words),
+                             num_aux * param_.degree_);
+    const word *orig_ax = a.HasRx() ? a.AxConstView().data() : nullptr;
+    const word *id_ax = (!a.HasRx() && add_identity && permute_amount != 0)
+                            ? a.AxConstView().data()
+                            : nullptr;
+    MultKeyNoModDownToViews(accum_views, mod_up_const_views, np, key, os_ptr,
+                            p_prod.data(), a.BxConstView().data(), orig_ax,
+                            permute_amount, false, id_ax);
+    source_ptrs[0] = acc_ptr;
+    source_ptrs[1] = acc_ptr + poly_words;
+  } else {
+    MultKeyNoModDown(accum, a, key, permute_amount, add_identity);
+    source_ptrs[0] = accum.BxConstView().data();
+    source_ptrs[1] = accum.AxConstView().data();
+  }
 
   // Prepare result
   res.RemoveRx();
@@ -1176,9 +1259,8 @@ void Context<word>::MultKey(Ct &res, const Ct &a, const Evk &key,
   auto res_ax_view = res.AxView();
   const DvView<word> result_views[2] = {res_bx_view, res_ax_view};
   word *result_ptrs[2] = {res_bx_view.data(), res_ax_view.data()};
-  const word *source_ptrs[2] = {accum.BxConstView().data(),
-                                accum.AxConstView().data()};
-  mod_switcher.ModDownBatch(result_views, result_ptrs, source_ptrs, 2, accum.GetNP());
+  mod_switcher.ModDownBatch(result_views, result_ptrs, source_ptrs, 2,
+                            use_arena ? np_accum : accum.GetNP());
 }
 
 template <typename word>
@@ -1230,13 +1312,17 @@ void Context<word>::MultKeyBatch(std::vector<Ct *> &res,
     }
   }
 
-  std::vector<Ct> accum;
-  MultKeyNoModDownBatch(accum, cts, key, permute_amount, add_identity);
+  std::vector<std::vector<DvView<word>>> accum_views;
+  std::vector<Ct> fallback_accum;
+  MultKeyNoModDownBatchToViews(accum_views, fallback_accum, cts, key,
+                               permute_amount, add_identity);
 
   int level = param_.NPToLevel(np);
-  AdjustLevelForMultKey(level, np.GetNumQ(), key.GetNP().num_aux_);
+  const int num_aux = key.GetNP().num_aux_;
+  AdjustLevelForMultKey(level, np.GetNumQ(), num_aux);
   const auto &switcher = level == -1 ? GetDtSModSwitchHandler()
                                      : mod_switch_handlers_.at(level);
+  const NPInfo np_accum(np.num_main_, np.num_ter_, num_aux);
   std::vector<DvView<word>> views;
   std::vector<word *> dst;
   std::vector<const word *> src;
@@ -1254,11 +1340,11 @@ void Context<word>::MultKeyBatch(std::vector<Ct *> &res,
     views.push_back(ax);
     dst.push_back(bx.data());
     dst.push_back(ax.data());
-    src.push_back(accum[i].BxConstView().data());
-    src.push_back(accum[i].AxConstView().data());
+    src.push_back(accum_views[i][0].data());
+    src.push_back(accum_views[i][1].data());
   }
   switcher.ModDownBatch(views.data(), dst.data(), src.data(),
-                        static_cast<int>(dst.size()), accum[0].GetNP());
+                        static_cast<int>(dst.size()), np_accum);
 }
 
 template <typename word>
@@ -1468,12 +1554,39 @@ void Context<word>::HoistRotateSumBatch(
   size_t nonzero_steps = 0;
   for (int distance : normalized)
     if (distance != 0) ++nonzero_steps;
-  // Always use L2-bounded tiling (b_tile = 4 at L=12..14) so ModUp+accum stay
-  // inside 72 MiB L2 and avoid kBatch=8 L2 thrash (+39% on B=8 K=15 at L=14).
-  const size_t b_tile = std::min<size_t>(
-      8, ComputeKsL2TileBatch(cts.size(), np.GetNumQ(), num_aux,
-                              static_cast<int>(active_digits.size()),
-                              param_.degree_, sizeof(word), true));
+  // Fused sum (MultKeyFusedSumBatchSeededKernel) streams ModUp across all steps
+  // and only writes accum at the end, so ModUp and accum do not compete in L2.
+  // Capping b_tile at 4 unlocks kBatch=4 on 4090 (72 MiB L2: -24 ms/L) while
+  // keeping PRO 6000 (128 MiB L2) at optimal kBatch=4 (avoids kBatch=8 thrash).
+  static const bool fused_sum_joint = []() -> bool {
+    const char *env = std::getenv("CHEDDAR_FUSED_SUM_JOINT");
+    if (env == nullptr || env[0] == '\0') return false;
+    return std::atoi(env) != 0;
+  }();
+  static const size_t fused_sum_max_b = []() -> size_t {
+    const char *env = std::getenv("CHEDDAR_FUSED_SUM_MAX_B");
+    if (env == nullptr || env[0] == '\0') return 4;
+    const int v = std::atoi(env);
+    return (v >= 2 && v <= 8) ? static_cast<size_t>(v) : 4;
+  }();
+  size_t b_tile = 0;
+  if (!fused_sum_joint && (fused_stored || fused_seeded)) {
+    const size_t budget = KsL2TileBudgetBytes();
+    const size_t poly_bytes = static_cast<size_t>(np.GetNumQ() + num_aux) *
+                              static_cast<size_t>(param_.degree_) * sizeof(word);
+    const size_t factor =
+        active_digits.size() > 2 ? active_digits.size() : size_t(2);
+    const size_t per_ct = factor * poly_bytes;
+    const size_t tile =
+        (budget == 0 || per_ct == 0) ? cts.size() : FloorPow2Tile(budget / per_ct);
+    b_tile = std::min<size_t>(fused_sum_max_b, std::min(tile, cts.size()));
+  } else {
+    b_tile = std::min<size_t>(
+        fused_sum_max_b,
+        ComputeKsL2TileBatch(cts.size(), np.GetNumQ(), num_aux,
+                             static_cast<int>(active_digits.size()),
+                             param_.degree_, sizeof(word), true));
+  }
 
   for (size_t base = 0; base < cts.size(); base += b_tile) {
     const size_t chunk = std::min(b_tile, cts.size() - base);
@@ -1736,15 +1849,13 @@ void Context<word>::HoistRotateSumBatch(
 }
 
 template <typename word>
-void Context<word>::MultKeyNoModDown(Ct &accum, const std::vector<Dv> &a_modup,
-                                     const Ct &a_orig, const Evk &key,
-                                     const ModUpOriginalSlices<word> *original_slices,
-                                     const word *p_prod,
-                                     const word *orig_bx,
-                                     const word *orig_ax,
-                                     int permute_amount, bool accumulate,
-                                     const word *identity_ax) const {
-  NPInfo a_orig_np = a_orig.GetNP();
+void Context<word>::MultKeyNoModDownToViews(
+    std::vector<DvView<word>> &accum_views,
+    const std::vector<DvConstView<word>> &a_modup_views,
+    const NPInfo &a_orig_np, const Evk &key,
+    const ModUpOriginalSlices<word> *original_slices, const word *p_prod,
+    const word *orig_bx, const word *orig_ax, int permute_amount,
+    bool accumulate, const word *identity_ax) const {
   int level = param_.NPToLevel(a_orig_np);
   int num_main = a_orig_np.num_main_;
   int num_ter = a_orig_np.num_ter_;
@@ -1753,22 +1864,14 @@ void Context<word>::MultKeyNoModDown(Ct &accum, const std::vector<Dv> &a_modup,
   AdjustLevelForMultKey(level, num_q, num_aux);
   int prime_offset = ((level == -1) ? 0 : (param_.GetMaxNumTer() - num_ter));
 
-  AssertTrue(&accum != &a_orig,
-             "In-place operation is not supported for MultKeyNoModDown");
-
   int padded_num_q = num_q + prime_offset;
   int beta = DivCeil(padded_num_q, num_aux);
 
-  AssertTrue(key.GetBeta() >= beta && static_cast<int>(a_modup.size()) == beta,
+  AssertTrue(key.GetBeta() >= beta &&
+                 static_cast<int>(a_modup_views.size()) == beta,
              "Beta mismatch");
 
   NPInfo np(num_main, num_ter, num_aux);
-  accum.RemoveRx();
-  accum.ModifyNP(np);
-  accum.SetScale(a_orig.GetScale());
-  accum.SetNumSlots(a_orig.GetNumSlots());
-
-  std::vector<DvView<word>> accum_views = accum.ViewVector();
   std::vector<std::vector<DvConstView<word>>> key_views;
   std::vector<DvConstView<word>> modup_view;
 
@@ -1787,7 +1890,7 @@ void Context<word>::MultKeyNoModDown(Ct &accum, const std::vector<Dv> &a_modup,
       if (prime_index_end <= prime_offset) continue;
       seeded_bx.push_back(
           EvkBxViewForConsumer(key, i, prime_offset, param_.degree_));
-      seeded_modup.push_back(a_modup.at(i).ConstView(num_aux * param_.degree_));
+      seeded_modup.push_back(a_modup_views.at(i));
       std::array<uint32_t, 8> seed{};
       for (int j = 0; j < 8; ++j) seed[j] = key.Seed()[j];
       seeded_seeds.push_back(seed);
@@ -1803,9 +1906,6 @@ void Context<word>::MultKeyNoModDown(Ct &accum, const std::vector<Dv> &a_modup,
     return;
   }
 
-  // PERSEUS-T2: seeded keys regenerate ax into short-lived scratch limbs.
-  // bx remains resident and the scratch is released after the asynchronous
-  // accumulation, so setup never retains the second EVK polynomial.
   std::vector<Dv> seeded_ax;
   if (key.IsSeeded()) seeded_ax.reserve(beta);
   std::vector<int> active_digits;
@@ -1831,7 +1931,7 @@ void Context<word>::MultKeyNoModDown(Ct &accum, const std::vector<Dv> &a_modup,
     } else {
       key_views.push_back(key.ConstViewVector(i, prime_offset));
     }
-    modup_view.push_back(a_modup.at(i).ConstView(num_aux * param_.degree_));
+    modup_view.push_back(a_modup_views.at(i));
     active_digits.push_back(i);
   }
   if ((p_prod != nullptr || permute_amount != 0) &&
@@ -1844,6 +1944,36 @@ void Context<word>::MultKeyNoModDown(Ct &accum, const std::vector<Dv> &a_modup,
     elem_handler_.PAccum(accum_views, np, key_views, modup_view, original_slices,
                          original_slices != nullptr ? &active_digits : nullptr);
   }
+}
+
+template <typename word>
+void Context<word>::MultKeyNoModDown(Ct &accum, const std::vector<Dv> &a_modup,
+                                     const Ct &a_orig, const Evk &key,
+                                     const ModUpOriginalSlices<word> *original_slices,
+                                     const word *p_prod,
+                                     const word *orig_bx,
+                                     const word *orig_ax,
+                                     int permute_amount, bool accumulate,
+                                     const word *identity_ax) const {
+  NPInfo a_orig_np = a_orig.GetNP();
+  int num_aux = key.GetNP().num_aux_;
+  AssertTrue(&accum != &a_orig,
+             "In-place operation is not supported for MultKeyNoModDown");
+  NPInfo np(a_orig_np.num_main_, a_orig_np.num_ter_, num_aux);
+  accum.RemoveRx();
+  accum.ModifyNP(np);
+  accum.SetScale(a_orig.GetScale());
+  accum.SetNumSlots(a_orig.GetNumSlots());
+  std::vector<DvView<word>> accum_views = accum.ViewVector();
+  std::vector<DvConstView<word>> modup_views;
+  modup_views.reserve(a_modup.size());
+  for (const auto &v : a_modup) {
+    modup_views.push_back(v.size() > 0 ? v.ConstView(num_aux * param_.degree_)
+                                       : DvConstView<word>(nullptr, 0, 0));
+  }
+  MultKeyNoModDownToViews(accum_views, modup_views, a_orig_np, key,
+                          original_slices, p_prod, orig_bx, orig_ax,
+                          permute_amount, accumulate, identity_ax);
 }
 
 template <typename word>
@@ -1868,20 +1998,55 @@ void Context<word>::MultKeyNoModDown(Ct &accum, const Ct &a,
   const auto &mod_switcher =
       level == -1 ? GetDtSModSwitchHandler() : mod_switch_handlers_.at(level);
 
-  // Mod-up result preparation
+  int active_count = 0;
+  for (int i = 0; i < beta; ++i) {
+    if (Min((i + 1) * num_aux, padded_num_q) > prime_offset) ++active_count;
+  }
+
+  // Mod-up result preparation (reusing ks_modup_arena_ outside graph capture)
+  const size_t poly_words =
+      static_cast<size_t>(num_q + num_aux) * param_.degree_;
+  const bool use_modup_arena = !IsGraphCapturing();
   std::vector<Dv> mod_up_result;
   std::vector<DvView<word>> mod_up_result_view;
-  mod_up_result.reserve(beta);
+  std::vector<DvConstView<word>> mod_up_const_views;
   mod_up_result_view.reserve(beta);
-  for (int i = 0; i < beta; i++) {
-    int prime_index_end = Min((i + 1) * num_aux, padded_num_q);
-    if (prime_index_end <= prime_offset) {
-      mod_up_result.emplace_back(0);
-      mod_up_result_view.push_back(mod_up_result[i].View(0));
-    } else {
-      mod_up_result.emplace_back((num_q + num_aux) * param_.degree_);
-      mod_up_result_view.push_back(
-          mod_up_result[i].View(num_aux * param_.degree_));
+  mod_up_const_views.reserve(beta);
+  if (use_modup_arena) {
+    const size_t need_words = static_cast<size_t>(active_count) * poly_words;
+    if (ks_modup_arena_.size() < need_words)
+      ks_modup_arena_.ResetSize(static_cast<int>(need_words));
+    word *arena_ptr = ks_modup_arena_.data();
+    size_t slot = 0;
+    for (int i = 0; i < beta; ++i) {
+      if (Min((i + 1) * num_aux, padded_num_q) <= prime_offset) {
+        mod_up_result_view.emplace_back(nullptr, 0, 0);
+        mod_up_const_views.emplace_back(nullptr, 0, 0);
+      } else {
+        mod_up_result_view.emplace_back(arena_ptr + slot * poly_words,
+                                        static_cast<int>(poly_words),
+                                        num_aux * param_.degree_);
+        mod_up_const_views.emplace_back(arena_ptr + slot * poly_words,
+                                        static_cast<int>(poly_words),
+                                        num_aux * param_.degree_);
+        ++slot;
+      }
+    }
+  } else {
+    mod_up_result.reserve(beta);
+    for (int i = 0; i < beta; i++) {
+      int prime_index_end = Min((i + 1) * num_aux, padded_num_q);
+      if (prime_index_end <= prime_offset) {
+        mod_up_result.emplace_back(0);
+        mod_up_result_view.push_back(mod_up_result[i].View(0));
+        mod_up_const_views.emplace_back(nullptr, 0, 0);
+      } else {
+        mod_up_result.emplace_back(static_cast<int>(poly_words));
+        mod_up_result_view.push_back(
+            mod_up_result[i].View(num_aux * param_.degree_));
+        mod_up_const_views.push_back(
+            mod_up_result[i].ConstView(num_aux * param_.degree_));
+      }
     }
   }
 
@@ -1892,11 +2057,13 @@ void Context<word>::MultKeyNoModDown(Ct &accum, const Ct &a,
   const bool use_original = CanUseHoistOriginalSlices<word>(
       level, beta, prime_offset, num_aux, param_.degree_, key.IsSeeded());
 
-  int active_count = 0;
-  for (int i = 0; i < beta; ++i) {
-    if (Min((i + 1) * num_aux, padded_num_q) > prime_offset) ++active_count;
-  }
   const bool can_fuse = (active_count > 0 && active_count <= 5);
+  NPInfo np(a_np.num_main_, a_np.num_ter_, num_aux);
+  accum.RemoveRx();
+  accum.ModifyNP(np);
+  accum.SetScale(a.GetScale());
+  accum.SetNumSlots(a.GetNumSlots());
+  std::vector<DvView<word>> accum_views = accum.ViewVector();
 
   // relinearization or simple mult-key
   if (a.HasRx()) {
@@ -1909,11 +2076,11 @@ void Context<word>::MultKeyNoModDown(Ct &accum, const Ct &a,
       mod_switcher.ModUp(mod_up_result_view, a.RxConstView());
     }
     if (can_fuse) {
-      MultKeyNoModDown(accum, mod_up_result, a, key, os_ptr, p_prod.data(),
-                       a.BxConstView().data(), a.AxConstView().data(),
-                       permute_amount);
+      MultKeyNoModDownToViews(accum_views, mod_up_const_views, a_np, key, os_ptr,
+                              p_prod.data(), a.BxConstView().data(),
+                              a.AxConstView().data(), permute_amount);
     } else {
-      MultKeyNoModDown(accum, mod_up_result, a, key, os_ptr);
+      MultKeyNoModDownToViews(accum_views, mod_up_const_views, a_np, key, os_ptr);
       DvView<word> accum_bx_view(accum.bx_.data(), num_q * param_.degree_, 0);
       DvView<word> accum_ax_view(accum.ax_.data(), num_q * param_.degree_, 0);
       std::vector<DvView<word>> caccum_res{accum_bx_view, accum_ax_view};
@@ -1935,11 +2102,11 @@ void Context<word>::MultKeyNoModDown(Ct &accum, const Ct &a,
     if (can_fuse) {
       const word *id_ax =
           (add_identity && permute_amount != 0) ? a.AxConstView().data() : nullptr;
-      MultKeyNoModDown(accum, mod_up_result, a, key, os_ptr, p_prod.data(),
-                       a.BxConstView().data(), nullptr, permute_amount, false,
-                       id_ax);
+      MultKeyNoModDownToViews(accum_views, mod_up_const_views, a_np, key, os_ptr,
+                              p_prod.data(), a.BxConstView().data(), nullptr,
+                              permute_amount, false, id_ax);
     } else {
-      MultKeyNoModDown(accum, mod_up_result, a, key, os_ptr);
+      MultKeyNoModDownToViews(accum_views, mod_up_const_views, a_np, key, os_ptr);
       DvView<word> accum_bx_view(accum.bx_.data(), num_q * param_.degree_, 0);
       std::vector<DvView<word>> caccum_res{accum_bx_view};
       std::vector<std::vector<DvConstView<word>>> src_const_views;
@@ -1950,6 +2117,278 @@ void Context<word>::MultKeyNoModDown(Ct &accum, const Ct &a,
       AssertTrue(permute_amount == 0, "MultKeyNoModDown fallback does not permute");
     }
   }
+}
+
+template <typename word>
+void Context<word>::MultKeyNoModDownBatchToViews(
+    std::vector<std::vector<DvView<word>>> &accum_views,
+    std::vector<Ct> &fallback_accum, const std::vector<const Ct *> &cts,
+    const Evk &key, int permute_amount, bool add_identity) const {
+  const size_t B = cts.size();
+  accum_views.clear();
+  fallback_accum.clear();
+  if (B == 0) return;
+
+  NPInfo a_np = cts[0]->GetNP();
+  const int num_q = a_np.GetNumQ();
+  int level = param_.NPToLevel(a_np);
+  const int num_aux = key.GetNP().num_aux_;
+  AdjustLevelForMultKey(level, num_q, num_aux);
+  const int prime_offset =
+      ((level == -1) ? 0 : (param_.GetMaxNumTer() - a_np.num_ter_));
+  const int padded_num_q = num_q + prime_offset;
+  const int beta = DivCeil(padded_num_q, num_aux);
+  std::vector<int> active_digits;
+  for (int i = 0; i < beta; ++i) {
+    if (Min((i + 1) * num_aux, padded_num_q) > prime_offset)
+      active_digits.push_back(i);
+  }
+  const bool can_fuse = (!active_digits.empty() && active_digits.size() <= 5);
+  const bool use_original =
+      CanUseHoistOriginalSlices<word>(level, beta, prime_offset, num_aux,
+                                      param_.degree_, key.IsSeeded());
+
+  if (B < 2 || !BatchKeySwitchEnabled() || a_np.num_aux_ != 0 ||
+      !can_fuse || !use_original ||
+      (add_identity && (cts[0]->HasRx() || permute_amount == 0))) {
+    MultKeyNoModDownBatch(fallback_accum, cts, key, permute_amount, add_identity);
+    accum_views.resize(B);
+    for (size_t b = 0; b < B; ++b) accum_views[b] = fallback_accum[b].ViewVector();
+    return;
+  }
+
+  const auto &mod_switcher =
+      level == -1 ? GetDtSModSwitchHandler() : mod_switch_handlers_.at(level);
+  const DvConstView<word> p_prod =
+      (level == -1) ? p_prod_dts_.ConstView(0) : GetPProd(a_np);
+  const NPInfo np_accum(a_np.num_main_, a_np.num_ter_, num_aux);
+  const bool has_rx = cts[0]->HasRx();
+
+  const size_t poly_words =
+      static_cast<size_t>(num_q + num_aux) * param_.degree_;
+  const bool use_arenas = !IsGraphCapturing();
+  std::vector<std::vector<Dv>> mod_up_results;
+  std::vector<std::vector<DvView<word>>> mod_up_views(B);
+  std::vector<DvConstView<word>> src_views;
+  src_views.reserve(B);
+  if (use_arenas) {
+    const size_t need_words = B * active_digits.size() * poly_words;
+    if (ks_modup_arena_.size() < need_words) {
+      ks_modup_arena_.ResetSize(static_cast<int>(need_words));
+    }
+    word *arena_ptr = ks_modup_arena_.data();
+    size_t slot = 0;
+    for (size_t b = 0; b < B; ++b) {
+      mod_up_views[b].reserve(beta);
+      for (int i = 0; i < beta; ++i) {
+        if (Min((i + 1) * num_aux, padded_num_q) <= prime_offset) {
+          mod_up_views[b].emplace_back(nullptr, 0, 0);
+        } else {
+          mod_up_views[b].emplace_back(
+              arena_ptr + slot * poly_words, static_cast<int>(poly_words),
+              num_aux * param_.degree_);
+          ++slot;
+        }
+      }
+      src_views.push_back(has_rx ? cts[b]->RxConstView() : cts[b]->AxConstView());
+    }
+  } else {
+    mod_up_results.resize(B);
+    for (size_t b = 0; b < B; ++b) {
+      mod_up_results[b].reserve(beta);
+      mod_up_views[b].reserve(beta);
+      for (int i = 0; i < beta; ++i) {
+        if (Min((i + 1) * num_aux, padded_num_q) <= prime_offset) {
+          mod_up_results[b].emplace_back(0);
+          mod_up_views[b].push_back(mod_up_results[b][i].View(0));
+        } else {
+          mod_up_results[b].emplace_back(static_cast<int>(poly_words));
+          mod_up_views[b].push_back(
+              mod_up_results[b][i].View(num_aux * param_.degree_));
+        }
+      }
+      src_views.push_back(has_rx ? cts[b]->RxConstView() : cts[b]->AxConstView());
+    }
+  }
+
+  std::vector<ModUpOriginalSlices<word>> slices;
+  mod_switcher.ModUpForHoistBatch(mod_up_views, src_views, slices,
+                                  cudaStreamLegacy);
+
+  MaybePromoteHotEvk(key);
+  const auto key_views =
+      BatchKeyViews(key, active_digits, prime_offset, param_.degree_);
+
+  std::vector<std::vector<DvConstView<word>>> modup_const_views(B);
+  accum_views.resize(B);
+  std::vector<const word *> orig_bxs(B);
+  std::vector<const word *> orig_axs;
+  std::vector<const word *> identity_axs;
+  if (has_rx) orig_axs.resize(B);
+  if (add_identity) identity_axs.resize(B);
+
+  if (use_arenas) {
+    const size_t acc_words = B * 2u * poly_words;
+    if (ks_accum_arena_.size() < acc_words) {
+      ks_accum_arena_.ResetSize(static_cast<int>(acc_words));
+    }
+    word *acc_ptr = ks_accum_arena_.data();
+    for (size_t b = 0; b < B; ++b) {
+      accum_views[b].reserve(2);
+      accum_views[b].emplace_back(acc_ptr + (2u * b) * poly_words,
+                                  static_cast<int>(poly_words),
+                                  num_aux * param_.degree_);
+      accum_views[b].emplace_back(acc_ptr + (2u * b + 1u) * poly_words,
+                                  static_cast<int>(poly_words),
+                                  num_aux * param_.degree_);
+    }
+  } else {
+    fallback_accum.reserve(B);
+    for (size_t b = 0; b < B; ++b) {
+      fallback_accum.emplace_back();
+      fallback_accum.back().RemoveRx();
+      fallback_accum.back().ModifyNP(np_accum);
+      fallback_accum.back().SetScale(cts[b]->GetScale());
+      fallback_accum.back().SetNumSlots(cts[b]->GetNumSlots());
+      accum_views[b] = fallback_accum.back().ViewVector();
+    }
+  }
+
+  for (size_t b = 0; b < B; ++b) {
+    modup_const_views[b].reserve(active_digits.size());
+    for (int d : active_digits) {
+      modup_const_views[b].push_back(DvConstView<word>(mod_up_views[b][d]));
+    }
+    orig_bxs[b] = cts[b]->BxConstView().data();
+    if (has_rx) orig_axs[b] = cts[b]->AxConstView().data();
+    if (add_identity) identity_axs[b] = cts[b]->AxConstView().data();
+  }
+
+  elem_handler_.MultKeyFusedBatch(
+      accum_views, np_accum, key_views, modup_const_views, &slices,
+      &active_digits, p_prod.data(), orig_bxs, orig_axs, permute_amount,
+      key.HasResidentAx() ? nullptr : key.Seed(), prime_offset * param_.degree_,
+      false, identity_axs, key.HasResidentAx() ? nullptr : key.BxPackedMetaPtr());
+}
+
+template <typename word>
+void Context<word>::RelinearizeRescaleBatchViews(
+    std::vector<Ct *> &res,
+    const std::vector<std::vector<DvView<word>>> &tensor_views,
+    const NPInfo &r_np, const std::vector<double> &scales,
+    const std::vector<int> &num_slots, const Evk &key) const {
+  const size_t B = res.size();
+  const int num_q = r_np.GetNumQ();
+  int level = param_.NPToLevel(r_np);
+  const int num_aux = key.GetNP().num_aux_;
+  AdjustLevelForMultKey(level, num_q, num_aux);
+  const int prime_offset =
+      ((level == -1) ? 0 : (param_.GetMaxNumTer() - r_np.num_ter_));
+  const int padded_num_q = num_q + prime_offset;
+  const int beta = DivCeil(padded_num_q, num_aux);
+  std::vector<int> active_digits;
+  for (int i = 0; i < beta; ++i) {
+    if (Min((i + 1) * num_aux, padded_num_q) > prime_offset)
+      active_digits.push_back(i);
+  }
+  const auto &mod_switcher =
+      level == -1 ? GetDtSModSwitchHandler() : mod_switch_handlers_.at(level);
+  NPInfo np_mut = r_np;
+  const DvConstView<word> p_prod =
+      (level == -1) ? p_prod_dts_.ConstView(0) : GetPProd(np_mut);
+  const NPInfo np_accum(r_np.num_main_, r_np.num_ter_, num_aux);
+  const size_t poly_words =
+      static_cast<size_t>(num_q + num_aux) * param_.degree_;
+
+  const size_t need_modup = B * active_digits.size() * poly_words;
+  if (ks_modup_arena_.size() < need_modup)
+    ks_modup_arena_.ResetSize(static_cast<int>(need_modup));
+  word *modup_ptr = ks_modup_arena_.data();
+
+  std::vector<std::vector<DvView<word>>> mod_up_views(B);
+  std::vector<DvConstView<word>> src_views;
+  src_views.reserve(B);
+  size_t slot = 0;
+  for (size_t b = 0; b < B; ++b) {
+    mod_up_views[b].reserve(beta);
+    for (int i = 0; i < beta; ++i) {
+      if (Min((i + 1) * num_aux, padded_num_q) <= prime_offset) {
+        mod_up_views[b].emplace_back(nullptr, 0, 0);
+      } else {
+        mod_up_views[b].emplace_back(modup_ptr + slot * poly_words,
+                                     static_cast<int>(poly_words),
+                                     num_aux * param_.degree_);
+        ++slot;
+      }
+    }
+    src_views.push_back(DvConstView<word>(tensor_views[b][2]));
+  }
+
+  std::vector<ModUpOriginalSlices<word>> slices;
+  mod_switcher.ModUpForHoistBatch(mod_up_views, src_views, slices,
+                                  cudaStreamLegacy);
+
+  MaybePromoteHotEvk(key);
+  const auto key_views =
+      BatchKeyViews(key, active_digits, prime_offset, param_.degree_);
+
+  const size_t acc_words = B * 2u * poly_words;
+  if (ks_accum_arena_.size() < acc_words)
+    ks_accum_arena_.ResetSize(static_cast<int>(acc_words));
+  word *acc_ptr = ks_accum_arena_.data();
+
+  std::vector<std::vector<DvView<word>>> accum_views(B);
+  std::vector<std::vector<DvConstView<word>>> modup_const_views(B);
+  std::vector<const word *> orig_bxs(B), orig_axs(B);
+  const std::vector<const word *> empty_id;
+  for (size_t b = 0; b < B; ++b) {
+    accum_views[b].reserve(2);
+    accum_views[b].emplace_back(acc_ptr + (2u * b) * poly_words,
+                                static_cast<int>(poly_words),
+                                num_aux * param_.degree_);
+    accum_views[b].emplace_back(acc_ptr + (2u * b + 1u) * poly_words,
+                                static_cast<int>(poly_words),
+                                num_aux * param_.degree_);
+    modup_const_views[b].reserve(active_digits.size());
+    for (int d : active_digits)
+      modup_const_views[b].push_back(DvConstView<word>(mod_up_views[b][d]));
+    orig_bxs[b] = tensor_views[b][0].data();
+    orig_axs[b] = tensor_views[b][1].data();
+  }
+
+  elem_handler_.MultKeyFusedBatch(
+      accum_views, np_accum, key_views, modup_const_views, &slices,
+      &active_digits, p_prod.data(), orig_bxs, orig_axs, 0,
+      key.HasResidentAx() ? nullptr : key.Seed(), prime_offset * param_.degree_,
+      false, empty_id, key.HasResidentAx() ? nullptr : key.BxPackedMetaPtr());
+
+  const int orig_level = param_.NPToLevel(r_np);
+  const NPInfo dst_np = param_.LevelToNP(orig_level - 1);
+  const auto &switcher = mod_switch_handlers_.at(orig_level);
+  const double rescale_prod = param_.GetRescalePrimeProd(orig_level);
+  std::vector<DvView<word>> views;
+  std::vector<word *> dst;
+  std::vector<const word *> src;
+  views.reserve(2 * B);
+  dst.reserve(2 * B);
+  src.reserve(2 * B);
+  for (size_t b = 0; b < B; ++b) {
+    res[b]->RemoveRx();
+    res[b]->ModifyNP(dst_np);
+    res[b]->SetScale(scales[b] / rescale_prod);
+    res[b]->SetNumSlots(num_slots[b]);
+    auto bx = res[b]->BxView();
+    auto ax = res[b]->AxView();
+    views.push_back(bx);
+    views.push_back(ax);
+    dst.push_back(bx.data());
+    dst.push_back(ax.data());
+    src.push_back(accum_views[b][0].data());
+    src.push_back(accum_views[b][1].data());
+  }
+  switcher.ModDownAndRescaleBatch(views.data(), dst.data(), src.data(),
+                                  nullptr, nullptr,
+                                  static_cast<int>(dst.size()), np_accum);
 }
 
 template <typename word>
@@ -2136,10 +2575,88 @@ void Context<word>::RelinearizeRescale(Ct &res, const Ct &a,
                                        const Evk &key) const {
   AssertTrue(a.HasRx(), "RelinearizeRescale requires aux");
 
-  int level = param_.NPToLevel(a.GetNP());
+  NPInfo np = a.GetNP();
+  int level = param_.NPToLevel(np);
+  int num_aux = key.GetNP().num_aux_;
+  int num_q = np.GetNumQ();
+  int ks_level = level;
+  AdjustLevelForMultKey(ks_level, num_q, num_aux);
+  const int prime_offset =
+      ((ks_level == -1) ? 0 : (param_.GetMaxNumTer() - np.num_ter_));
+  const int padded_num_q = num_q + prime_offset;
+  const int beta = DivCeil(padded_num_q, num_aux);
+  int active_count = 0;
+  for (int i = 0; i < beta; ++i) {
+    if (Min((i + 1) * num_aux, padded_num_q) > prime_offset) ++active_count;
+  }
+  const NPInfo np_accum(np.num_main_, np.num_ter_, num_aux);
+  const bool use_arena =
+      !IsGraphCapturing() && np.num_aux_ == 0 && active_count > 0 && active_count <= 5;
 
   Ct accum;
-  MultKeyNoModDown(accum, a, key);
+  const word *source_ptrs[2] = {nullptr, nullptr};
+  if (use_arena) {
+    const auto &mod_switcher =
+        ks_level == -1 ? GetDtSModSwitchHandler()
+                       : mod_switch_handlers_.at(ks_level);
+    const size_t poly_words =
+        static_cast<size_t>(num_q + num_aux) * param_.degree_;
+    const size_t modup_words = static_cast<size_t>(active_count) * poly_words;
+    if (ks_modup_arena_.size() < modup_words)
+      ks_modup_arena_.ResetSize(static_cast<int>(modup_words));
+    if (ks_accum_arena_.size() < 2u * poly_words)
+      ks_accum_arena_.ResetSize(static_cast<int>(2u * poly_words));
+    word *modup_ptr = ks_modup_arena_.data();
+    word *acc_ptr = ks_accum_arena_.data();
+
+    std::vector<DvView<word>> mod_up_views;
+    std::vector<DvConstView<word>> mod_up_const_views;
+    mod_up_views.reserve(beta);
+    mod_up_const_views.reserve(beta);
+    size_t slot = 0;
+    for (int i = 0; i < beta; ++i) {
+      if (Min((i + 1) * num_aux, padded_num_q) <= prime_offset) {
+        mod_up_views.emplace_back(nullptr, 0, 0);
+        mod_up_const_views.emplace_back(nullptr, 0, 0);
+      } else {
+        mod_up_views.emplace_back(modup_ptr + slot * poly_words,
+                                  static_cast<int>(poly_words),
+                                  num_aux * param_.degree_);
+        mod_up_const_views.emplace_back(modup_ptr + slot * poly_words,
+                                        static_cast<int>(poly_words),
+                                        num_aux * param_.degree_);
+        ++slot;
+      }
+    }
+    DvConstView<word> p_prod =
+        (ks_level == -1) ? p_prod_dts_.ConstView(0) : GetPProd(np);
+    ModUpOriginalSlices<word> original_slices;
+    const bool use_original = CanUseHoistOriginalSlices<word>(
+        ks_level, beta, prime_offset, num_aux, param_.degree_, key.IsSeeded());
+    const ModUpOriginalSlices<word> *os_ptr = nullptr;
+    if (use_original) {
+      original_slices = mod_switcher.ModUpForHoist(
+          mod_up_views, a.RxConstView(), cudaStreamLegacy);
+      os_ptr = &original_slices;
+    } else {
+      mod_switcher.ModUp(mod_up_views, a.RxConstView());
+    }
+    std::vector<DvView<word>> accum_views;
+    accum_views.reserve(2);
+    accum_views.emplace_back(acc_ptr, static_cast<int>(poly_words),
+                             num_aux * param_.degree_);
+    accum_views.emplace_back(acc_ptr + poly_words, static_cast<int>(poly_words),
+                             num_aux * param_.degree_);
+    MultKeyNoModDownToViews(accum_views, mod_up_const_views, np, key, os_ptr,
+                            p_prod.data(), a.BxConstView().data(),
+                            a.AxConstView().data(), 0);
+    source_ptrs[0] = acc_ptr;
+    source_ptrs[1] = acc_ptr + poly_words;
+  } else {
+    MultKeyNoModDown(accum, a, key);
+    source_ptrs[0] = accum.BxConstView().data();
+    source_ptrs[1] = accum.AxConstView().data();
+  }
 
   // Prepare result
   res.RemoveRx();
@@ -2152,11 +2669,10 @@ void Context<word>::RelinearizeRescale(Ct &res, const Ct &a,
   auto res_ax_view = res.AxView();
   const DvView<word> result_views[2] = {res_bx_view, res_ax_view};
   word *result_ptrs[2] = {res_bx_view.data(), res_ax_view.data()};
-  const word *source_ptrs[2] = {accum.BxConstView().data(),
-                                accum.AxConstView().data()};
   const auto &switcher = mod_switch_handlers_.at(level);
   switcher.ModDownAndRescaleBatch(result_views, result_ptrs, source_ptrs,
-                                  nullptr, nullptr, 2, accum.GetNP());
+                                  nullptr, nullptr, 2,
+                                  use_arena ? np_accum : accum.GetNP());
 }
 
 template <typename word>
@@ -2194,7 +2710,7 @@ void Context<word>::RelinearizeRescaleBatch(
     for (int i = 0; i < beta; ++i)
       if (Min((i + 1) * num_aux, padded) > po) ++active;
     const size_t tile = ComputeKsL2TileBatch(cts.size(), num_q, num_aux, active,
-                                             param_.degree_, sizeof(word));
+                                             param_.degree_, sizeof(word), true);
     if (tile < cts.size()) {
       for (size_t off = 0; off < cts.size(); off += tile) {
         const size_t n = std::min(tile, cts.size() - off);
@@ -2205,10 +2721,12 @@ void Context<word>::RelinearizeRescaleBatch(
       return;
     }
   }
-  std::vector<Ct> accum;
-  MultKeyNoModDownBatch(accum, cts, key);
+  std::vector<std::vector<DvView<word>>> accum_views;
+  std::vector<Ct> fallback_accum;
+  MultKeyNoModDownBatchToViews(accum_views, fallback_accum, cts, key);
   const int level = param_.NPToLevel(r_np);
   const NPInfo dst_np = param_.LevelToNP(level - 1);
+  const NPInfo np_accum(r_np.num_main_, r_np.num_ter_, key.GetNP().num_aux_);
   const auto &switcher = mod_switch_handlers_.at(level);
   std::vector<DvView<word>> views;
   std::vector<word *> dst;
@@ -2228,12 +2746,12 @@ void Context<word>::RelinearizeRescaleBatch(
     views.push_back(ax);
     dst.push_back(bx.data());
     dst.push_back(ax.data());
-    src.push_back(accum[i].BxConstView().data());
-    src.push_back(accum[i].AxConstView().data());
+    src.push_back(accum_views[i][0].data());
+    src.push_back(accum_views[i][1].data());
   }
   switcher.ModDownAndRescaleBatch(
       views.data(), dst.data(), src.data(), nullptr, nullptr,
-      static_cast<int>(dst.size()), accum[0].GetNP());
+      static_cast<int>(dst.size()), np_accum);
 }
 
 template <typename word>
@@ -2593,13 +3111,35 @@ void Context<word>::HoistedRotBatch(
   const size_t max_steps =
       (l2_budget == 0 && pool_mb && std::atol(pool_mb) <= 2048) ? 1 : 4;
   const size_t chunk = std::max<size_t>(1, std::min({S, max_steps, poly_limit / (2 * B)}));
-  std::vector<Ct> accum(chunk * B);
+  std::vector<Ct> accum;
   std::vector<std::vector<std::vector<DvView<word>>>> accum_views(chunk);
-  for (size_t j = 0; j < chunk; ++j) {
-    for (size_t b = 0; b < B; ++b) {
-      Ct &ct = accum[j * B + b];
-      ct.ModifyNP(np_accum);
-      accum_views[j].push_back(ct.ViewVector());
+  if (!IsGraphCapturing()) {
+    const size_t acc_words = chunk * B * 2u * poly_words;
+    if (ks_accum_arena_.size() < acc_words)
+      ks_accum_arena_.ResetSize(static_cast<int>(acc_words));
+    word *acc_ptr = ks_accum_arena_.data();
+    size_t slot = 0;
+    for (size_t j = 0; j < chunk; ++j) {
+      accum_views[j].reserve(B);
+      for (size_t b = 0; b < B; ++b) {
+        std::vector<DvView<word>> v;
+        v.reserve(2);
+        v.emplace_back(acc_ptr + (2u * slot) * poly_words,
+                       static_cast<int>(poly_words), num_aux * param_.degree_);
+        v.emplace_back(acc_ptr + (2u * slot + 1u) * poly_words,
+                       static_cast<int>(poly_words), num_aux * param_.degree_);
+        accum_views[j].push_back(std::move(v));
+        ++slot;
+      }
+    }
+  } else {
+    accum.resize(chunk * B);
+    for (size_t j = 0; j < chunk; ++j) {
+      for (size_t b = 0; b < B; ++b) {
+        Ct &ct = accum[j * B + b];
+        ct.ModifyNP(np_accum);
+        accum_views[j].push_back(ct.ViewVector());
+      }
     }
   }
   std::vector<DvView<word>> md_views;
@@ -2829,7 +3369,7 @@ void Context<word>::HMultRescaleBatch(
     for (int i = 0; i < beta; ++i)
       if (Min((i + 1) * num_aux, padded) > po) ++active;
     const size_t tile = ComputeKsL2TileBatch(res.size(), num_q, num_aux, active,
-                                             param_.degree_, sizeof(word));
+                                             param_.degree_, sizeof(word), true);
     if (tile >= 2 && tile < res.size()) {
       for (size_t off = 0; off < res.size(); off += tile) {
         const size_t n = std::min(tile, res.size() - off);
@@ -2841,6 +3381,52 @@ void Context<word>::HMultRescaleBatch(
       return;
     }
   }
+  const NPInfo h_np = lhs[0]->GetNP();
+  const int num_q = h_np.GetNumQ();
+  int ks_lvl = param_.NPToLevel(h_np);
+  const int num_aux = mult_key.GetNP().num_aux_;
+  AdjustLevelForMultKey(ks_lvl, num_q, num_aux);
+  const int po = (ks_lvl == -1) ? 0 : (param_.GetMaxNumTer() - h_np.num_ter_);
+  const int padded = num_q + po;
+  const int beta = DivCeil(padded, num_aux);
+  int active = 0;
+  for (int i = 0; i < beta; ++i)
+    if (Min((i + 1) * num_aux, padded) > po) ++active;
+  const bool use_tensor_arena =
+      !IsGraphCapturing() && res.size() >= 2 && BatchKeySwitchEnabled() &&
+      h_np.num_aux_ == 0 && active > 0 && active <= 5 &&
+      CanUseHoistOriginalSlices<word>(ks_lvl, beta, po, num_aux, param_.degree_,
+                                      mult_key.IsSeeded());
+  if (use_tensor_arena) {
+    const size_t B = res.size();
+    const size_t q_words = static_cast<size_t>(num_q) * param_.degree_;
+    const size_t need_words = B * 3u * q_words;
+    if (ks_tensor_arena_.size() < need_words)
+      ks_tensor_arena_.ResetSize(static_cast<int>(need_words));
+    word *tptr = ks_tensor_arena_.data();
+    std::vector<std::vector<DvView<word>>> dst_views(B);
+    std::vector<std::vector<DvConstView<word>>> lhs_views(B), rhs_views(B);
+    std::vector<double> scales(B);
+    std::vector<int> num_slots(B);
+    for (size_t i = 0; i < B; ++i) {
+      dst_views[i].reserve(3);
+      dst_views[i].emplace_back(tptr + (3u * i) * q_words,
+                                static_cast<int>(q_words), 0);
+      dst_views[i].emplace_back(tptr + (3u * i + 1u) * q_words,
+                                static_cast<int>(q_words), 0);
+      dst_views[i].emplace_back(tptr + (3u * i + 2u) * q_words,
+                                static_cast<int>(q_words), 0);
+      lhs_views[i] = lhs[i]->ConstViewVector(0, true);
+      rhs_views[i] = rhs[i]->ConstViewVector(0, true);
+      scales[i] = lhs[i]->GetScale() * rhs[i]->GetScale();
+      num_slots[i] = Max(lhs[i]->GetNumSlots(), rhs[i]->GetNumSlots());
+    }
+    elem_handler_.TensorBatch(dst_views, h_np, lhs_views, rhs_views);
+    RelinearizeRescaleBatchViews(res, dst_views, h_np, scales, num_slots,
+                                 mult_key);
+    return;
+  }
+
   std::vector<Ct> products(res.size());
   std::vector<std::vector<DvView<word>>> dst_views(res.size());
   std::vector<std::vector<DvConstView<word>>> lhs_views(res.size()), rhs_views(res.size());

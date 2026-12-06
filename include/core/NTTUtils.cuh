@@ -15,6 +15,40 @@ __device__ __forceinline__ int SwizNTT7(const int idx) {
   return idx ^ ((idx >> 4) & 0x10);
 }
 
+// Symmetric 8x8 in-warp register transpose within each 8-lane subwarp
+// (lane & ~7). Eliminates the second SMEM roundtrip and __syncthreads() in
+// 9-stage radix-8 NTTPhase2 and the first in INTTPhase1.
+__device__ __forceinline__ void Transpose8x8Warp(uint32_t x[8], int lane) {
+  const bool b0 = (lane & 1) != 0;
+#pragma unroll
+  for (int j = 0; j < 8; j += 2) {
+    const uint32_t send = b0 ? x[j] : x[j + 1];
+    const uint32_t recv = __shfl_xor_sync(0xffffffffu, send, 1);
+    if (b0) x[j] = recv;
+    else x[j + 1] = recv;
+  }
+  const bool b1 = (lane & 2) != 0;
+#pragma unroll
+  for (int base = 0; base < 8; base += 4) {
+#pragma unroll
+    for (int off = 0; off < 2; ++off) {
+      const int j = base + off;
+      const uint32_t send = b1 ? x[j] : x[j + 2];
+      const uint32_t recv = __shfl_xor_sync(0xffffffffu, send, 2);
+      if (b1) x[j] = recv;
+      else x[j + 2] = recv;
+    }
+  }
+  const bool b2 = (lane & 4) != 0;
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const uint32_t send = b2 ? x[j] : x[j + 4];
+    const uint32_t recv = __shfl_xor_sync(0xffffffffu, send, 4);
+    if (b2) x[j] = recv;
+    else x[j + 4] = recv;
+  }
+}
+
 /**
  * @brief Compute a = a + bw, b = a - bw
  *
@@ -66,6 +100,139 @@ __device__ __inline__ void ButterflyINTT(make_signed_t<word> &a,
   b = basic::detail::__mult_montgomery_lazy<word>(
       diff, static_cast<signed_word>(w), q,
       q_inv);  // (-q, q)
+}
+
+// 32-bit Shoup (Harvey) butterflies for odd primes q < 2^31 (2q < 2^32).
+// Precomputed w = {w_std, floor((uint64_t(w_std) << 32) / q)} avoids
+// Montgomery reduction (3 IMADs vs 4 IMADs, zero predicates via unsigned min)
+// and keeps outputs strictly in [0, q).
+__device__ __forceinline__ void ButterflyNTTShoup(uint32_t &a, uint32_t &b,
+                                                  const uint2 w,
+                                                  const uint32_t q) {
+  const uint32_t t = __umulhi(b, w.y);
+  uint32_t m = b * w.x - t * q;  // in [0, 2q)
+  m = min(m, m - q);             // in [0, q)
+  const uint32_t a0 = a;
+  const uint32_t s = a0 + m;     // in [0, 2q - 2] < 2^32
+  a = min(s, s - q);             // in [0, q)
+  const uint32_t d = a0 - m;     // [0, q) if a0 >= m, else [2^32 - q + 1, 2^32 - 1]
+  b = min(d, d + q);             // in [0, q)
+}
+
+__device__ __forceinline__ void ButterflyINTTShoup(uint32_t &a, uint32_t &b,
+                                                   const uint2 w,
+                                                   const uint32_t q) {
+  const uint32_t a0 = a;
+  const uint32_t b0 = b;
+  const uint32_t s = a0 + b0;        // in [0, 2q - 2] < 2^32
+  a = min(s, s - q);                 // in [0, q)
+  const uint32_t diff = a0 + q - b0; // in [1, 2q - 1] < 2^32
+  const uint32_t t = __umulhi(diff, w.y);
+  const uint32_t v = diff * w.x - t * q;  // in [0, 2q)
+  b = min(v, v - q);                      // in [0, q)
+}
+
+template <int num_tw>
+__device__ __forceinline__ void LoadShoupTwiddles(uint2 *dst,
+                                                  const uint2 *src) {
+  if constexpr (num_tw == 1) {
+    dst[0] = __ldg(src);
+  } else {
+    static_assert(num_tw % 2 == 0);
+    const uint4 *src4 = reinterpret_cast<const uint4 *>(src);
+#pragma unroll
+    for (int i = 0; i < num_tw / 2; ++i) {
+      const uint4 v = __ldg(src4 + i);
+      dst[2 * i] = make_uint2(v.x, v.y);
+      dst[2 * i + 1] = make_uint2(v.z, v.w);
+    }
+  }
+}
+
+template <int radix, int stage>
+__device__ __forceinline__ void MultiRadixNTTFirstShoup(uint32_t *local,
+                                                        int tw_idx,
+                                                        const uint2 *w,
+                                                        const uint32_t q) {
+  if constexpr (stage > 1) {
+    MultiRadixNTTFirstShoup<radix, stage - 1>(local, tw_idx, w, q);
+  }
+  constexpr int num_tw = 1 << (stage - 1);
+  constexpr int stride = radix / (1 << stage);
+  uint2 w_vec[num_tw];
+  LoadShoupTwiddles<num_tw>(w_vec, w + (tw_idx << (stage - 1)));
+#pragma unroll
+  for (int i = 0; i < num_tw; i++) {
+#pragma unroll
+    for (int j = 0; j < stride; j++) {
+      ButterflyNTTShoup(local[i * 2 * stride + j],
+                        local[i * 2 * stride + j + stride], w_vec[i], q);
+    }
+  }
+}
+
+template <int radix, int stage>
+__device__ __forceinline__ void MultiRadixNTTShoup(uint32_t *local, int tw_idx,
+                                                   const uint2 *w,
+                                                   const uint32_t q) {
+  constexpr int num_tw = radix / (1 << stage);
+  constexpr int stride = (1 << (stage - 1));
+  uint2 w_vec[num_tw];
+  LoadShoupTwiddles<num_tw>(w_vec, w + tw_idx);
+#pragma unroll
+  for (int i = 0; i < num_tw; i++) {
+#pragma unroll
+    for (int j = 0; j < stride; j++) {
+      ButterflyNTTShoup(local[i * 2 * stride + j],
+                        local[i * 2 * stride + j + stride], w_vec[i], q);
+    }
+  }
+  if constexpr (stage > 1) {
+    MultiRadixNTTShoup<radix, stage - 1>(local, 2 * tw_idx, w, q);
+  }
+}
+
+template <int radix, int stage>
+__device__ __forceinline__ void MultiRadixINTTShoup(uint32_t *local, int tw_idx,
+                                                    const uint2 *w,
+                                                    const uint32_t q) {
+  if constexpr (stage > 1) {
+    MultiRadixINTTShoup<radix, stage - 1>(local, 2 * tw_idx, w, q);
+  }
+  constexpr int num_tw = radix / (1 << stage);
+  constexpr int stride = (1 << (stage - 1));
+  uint2 w_vec[num_tw];
+  LoadShoupTwiddles<num_tw>(w_vec, w + tw_idx);
+#pragma unroll
+  for (int i = 0; i < num_tw; i++) {
+#pragma unroll
+    for (int j = 0; j < stride; j++) {
+      ButterflyINTTShoup(local[i * 2 * stride + j],
+                         local[i * 2 * stride + j + stride], w_vec[i], q);
+    }
+  }
+}
+
+template <int radix, int stage>
+__device__ __forceinline__ void MultiRadixINTTLastShoup(uint32_t *local,
+                                                        int tw_idx,
+                                                        const uint2 *w,
+                                                        const uint32_t q) {
+  constexpr int num_tw = 1 << (stage - 1);
+  constexpr int stride = radix / (1 << stage);
+  uint2 w_vec[num_tw];
+  LoadShoupTwiddles<num_tw>(w_vec, w + (tw_idx << (stage - 1)));
+#pragma unroll
+  for (int i = 0; i < num_tw; i++) {
+#pragma unroll
+    for (int j = 0; j < stride; j++) {
+      ButterflyINTTShoup(local[i * 2 * stride + j],
+                         local[i * 2 * stride + j + stride], w_vec[i], q);
+    }
+  }
+  if constexpr (stage > 1) {
+    MultiRadixINTTLastShoup<radix, stage - 1>(local, tw_idx, w, q);
+  }
 }
 
 template <typename word, int radix, int stage>
@@ -146,7 +313,8 @@ __device__ __inline__ void MultiRadixNTT(make_signed_t<word> *local, int tw_idx,
     MultiRadixNTT<word, radix, stage - 1>(local, 2 * tw_idx, w, q, q_inv);
   }
 }
-template <typename word, int radix, int stage, int lsb_size>
+template <typename word, int radix, int stage, int lsb_size,
+          bool kNonNegInput = false>
 __device__ __inline__ void MultiRadixNTT_OT(make_signed_t<word> *local,
                                             int tw_idx, const word *w,
                                             const word *w_msb, const word q,
@@ -164,11 +332,25 @@ __device__ __inline__ void MultiRadixNTT_OT(make_signed_t<word> *local,
   constexpr int offset = ((1 << (stage - 1)) - 1) * num_outer_blocks;
   // load last twiddle factor
   if constexpr (kExtendedOT) {
+    if constexpr (std::is_same_v<word, uint32_t> && num_tw_factor == 4) {
+      const uint4 w4 = __ldg(reinterpret_cast<const uint4 *>(w + lsbIdx));
+      const signed_word msb_v = static_cast<signed_word>(
+          basic::StreamingLoadConst(w_msb + msbIdx));
+      twiddle_factor_set[0 + offset] =
+          basic::detail::__mult_montgomery_lazy<word>(w4.x, msb_v, q, q_inv);
+      twiddle_factor_set[1 + offset] =
+          basic::detail::__mult_montgomery_lazy<word>(w4.y, msb_v, q, q_inv);
+      twiddle_factor_set[2 + offset] =
+          basic::detail::__mult_montgomery_lazy<word>(w4.z, msb_v, q, q_inv);
+      twiddle_factor_set[3 + offset] =
+          basic::detail::__mult_montgomery_lazy<word>(w4.w, msb_v, q, q_inv);
+    } else {
 #pragma unroll
-    for (int i = 0; i < num_tw_factor; i++) {
-      twiddle_factor_set[i + offset] =
-          basic::detail::__mult_montgomery_lazy<word>(
-              w[lsbIdx + i], static_cast<signed_word>(w_msb[msbIdx]), q, q_inv);
+      for (int i = 0; i < num_tw_factor; i++) {
+        twiddle_factor_set[i + offset] =
+            basic::detail::__mult_montgomery_lazy<word>(
+                w[lsbIdx + i], static_cast<signed_word>(w_msb[msbIdx]), q, q_inv);
+      }
     }
 
     // compute all twiddle factors with the last stage twiddle factor
@@ -197,9 +379,20 @@ __device__ __inline__ void MultiRadixNTT_OT(make_signed_t<word> *local,
         int stride = block_size / 2;
 #pragma unroll
         for (int i = 0; i < stride; i++) {
-          ButterflyNTT(local[curr_block * block_size + i],
-                       local[curr_block * block_size + i + stride],
-                       twiddle_factor_set[tw_offset + curr_block], q, q_inv);
+          if (kNonNegInput && curr_stage == 1) {
+            signed_word &a = local[curr_block * block_size + i];
+            signed_word &b = local[curr_block * block_size + i + stride];
+            signed_word mult = basic::detail::__mult_montgomery_lazy<word>(
+                b, static_cast<signed_word>(twiddle_factor_set[tw_offset + curr_block]),
+                q, q_inv);
+            if (mult < 0) mult += q;
+            b = a - mult;
+            a = (a - static_cast<signed_word>(q)) + mult;
+          } else {
+            ButterflyNTT(local[curr_block * block_size + i],
+                         local[curr_block * block_size + i + stride],
+                         twiddle_factor_set[tw_offset + curr_block], q, q_inv);
+          }
         }
       }
     }
@@ -269,7 +462,8 @@ __device__ __inline__ void MultiRadixINTT(make_signed_t<word> *local,
     }
   }
 }
-template <typename word, int radix, int stage, int lsb_size>
+template <typename word, int radix, int stage, int lsb_size,
+          bool kNonNegInput = false>
 __device__ __inline__ void MultiRadixINTT_OT(make_signed_t<word> *local,
                                              int tw_idx, const word *w,
                                              const word *w_msb, const word q,
@@ -286,10 +480,24 @@ __device__ __inline__ void MultiRadixINTT_OT(make_signed_t<word> *local,
   constexpr int num_tw_factor = (1 << (stage - 1)) * num_outer_blocks;
   if constexpr (kExtendedOT) {
     // load first twiddle factor
+    if constexpr (std::is_same_v<word, uint32_t> && num_tw_factor == 4) {
+      const uint4 w4 = __ldg(reinterpret_cast<const uint4 *>(w + lsbIdx));
+      const signed_word msb_v = static_cast<signed_word>(
+          basic::StreamingLoadConst(w_msb + msbIdx));
+      twiddle_factor_set[0] =
+          basic::detail::__mult_montgomery_lazy<word>(w4.x, msb_v, q, q_inv);
+      twiddle_factor_set[1] =
+          basic::detail::__mult_montgomery_lazy<word>(w4.y, msb_v, q, q_inv);
+      twiddle_factor_set[2] =
+          basic::detail::__mult_montgomery_lazy<word>(w4.z, msb_v, q, q_inv);
+      twiddle_factor_set[3] =
+          basic::detail::__mult_montgomery_lazy<word>(w4.w, msb_v, q, q_inv);
+    } else {
 #pragma unroll
-    for (int i = 0; i < num_tw_factor; i++) {
-      twiddle_factor_set[i] = basic::detail::__mult_montgomery_lazy<word>(
-          w[lsbIdx + i], static_cast<signed_word>(w_msb[msbIdx]), q, q_inv);
+      for (int i = 0; i < num_tw_factor; i++) {
+        twiddle_factor_set[i] = basic::detail::__mult_montgomery_lazy<word>(
+            w[lsbIdx + i], static_cast<signed_word>(w_msb[msbIdx]), q, q_inv);
+      }
     }
 
     // compute all twiddle factors with the first stage twiddle factor
@@ -317,9 +525,19 @@ __device__ __inline__ void MultiRadixINTT_OT(make_signed_t<word> *local,
         int stride = block_size / 2;
 #pragma unroll
         for (int i = 0; i < stride; i++) {
-          ButterflyINTT(local[curr_block * block_size + i],
-                        local[curr_block * block_size + i + stride],
-                        twiddle_factor_set[accum + curr_block], q, q_inv);
+          if (kNonNegInput && curr_stage == 1) {
+            signed_word &a = local[curr_block * block_size + i];
+            signed_word &b = local[curr_block * block_size + i + stride];
+            const signed_word diff = a - b;
+            a = (a - static_cast<signed_word>(q)) + b;
+            b = basic::detail::__mult_montgomery_lazy<word>(
+                diff, static_cast<signed_word>(twiddle_factor_set[accum + curr_block]),
+                q, q_inv);
+          } else {
+            ButterflyINTT(local[curr_block * block_size + i],
+                          local[curr_block * block_size + i + stride],
+                          twiddle_factor_set[accum + curr_block], q, q_inv);
+          }
         }
       }
       accum += num_blocks;

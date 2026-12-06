@@ -156,6 +156,45 @@ ReduceMontgomery(const make_signed_double_word_t<word> a, const word q,
   return static_cast<word>(res);
 }
 
+// Center a in [0, q - 1] to [-(q - 1)/2, (q - 1)/2] (half_q = q >> 1).
+__inline__ __device__ int32_t CenterModQ(const uint32_t a, const uint32_t q,
+                                         const uint32_t half_q) {
+  return (a > half_q) ? static_cast<int32_t>(a - q) : static_cast<int32_t>(a);
+}
+
+// Exact lazy Montgomery reduction for unsigned 64-bit accumulator
+// 0 <= acc < 2 * q * 2^32 (e.g. sum of up to 4 products in [0, q-1]^2 for q < 2^31).
+// Returns (acc * 2^-32) mod q in [0, q - 1].
+__inline__ __device__ uint32_t ReduceMontgomeryU64(const uint64_t acc,
+                                                   const uint32_t q,
+                                                   const int32_t q_inv) {
+  uint32_t lo_u, hi_u;
+  asm("mov.b64 {%0, %1}, %2;" : "=r"(lo_u), "=r"(hi_u) : "l"(acc));
+  if (hi_u >= q) hi_u -= q;
+  const uint32_t t_u = lo_u * static_cast<uint32_t>(q_inv);
+  const uint32_t hi_tq = __umulhi(t_u, q);
+  int32_t res = static_cast<int32_t>(hi_u) - static_cast<int32_t>(hi_tq);
+  if (res < 0) res += static_cast<int32_t>(q);
+  return static_cast<uint32_t>(res);
+}
+
+// Exact lazy Montgomery reduction for signed 64-bit accumulator
+// -q * 2^32 <= acc < q * 2^32 (e.g. sum of up to 8 centered products in
+// [-(q-1)/2, (q-1)/2]^2 for q < 2^31). Returns (acc * 2^-32) mod q in [0, q - 1].
+__inline__ __device__ uint32_t ReduceMontgomeryS64Wide(const int64_t acc,
+                                                       const uint32_t q,
+                                                       const int32_t q_inv) {
+  uint32_t lo_u;
+  int32_t hi_s;
+  asm("mov.b64 {%0, %1}, %2;" : "=r"(lo_u), "=r"(hi_s) : "l"(acc));
+  if (hi_s < 0) hi_s += static_cast<int32_t>(q);
+  const uint32_t t_u = lo_u * static_cast<uint32_t>(q_inv);
+  const uint32_t hi_tq = __umulhi(t_u, q);
+  int32_t res = hi_s - static_cast<int32_t>(hi_tq);
+  if (res < 0) res += static_cast<int32_t>(q);
+  return static_cast<uint32_t>(res);
+}
+
 /**
  * @brief Calculates (a + b) % q
  *
@@ -302,6 +341,14 @@ template <>
 __device__ __inline__ int32_t StreamingLoad(const int32_t *src) {
   int32_t dst;
   asm("ld.global.cs.s32 %0, [%1];" : "=r"(dst) : "l"(src));
+  return dst;
+}
+
+__device__ __inline__ uint2 StreamingLoad2(const uint32_t *src) {
+  uint2 dst;
+  asm("ld.global.cs.v2.u32 {%0, %1}, [%2];"
+      : "=r"(dst.x), "=r"(dst.y)
+      : "l"(src));
   return dst;
 }
 

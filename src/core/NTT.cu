@@ -20,6 +20,49 @@ constexpr void constexpr_for(Func &&func) {
     constexpr_for<Start + Inc, End, Inc>(std::forward<Func>(func));
   }
 }
+
+// 0 = Montgomery baseline, 1 = Hybrid Shoup (compact 8192-entry table:
+// 7-stage + 6/9-stage uint32_t log_degree=16 NTT/INTT; 7.6 MiB total).
+int ShoupNttMode() {
+  static const int mode = []() -> int {
+    const char *v = std::getenv("CHEDDAR_SHOUP_NTT");
+    if (!v || v[0] == '\0') return 1;
+    const int m = std::atoi(v);
+    return (m == 0 || m == 1) ? m : 1;
+  }();
+  return mode;
+}
+
+bool DeferModDownSrc2() {
+  static const bool defer = []() -> bool {
+    const char *v = std::getenv("CHEDDAR_MODDOWN_DEFER_SRC2");
+    if (!v || v[0] == '\0') return true;
+    return std::atoi(v) != 0;
+  }();
+  return defer;
+}
+
+// 0 = stock kLogWarpBatching=4 (128 threads, 32 blocks/limb, 64B half-warp LDG/STG)
+// 1 = adaptive kLogWarpBatching=5 (256 threads, 16 blocks/limb, 128B full-warp
+//     coalesced LDG/STG + warp-uniform twiddles + 0 bank conflicts without swizzle)
+//     when total_limbs * count >= 8 (saturates all SMs on SM_89 & SM_120)
+// 2 = always kLogWarpBatching=5
+int InttPhase2CoalesceMode() {
+  static const int mode = []() -> int {
+    const char *v = std::getenv("CHEDDAR_INTT_P2_COALESCE");
+    if (!v || v[0] == '\0') return 1;
+    const int m = std::atoi(v);
+    return (m >= 0 && m <= 2) ? m : 1;
+  }();
+  return mode;
+}
+
+inline bool UseWideInttPhase2(int total_limb_planes) {
+  const int mode = InttPhase2CoalesceMode();
+  if (mode == 2) return true;
+  if (mode == 1) return total_limb_planes >= 8;
+  return false;
+}
 }  // namespace
 
 namespace cheddar {
@@ -805,6 +848,742 @@ __global__ void NTTPhase2ForModDown(
       src2_start, src2_end, src, src2, inv_p_prod, src2_padding);
 }
 
+// ----- 32-bit Shoup (Harvey) NTT/INTT kernels (log_degree == 16) -----
+
+template <int log_degree, bool kHybrid>
+__device__ __forceinline__ void INTTPhase1ShoupImpl(
+    uint32_t *dst, const uint32_t *primes, const int32_t *inv_primes,
+    const uint32_t *twiddle_factors, const uint32_t *twiddle_factors_msb,
+    const uint2 *twiddle_shoup, int tw_y_extra, int num_q_primes,
+    const uint32_t *src_ptr, int src_extra) {
+  extern __shared__ char shared_mem[];
+  uint32_t *temp = reinterpret_cast<uint32_t *>(shared_mem);
+
+  using Config = NTTLaunchConfig<log_degree, NTTType::INTT, Phase::Phase1>;
+  constexpr int kNumStages = Config::RadixStages();
+  constexpr int kStageMerging = Config::StageMerging();
+  constexpr int kPerThreadElems = 1 << kStageMerging;
+  constexpr int kTailStages = (kNumStages - 1) % kStageMerging + 1;
+  constexpr int kLsbSize = Config::LsbSize();
+  constexpr int kMsbSize = (1 << log_degree) / kLsbSize;
+  constexpr bool kUseSwiz =
+      log_degree == 16 && kNumStages == 9 && kStageMerging == 3;
+  const int row_idx = threadIdx.x >> (kNumStages - kStageMerging);
+  const int batch_idx = threadIdx.x & ((1 << (kNumStages - kStageMerging)) - 1);
+  temp += row_idx << kNumStages;
+
+  const int y_idx = blockIdx.y;
+  const uint32_t prime = basic::StreamingLoadConst(primes + y_idx);
+  int tw_y_idx = y_idx;
+  const uint32_t *src_limb = src_ptr + (y_idx << log_degree);
+  if (y_idx >= num_q_primes) {
+    tw_y_idx += tw_y_extra;
+    src_limb += src_extra;
+  }
+  uint32_t *dst_limb = dst + (y_idx << log_degree);
+  const uint2 *w_shoup = twiddle_shoup + (tw_y_idx << (log_degree - 3));
+
+  uint32_t local[kPerThreadElems];
+  const int x_idx = blockIdx.x * blockDim.x + threadIdx.x;
+  basic::VectorizedMove<uint32_t, kPerThreadElems>(
+      local, src_limb + (x_idx << kStageMerging));
+
+  int tw_idx = (1 << (log_degree - kStageMerging)) + x_idx;
+  int sm_log_stride = 0;
+  int sm_idx = batch_idx << kStageMerging;
+
+  constexpr int num_main_iters = (kNumStages - kTailStages) / kStageMerging;
+#pragma unroll
+  for (int i = 0; i < num_main_iters; i++) {
+    if (i == 0 && kHybrid) {
+      const int32_t inv_prime = basic::StreamingLoadConst(inv_primes + y_idx);
+      const uint32_t *w = twiddle_factors + (tw_y_idx << log_degree);
+      const uint32_t *w_msb = twiddle_factors_msb + (tw_y_idx * kMsbSize);
+      int32_t slocal[kPerThreadElems];
+#pragma unroll
+      for (int j = 0; j < kPerThreadElems; ++j)
+        slocal[j] = static_cast<int32_t>(local[j]);
+      MultiRadixINTT_OT<uint32_t, kPerThreadElems, kStageMerging, kLsbSize,
+                        true>(slocal, tw_idx, w, w_msb, prime, inv_prime);
+#pragma unroll
+      for (int j = 0; j < kPerThreadElems; ++j) {
+        const uint32_t u = static_cast<uint32_t>(slocal[j]);
+        local[j] = min(u, u + prime);
+      }
+    } else {
+      MultiRadixINTTShoup<kPerThreadElems, kStageMerging>(local, tw_idx,
+                                                          w_shoup, prime);
+    }
+
+    if (kUseSwiz && i == 0) {
+      Transpose8x8Warp(local, threadIdx.x & 31);
+      tw_idx >>= kStageMerging;
+      sm_log_stride += kStageMerging;
+      sm_idx = (batch_idx & ((1 << sm_log_stride) - 1)) +
+               ((batch_idx >> sm_log_stride) << (sm_log_stride + kStageMerging));
+      continue;
+    }
+
+#pragma unroll
+    for (int j = 0; j < kPerThreadElems; j++) {
+      const int sm_offset = sm_idx + (j << sm_log_stride);
+      temp[kUseSwiz ? SwizNTT9(sm_offset) : sm_offset] = local[j];
+    }
+    __syncthreads();
+
+    if (i == num_main_iters - 1) {
+      tw_idx >>= kTailStages;
+      sm_log_stride += kTailStages;
+    } else {
+      tw_idx >>= kStageMerging;
+      sm_log_stride += kStageMerging;
+    }
+
+    sm_idx = (batch_idx & ((1 << sm_log_stride) - 1)) +
+             ((batch_idx >> sm_log_stride) << (sm_log_stride + kStageMerging));
+#pragma unroll
+    for (int j = 0; j < kPerThreadElems; j++) {
+      const int sm_offset = sm_idx + (j << sm_log_stride);
+      local[j] = temp[kUseSwiz ? SwizNTT9(sm_offset) : sm_offset];
+    }
+  }
+  MultiRadixINTTLastShoup<kPerThreadElems, kTailStages>(local, tw_idx, w_shoup,
+                                                        prime);
+
+  const int dst_idx = batch_idx + (blockIdx.x * blockDim.x * kPerThreadElems) +
+                      (row_idx << kNumStages);
+#pragma unroll
+  for (int j = 0; j < kPerThreadElems; j++) {
+    dst_limb[dst_idx + (j << (kNumStages - kStageMerging))] = local[j];
+  }
+}
+
+template <int log_degree, bool kHybrid>
+__global__ void INTTPhase1Shoup(
+    uint32_t *dst, const uint32_t *primes, const int32_t *inv_primes,
+    const uint32_t *twiddle_factors, const uint32_t *twiddle_factors_msb,
+    const uint2 *twiddle_shoup, int tw_y_extra, int num_q_primes,
+    InputPtrList<int32_t, 1> src,
+    const __grid_constant__ BatchPtrList<int32_t> batch = {}) {
+  const uint32_t *src_ptr = reinterpret_cast<const uint32_t *>(src.ptrs_[0]);
+  int src_extra = src.extra_;
+  if (batch.size > 0) {
+    dst = reinterpret_cast<uint32_t *>(batch.dst[blockIdx.z]);
+    src_ptr = reinterpret_cast<const uint32_t *>(batch.src[blockIdx.z]);
+    src_extra = batch.extra;
+  }
+  INTTPhase1ShoupImpl<log_degree, kHybrid>(
+      dst, primes, inv_primes, twiddle_factors, twiddle_factors_msb,
+      twiddle_shoup, tw_y_extra, num_q_primes, src_ptr, src_extra);
+}
+
+template <int log_degree, bool kHybrid>
+__global__ void INTTPhase1PairShoup(
+    uint32_t *dst0, uint32_t *dst1, const uint32_t *primes,
+    const int32_t *inv_primes, const uint32_t *twiddle_factors,
+    const uint32_t *twiddle_factors_msb, const uint2 *twiddle_shoup,
+    int tw_y_extra, int num_q_primes, const uint32_t *src0,
+    const uint32_t *src1, int src_extra) {
+  uint32_t *dst = blockIdx.z == 0 ? dst0 : dst1;
+  const uint32_t *src = blockIdx.z == 0 ? src0 : src1;
+  INTTPhase1ShoupImpl<log_degree, kHybrid>(
+      dst, primes, inv_primes, twiddle_factors, twiddle_factors_msb,
+      twiddle_shoup, tw_y_extra, num_q_primes, src, src_extra);
+}
+
+template <int log_degree, elem_func_t<uint32_t> elem_func,
+          int kLogWarpBatching =
+              NTTLaunchConfig<log_degree, NTTType::INTT,
+                              Phase::Phase2>::LogWarpBatching()>
+__device__ __forceinline__ void INTTPhase2ShoupImpl(
+    int32_t *dst, const uint32_t *primes, const int32_t *inv_primes,
+    const uint2 *twiddle_shoup, int tw_y_extra, int num_q_primes,
+    const uint32_t *src_ptr, int src_extra,
+    const InputPtrList<uint32_t, 1> src_const = InputPtrList<uint32_t, 1>()) {
+  extern __shared__ char shared_mem[];
+  uint32_t *temp = reinterpret_cast<uint32_t *>(shared_mem);
+
+  using Config = NTTLaunchConfig<log_degree, NTTType::INTT, Phase::Phase2>;
+  constexpr int kNumStages = Config::RadixStages();
+  constexpr int kStageMerging = Config::StageMerging();
+  constexpr int kPerThreadElems = 1 << kStageMerging;
+  constexpr int kTailStages = (kNumStages - 1) % kStageMerging + 1;
+  constexpr bool kUseSwiz = log_degree == 16 && kNumStages == 7 &&
+                            kStageMerging == 4 && kLogWarpBatching == 4;
+
+  const int y_idx = blockIdx.y;
+  const uint32_t prime = basic::StreamingLoadConst(primes + y_idx);
+  const int32_t inv_prime = basic::StreamingLoadConst(inv_primes + y_idx);
+  int tw_y_idx = y_idx;
+  int src_const_idx = y_idx;
+  const uint32_t *src_limb = src_ptr + (y_idx << log_degree);
+  if (y_idx >= num_q_primes) {
+    tw_y_idx += tw_y_extra;
+    src_limb += src_extra;
+    src_const_idx += src_const.extra_;
+  }
+  const uint32_t src_const_value =
+      basic::StreamingLoadConst(src_const.ptrs_[0] + src_const_idx);
+  int32_t *dst_limb = dst + (y_idx << log_degree);
+  const uint2 *w_shoup = twiddle_shoup + (tw_y_idx << (log_degree - 3));
+
+  uint32_t local[kPerThreadElems];
+  constexpr int initial_log_stride = (log_degree - kNumStages);
+  const int stage_group_idx = threadIdx.x >> kLogWarpBatching;
+  const int batch_idx = threadIdx.x & ((1 << kLogWarpBatching) - 1);
+  const uint32_t *load_ptr =
+      src_limb + (stage_group_idx << (initial_log_stride + kStageMerging)) +
+      batch_idx + (blockIdx.x << kLogWarpBatching);
+#pragma unroll
+  for (int i = 0; i < kPerThreadElems; i++) {
+    local[i] = load_ptr[i << initial_log_stride];
+  }
+
+  int tw_idx = (1 << (kNumStages - kStageMerging)) + stage_group_idx;
+  int sm_log_stride = kLogWarpBatching;
+  int sm_idx =
+      (threadIdx.x & ((1 << sm_log_stride) - 1)) +
+      ((threadIdx.x >> sm_log_stride) << (sm_log_stride + kStageMerging));
+
+  constexpr int num_main_iters = (kNumStages - kTailStages) / kStageMerging;
+#pragma unroll
+  for (int i = 0; i < num_main_iters; i++) {
+    MultiRadixINTTShoup<kPerThreadElems, kStageMerging>(local, tw_idx, w_shoup,
+                                                        prime);
+#pragma unroll
+    for (int j = 0; j < kPerThreadElems; j++) {
+      const int sm_offset = sm_idx + (j << sm_log_stride);
+      temp[kUseSwiz ? SwizNTT7(sm_offset) : sm_offset] = local[j];
+    }
+    __syncthreads();
+
+    if (i == num_main_iters - 1) {
+      tw_idx >>= kTailStages;
+      sm_log_stride += kTailStages;
+    } else {
+      tw_idx >>= kStageMerging;
+      sm_log_stride += kStageMerging;
+    }
+
+    sm_idx =
+        (threadIdx.x & ((1 << sm_log_stride) - 1)) +
+        ((threadIdx.x >> sm_log_stride) << (sm_log_stride + kStageMerging));
+#pragma unroll
+    for (int j = 0; j < kPerThreadElems; j++) {
+      const int sm_offset = sm_idx + (j << sm_log_stride);
+      local[j] = temp[kUseSwiz ? SwizNTT7(sm_offset) : sm_offset];
+    }
+  }
+  MultiRadixINTTLastShoup<kPerThreadElems, kTailStages>(local, tw_idx, w_shoup,
+                                                        prime);
+
+  const int dst_idx = batch_idx + (stage_group_idx << initial_log_stride) +
+                      (blockIdx.x << kLogWarpBatching);
+#pragma unroll
+  for (int j = 0; j < kPerThreadElems; j++) {
+    int32_t out = static_cast<int32_t>(local[j]);
+    elem_func(out, out, src_const_value, prime, inv_prime);
+    dst_limb[dst_idx + (j << (log_degree - kStageMerging))] = out;
+  }
+}
+
+template <int log_degree, elem_func_t<uint32_t> elem_func = NopFunc<uint32_t>,
+          int kLogWarpBatching =
+              NTTLaunchConfig<log_degree, NTTType::INTT,
+                              Phase::Phase2>::LogWarpBatching()>
+__global__ void INTTPhase2Shoup(
+    int32_t *dst, const uint32_t *primes, const int32_t *inv_primes,
+    const uint2 *twiddle_shoup, int tw_y_extra, int num_q_primes,
+    InputPtrList<int32_t, 1> src,
+    const InputPtrList<uint32_t, 1> src_const = InputPtrList<uint32_t, 1>(),
+    const __grid_constant__ BatchPtrList<int32_t> batch = {}) {
+  const uint32_t *src_ptr = reinterpret_cast<const uint32_t *>(src.ptrs_[0]);
+  int src_extra = src.extra_;
+  if (batch.size > 0) {
+    dst = batch.dst[blockIdx.z];
+    src_ptr = reinterpret_cast<const uint32_t *>(batch.src[blockIdx.z]);
+    src_extra = batch.extra;
+  }
+  INTTPhase2ShoupImpl<log_degree, elem_func, kLogWarpBatching>(
+      dst, primes, inv_primes, twiddle_shoup, tw_y_extra, num_q_primes,
+      src_ptr, src_extra, src_const);
+}
+
+template <int log_degree, elem_func_t<uint32_t> elem_func,
+          int kLogWarpBatching =
+              NTTLaunchConfig<log_degree, NTTType::INTT,
+                              Phase::Phase2>::LogWarpBatching()>
+__global__ void INTTPhase2PairShoup(
+    int32_t *dst0, int32_t *dst1, const uint32_t *primes,
+    const int32_t *inv_primes, const uint2 *twiddle_shoup, int tw_y_extra,
+    int num_q_primes, const InputPtrList<uint32_t, 1> src_const) {
+  int32_t *dst = blockIdx.z == 0 ? dst0 : dst1;
+  INTTPhase2ShoupImpl<log_degree, elem_func, kLogWarpBatching>(
+      dst, primes, inv_primes, twiddle_shoup, tw_y_extra, num_q_primes,
+      reinterpret_cast<const uint32_t *>(dst), 0, src_const);
+}
+
+template <int log_degree>
+__device__ __forceinline__ void NTTPhase1ShoupBody(
+    uint32_t *dst, const uint32_t *primes, const int32_t *inv_primes,
+    const uint2 *twiddle_shoup, int tw_y_extra, int num_q_primes,
+    int skip_start, int skip_end, const uint32_t *src_ptr, int src_extra,
+    const InputPtrList<uint32_t, 1> src_const) {
+  extern __shared__ char shared_mem[];
+  uint32_t *temp = reinterpret_cast<uint32_t *>(shared_mem);
+
+  using Config = NTTLaunchConfig<log_degree, NTTType::NTT, Phase::Phase1>;
+  constexpr int kNumStages = Config::RadixStages();
+  constexpr int kStageMerging = Config::StageMerging();
+  constexpr int kPerThreadElems = 1 << kStageMerging;
+  constexpr int kLogWarpBatching = Config::LogWarpBatching();
+
+  int y_idx = blockIdx.y;
+  if (y_idx >= skip_start) {
+    y_idx += (skip_end - skip_start);
+  }
+  const uint32_t prime = basic::StreamingLoadConst(primes + y_idx);
+  int tw_y_idx = y_idx;
+  const uint32_t *src_limb = src_ptr + (y_idx << log_degree);
+  int src_const_idx = y_idx;
+  if (y_idx >= num_q_primes) {
+    tw_y_idx += tw_y_extra;
+    src_limb += src_extra;
+    src_const_idx += src_const.extra_;
+  }
+  uint32_t *dst_limb = dst + (y_idx << log_degree);
+  const uint2 *w_shoup = twiddle_shoup + (tw_y_idx << (log_degree - 3));
+
+  uint32_t local[kPerThreadElems];
+  const int stage_group_idx = threadIdx.x >> kLogWarpBatching;
+  const int batch_idx = threadIdx.x & ((1 << kLogWarpBatching) - 1);
+  const uint32_t *load_ptr = src_limb + batch_idx +
+                             (blockIdx.x << kLogWarpBatching) +
+                             (stage_group_idx << (log_degree - kNumStages));
+#pragma unroll
+  for (int i = 0; i < kPerThreadElems; i++) {
+    local[i] = basic::StreamingLoad<uint32_t>(
+        load_ptr + (i << (log_degree - kStageMerging)));
+  }
+
+  if (src_const.ptrs_[0] != nullptr) {
+    const int32_t inv_prime = basic::StreamingLoadConst(inv_primes + y_idx);
+    const uint32_t src_const_value =
+        basic::StreamingLoadConst(src_const.ptrs_[0] + src_const_idx);
+#pragma unroll
+    for (int i = 0; i < kPerThreadElems; i++) {
+      local[i] =
+          basic::MultMontgomery(local[i], src_const_value, prime, inv_prime);
+    }
+  }
+
+  NTTPhase1StagesShoup<log_degree, kStageMerging, kLogWarpBatching>(
+      local, temp, dst_limb, w_shoup, prime);
+}
+
+template <int log_degree>
+__global__ void NTTPhase1Shoup(
+    uint32_t *dst, const uint32_t *primes, const int32_t *inv_primes,
+    const uint2 *twiddle_shoup, int tw_y_extra, int num_q_primes,
+    int skip_start, int skip_end, InputPtrList<int32_t, 1> src,
+    const InputPtrList<uint32_t, 1> src_const = InputPtrList<uint32_t, 1>(),
+    BatchPtrList<int32_t> batch = {}) {
+  const uint32_t *src_ptr = reinterpret_cast<const uint32_t *>(src.ptrs_[0]);
+  if (batch.size > 0) {
+    dst = reinterpret_cast<uint32_t *>(batch.dst[blockIdx.z]);
+    src_ptr = reinterpret_cast<const uint32_t *>(batch.src[blockIdx.z]);
+  }
+  NTTPhase1ShoupBody<log_degree>(dst, primes, inv_primes, twiddle_shoup,
+                                 tw_y_extra, num_q_primes, skip_start, skip_end,
+                                 src_ptr, src.extra_, src_const);
+}
+
+template <int log_degree>
+__global__ void NTTPhase1PairShoup(
+    uint32_t *dst0, uint32_t *dst1, const uint32_t *primes,
+    const int32_t *inv_primes, const uint2 *twiddle_shoup, int tw_y_extra,
+    int num_q_primes, int skip_start, int skip_end, const uint32_t *src0,
+    const uint32_t *src1,
+    const InputPtrList<uint32_t, 1> src_const = InputPtrList<uint32_t, 1>()) {
+  uint32_t *dst = blockIdx.z == 0 ? dst0 : dst1;
+  const uint32_t *src = blockIdx.z == 0 ? src0 : src1;
+  NTTPhase1ShoupBody<log_degree>(dst, primes, inv_primes, twiddle_shoup,
+                                 tw_y_extra, num_q_primes, skip_start, skip_end,
+                                 src, 0, src_const);
+}
+
+template <int log_degree>
+__global__ void NTTPhase1ModUpDigitsShoup(
+    const uint32_t *primes, const int32_t *inv_primes,
+    const uint2 *twiddle_shoup, int tw_y_extra, int num_q_primes,
+    ModUpNTTBatch<int32_t> batch,
+    const InputPtrList<uint32_t, 1> src_const = InputPtrList<uint32_t, 1>()) {
+  const int d = blockIdx.z;
+  if (d >= batch.count || static_cast<int>(blockIdx.y) >= batch.dst_len[d])
+    return;
+  uint32_t *ptr = reinterpret_cast<uint32_t *>(batch.dst[d]);
+  NTTPhase1ShoupBody<log_degree>(ptr, primes, inv_primes, twiddle_shoup,
+                                 tw_y_extra, num_q_primes, batch.skip_start[d],
+                                 batch.skip_end[d], ptr, 0, src_const);
+}
+
+template <int log_degree, bool kHybrid>
+__device__ __forceinline__ void NTTPhase2ShoupBody(
+    uint32_t *dst, const uint32_t *primes, const int32_t *inv_primes,
+    const uint32_t *twiddle_factors, const uint32_t *twiddle_factors_msb,
+    const uint2 *twiddle_shoup, int tw_y_extra, int num_q_primes,
+    int skip_start, int skip_end, const uint32_t *src_ptr, int src_extra) {
+  extern __shared__ char shared_mem[];
+  uint32_t *temp = reinterpret_cast<uint32_t *>(shared_mem);
+
+  using Config = NTTLaunchConfig<log_degree, NTTType::NTT, Phase::Phase2>;
+  constexpr int kNumStages = Config::RadixStages();
+  constexpr int kStageMerging = Config::StageMerging();
+  constexpr int kPerThreadElems = 1 << kStageMerging;
+  constexpr int kTailStages = (kNumStages - 1) % kStageMerging + 1;
+  constexpr int kLsbSize = Config::LsbSize();
+  constexpr int kMsbSize = (1 << log_degree) / kLsbSize;
+  constexpr int kLogWarpBatching = Config::LogWarpBatching();
+  constexpr bool kUseSwiz =
+      log_degree == 16 && kNumStages == 9 && kStageMerging == 3;
+  const int row_idx = threadIdx.x >> (kNumStages - kStageMerging);
+  const int batch_idx = threadIdx.x & ((1 << (kNumStages - kStageMerging)) - 1);
+  temp += row_idx << kNumStages;
+
+  int y_idx = blockIdx.y;
+  if (y_idx >= skip_start) {
+    y_idx += (skip_end - skip_start);
+  }
+  const uint32_t prime = basic::StreamingLoadConst(primes + y_idx);
+  int tw_y_idx = y_idx;
+  const uint32_t *src_limb = src_ptr + (y_idx << log_degree);
+  if (y_idx >= num_q_primes) {
+    tw_y_idx += tw_y_extra;
+    src_limb += src_extra;
+  }
+  uint32_t *dst_limb = dst + (y_idx << log_degree);
+  const uint2 *w_shoup = twiddle_shoup + (tw_y_idx << (log_degree - 3));
+
+  uint32_t local[kPerThreadElems];
+  constexpr int log_stride = kNumStages - kStageMerging;
+  const uint32_t *load_ptr =
+      src_limb + batch_idx + (blockIdx.x << (kNumStages + kLogWarpBatching)) +
+      (row_idx << kNumStages);
+#pragma unroll
+  for (int i = 0; i < kPerThreadElems; i++) {
+    local[i] = load_ptr[i << log_stride];
+  }
+
+  const int x_idx = blockIdx.x * blockDim.x + threadIdx.x;
+  const int final_tw_idx = (1 << (log_degree - kStageMerging)) + x_idx;
+  int tw_idx = final_tw_idx >> (kNumStages - kStageMerging);
+  int sm_log_stride = log_stride;
+
+  MultiRadixNTTFirstShoup<kPerThreadElems, kTailStages>(local, tw_idx, w_shoup,
+                                                        prime);
+#pragma unroll
+  for (int j = 0; j < kPerThreadElems; j++) {
+    const int sm_idx = batch_idx + (j << sm_log_stride);
+    temp[kUseSwiz ? SwizNTT9(sm_idx) : sm_idx] = local[j];
+  }
+  __syncthreads();
+  sm_log_stride -= kTailStages;
+
+  constexpr int num_main_iters = (kNumStages - kTailStages) / kStageMerging;
+#pragma unroll
+  for (int i = num_main_iters - 1; i >= 0; i--) {
+    const int sm_idx =
+        ((batch_idx >> sm_log_stride) << (sm_log_stride + kStageMerging)) +
+        (batch_idx & ((1 << sm_log_stride) - 1));
+    if (!(kUseSwiz && i == 0)) {
+#pragma unroll
+      for (int j = 0; j < kPerThreadElems; j++) {
+        const int sm_offset = sm_idx + (j << sm_log_stride);
+        local[j] = temp[kUseSwiz ? SwizNTT9(sm_offset) : sm_offset];
+      }
+    }
+
+    const int stage_tw_idx = final_tw_idx >> (kStageMerging * i);
+    if (i == 0 && kHybrid) {
+      const int32_t inv_prime = basic::StreamingLoadConst(inv_primes + y_idx);
+      const uint32_t *w = twiddle_factors + (tw_y_idx << log_degree);
+      const uint32_t *w_msb = twiddle_factors_msb + (tw_y_idx * kMsbSize);
+      int32_t slocal[kPerThreadElems];
+#pragma unroll
+      for (int j = 0; j < kPerThreadElems; ++j)
+        slocal[j] = static_cast<int32_t>(local[j]);
+      MultiRadixNTT_OT<uint32_t, kPerThreadElems, kStageMerging, kLsbSize,
+                       true>(slocal, stage_tw_idx, w, w_msb, prime, inv_prime);
+#pragma unroll
+      for (int j = 0; j < kPerThreadElems; ++j) {
+        const uint32_t u = static_cast<uint32_t>(slocal[j]);
+        local[j] = min(u, u + prime);
+      }
+      break;
+    } else {
+      MultiRadixNTTShoup<kPerThreadElems, kStageMerging>(local, stage_tw_idx,
+                                                         w_shoup, prime);
+    }
+    if (i == 0) break;
+    if (kUseSwiz && i == 1) {
+      Transpose8x8Warp(local, threadIdx.x & 31);
+      sm_log_stride -= kStageMerging;
+      continue;
+    }
+#pragma unroll
+    for (int j = 0; j < kPerThreadElems; j++) {
+      const int sm_offset = sm_idx + (j << sm_log_stride);
+      temp[kUseSwiz ? SwizNTT9(sm_offset) : sm_offset] = local[j];
+    }
+    __syncthreads();
+    sm_log_stride -= kStageMerging;
+  }
+
+  uint32_t *dst_ptr = dst_limb + (x_idx << kStageMerging);
+  basic::VectorizedMove<uint32_t, kPerThreadElems>(dst_ptr, local);
+}
+
+template <int log_degree, bool kHybrid>
+__global__ void NTTPhase2Shoup(
+    uint32_t *dst, const uint32_t *primes, const int32_t *inv_primes,
+    const uint32_t *twiddle_factors, const uint32_t *twiddle_factors_msb,
+    const uint2 *twiddle_shoup, int tw_y_extra, int num_q_primes,
+    int skip_start, int skip_end, InputPtrList<int32_t, 1> src,
+    BatchPtrList<int32_t> batch = {}) {
+  const uint32_t *src_ptr = reinterpret_cast<const uint32_t *>(src.ptrs_[0]);
+  if (batch.size > 0) {
+    dst = reinterpret_cast<uint32_t *>(batch.dst[blockIdx.z]);
+    src_ptr = reinterpret_cast<const uint32_t *>(batch.src[blockIdx.z]);
+  }
+  NTTPhase2ShoupBody<log_degree, kHybrid>(
+      dst, primes, inv_primes, twiddle_factors, twiddle_factors_msb,
+      twiddle_shoup, tw_y_extra, num_q_primes, skip_start, skip_end, src_ptr,
+      src.extra_);
+}
+
+template <int log_degree, bool fused, bool kHybrid>
+__global__ void NTTPhase2ModUpDigitsShoup(
+    const uint32_t *primes, const int32_t *inv_primes,
+    const uint32_t *twiddle_factors, const uint32_t *twiddle_factors_msb,
+    const uint2 *twiddle_shoup, int tw_y_extra, int num_q_primes,
+    const __grid_constant__ ModUpNTTBatch<int32_t> batch,
+    const uint32_t *original = nullptr) {
+  using Config = NTTLaunchConfig<log_degree, NTTType::NTT, Phase::Phase2>;
+  const int d = blockIdx.z;
+  if (d >= batch.count) return;
+  const int extra_row = static_cast<int>(blockIdx.y) - batch.dst_len[d];
+  if (extra_row >= 0) {
+    if (fused && original != nullptr) {
+      constexpr int elems = 1 << Config::StageMerging();
+      const int y = batch.skip_start[d] + extra_row;
+      const int offset =
+          (y << log_degree) + (blockIdx.x * blockDim.x + threadIdx.x) * elems;
+      basic::VectorizedMove<uint32_t, elems>(
+          reinterpret_cast<uint32_t *>(batch.dst[d]) + offset,
+          original + offset);
+    }
+    return;
+  }
+  const int input_offset =
+      fused ? blockIdx.x * Config::BlockDim() * (1 << Config::StageMerging())
+            : 0;
+  uint32_t *dst_d = reinterpret_cast<uint32_t *>(batch.dst[d]);
+  NTTPhase2ShoupBody<log_degree, kHybrid>(
+      dst_d, primes, inv_primes, twiddle_factors, twiddle_factors_msb,
+      twiddle_shoup, tw_y_extra, num_q_primes, batch.skip_start[d],
+      batch.skip_end[d], dst_d + input_offset, 0);
+}
+
+template <int log_degree, bool kHybrid, bool kDeferSrc2>
+__device__ __forceinline__ void NTTPhase2ForModDownShoupImpl(
+    uint32_t *dst, const uint32_t *primes, const int32_t *inv_primes,
+    const uint32_t *twiddle_factors, const uint32_t *twiddle_factors_msb,
+    const uint2 *twiddle_shoup, int src2_start, int src2_end,
+    const uint32_t *src, const uint32_t *src2, const uint32_t *inv_p_prod,
+    const uint32_t *src2_padding = nullptr) {
+  extern __shared__ char shared_mem[];
+  uint32_t *temp = reinterpret_cast<uint32_t *>(shared_mem);
+
+  using Config = NTTLaunchConfig<log_degree, NTTType::NTT, Phase::Phase2>;
+  constexpr int kNumStages = Config::RadixStages();
+  constexpr int kStageMerging = Config::StageMerging();
+  constexpr int kPerThreadElems = 1 << kStageMerging;
+  constexpr int kTailStages = (kNumStages - 1) % kStageMerging + 1;
+  constexpr int kLsbSize = Config::LsbSize();
+  constexpr int kMsbSize = (1 << log_degree) / kLsbSize;
+  constexpr bool kUseSwiz =
+      log_degree == 16 && kNumStages == 9 && kStageMerging == 3;
+  const int row_idx = threadIdx.x >> (kNumStages - kStageMerging);
+  const int batch_idx = threadIdx.x & ((1 << (kNumStages - kStageMerging)) - 1);
+  temp += row_idx << kNumStages;
+
+  const int y_idx = blockIdx.y;
+  const uint32_t prime = basic::StreamingLoadConst(primes + y_idx);
+  const int32_t inv_prime = basic::StreamingLoadConst(inv_primes + y_idx);
+  const uint32_t *src_limb = src + (y_idx << log_degree);
+  uint32_t *dst_limb = dst + (y_idx << log_degree);
+  const uint2 *w_shoup = twiddle_shoup + (y_idx << (log_degree - 3));
+
+  const int src2_y = y_idx - src2_start;
+  const bool present = src2_y >= 0 && y_idx < src2_end;
+  const int coeff = (blockIdx.x * blockDim.x + threadIdx.x) * kPerThreadElems;
+  alignas(16) uint32_t original[kPerThreadElems]{};
+  int32_t scale = 0, padding = 0;
+  if constexpr (!kDeferSrc2) {
+    if (present) {
+      basic::VectorizedMove<uint32_t, kPerThreadElems>(
+          original, src2 + (src2_y << log_degree) + coeff);
+    }
+    scale = static_cast<int32_t>(basic::StreamingLoadConst(inv_p_prod + y_idx));
+    if (present && src2_padding) {
+      padding = static_cast<int32_t>(
+          basic::StreamingLoadConst(src2_padding + src2_y));
+    }
+  }
+
+  uint32_t local[kPerThreadElems];
+  constexpr int log_stride = kNumStages - kStageMerging;
+  const uint32_t *load_ptr =
+      src_limb + batch_idx + (blockIdx.x * blockDim.x * kPerThreadElems) +
+      (row_idx << kNumStages);
+#pragma unroll
+  for (int i = 0; i < kPerThreadElems; i++) {
+    local[i] = load_ptr[i << log_stride];
+  }
+
+  const int x_idx = blockIdx.x * blockDim.x + threadIdx.x;
+  const int final_tw_idx = (1 << (log_degree - kStageMerging)) + x_idx;
+  int tw_idx = final_tw_idx >> (kNumStages - kStageMerging);
+  int sm_log_stride = log_stride;
+
+  MultiRadixNTTFirstShoup<kPerThreadElems, kTailStages>(local, tw_idx, w_shoup,
+                                                        prime);
+#pragma unroll
+  for (int j = 0; j < kPerThreadElems; j++) {
+    const int sm_idx = batch_idx + (j << sm_log_stride);
+    temp[kUseSwiz ? SwizNTT9(sm_idx) : sm_idx] = local[j];
+  }
+  __syncthreads();
+  sm_log_stride -= kTailStages;
+
+  constexpr int num_main_iters = (kNumStages - kTailStages) / kStageMerging;
+#pragma unroll
+  for (int i = num_main_iters - 1; i >= 0; i--) {
+    const int sm_idx =
+        ((batch_idx >> sm_log_stride) << (sm_log_stride + kStageMerging)) +
+        (batch_idx & ((1 << sm_log_stride) - 1));
+    if (!(kUseSwiz && i == 0)) {
+#pragma unroll
+      for (int j = 0; j < kPerThreadElems; j++) {
+        const int sm_offset = sm_idx + (j << sm_log_stride);
+        local[j] = temp[kUseSwiz ? SwizNTT9(sm_offset) : sm_offset];
+      }
+    }
+
+    const int stage_tw_idx = final_tw_idx >> (kStageMerging * i);
+    if (i == 0 && kHybrid) {
+      const uint32_t *w = twiddle_factors + (y_idx << log_degree);
+      const uint32_t *w_msb = twiddle_factors_msb + (y_idx * kMsbSize);
+      int32_t slocal[kPerThreadElems];
+#pragma unroll
+      for (int j = 0; j < kPerThreadElems; ++j)
+        slocal[j] = static_cast<int32_t>(local[j]);
+      MultiRadixNTT_OT<uint32_t, kPerThreadElems, kStageMerging, kLsbSize,
+                       true>(slocal, stage_tw_idx, w, w_msb, prime, inv_prime);
+#pragma unroll
+      for (int j = 0; j < kPerThreadElems; ++j) {
+        const uint32_t u = static_cast<uint32_t>(slocal[j]);
+        local[j] = min(u, u + prime);
+      }
+      break;
+    } else {
+      MultiRadixNTTShoup<kPerThreadElems, kStageMerging>(local, stage_tw_idx,
+                                                         w_shoup, prime);
+    }
+    if (i == 0) break;
+    if (kUseSwiz && i == 1) {
+      Transpose8x8Warp(local, threadIdx.x & 31);
+      sm_log_stride -= kStageMerging;
+      continue;
+    }
+#pragma unroll
+    for (int j = 0; j < kPerThreadElems; j++) {
+      const int sm_offset = sm_idx + (j << sm_log_stride);
+      temp[kUseSwiz ? SwizNTT9(sm_offset) : sm_offset] = local[j];
+    }
+    __syncthreads();
+    sm_log_stride -= kStageMerging;
+  }
+
+  if constexpr (kDeferSrc2) {
+    if (present) {
+      basic::VectorizedMove<uint32_t, kPerThreadElems>(
+          original, src2 + (src2_y << log_degree) + coeff);
+    }
+    scale = static_cast<int32_t>(basic::StreamingLoadConst(inv_p_prod + y_idx));
+    if (present && src2_padding) {
+      padding = static_cast<int32_t>(
+          basic::StreamingLoadConst(src2_padding + src2_y));
+    }
+  }
+
+  if (present && src2_padding) {
+#pragma unroll
+    for (int i = 0; i < kPerThreadElems; ++i) {
+      int32_t v = basic::detail::__mult_montgomery_lazy<uint32_t>(
+          static_cast<int32_t>(original[i]), padding, prime, inv_prime);
+      if (v < 0) v += static_cast<int32_t>(prime);
+      v = basic::detail::__mult_montgomery_lazy<uint32_t>(
+          v - static_cast<int32_t>(local[i]), scale, prime, inv_prime);
+      local[i] =
+          static_cast<uint32_t>(v < 0 ? v + static_cast<int32_t>(prime) : v);
+    }
+  } else {
+#pragma unroll
+    for (int i = 0; i < kPerThreadElems; ++i) {
+      int32_t v = basic::detail::__mult_montgomery_lazy<uint32_t>(
+          static_cast<int32_t>(original[i]) - static_cast<int32_t>(local[i]),
+          scale, prime, inv_prime);
+      local[i] =
+          static_cast<uint32_t>(v < 0 ? v + static_cast<int32_t>(prime) : v);
+    }
+  }
+  basic::VectorizedMove<uint32_t, kPerThreadElems>(dst_limb + coeff, local);
+}
+
+template <int log_degree, bool kHybrid, bool kDeferSrc2>
+__global__ void NTTPhase2ForModDownPairShoup(
+    uint32_t *dst0, uint32_t *dst1, const uint32_t *primes,
+    const int32_t *inv_primes, const uint32_t *twiddle_factors,
+    const uint32_t *twiddle_factors_msb, const uint2 *twiddle_shoup,
+    int src2_start, int src2_end, const uint32_t *src2_0,
+    const uint32_t *src2_1, const uint32_t *inv_p_prod,
+    const uint32_t *src2_padding = nullptr) {
+  uint32_t *dst = blockIdx.z == 0 ? dst0 : dst1;
+  const uint32_t *src2 = blockIdx.z == 0 ? src2_0 : src2_1;
+  NTTPhase2ForModDownShoupImpl<log_degree, kHybrid, kDeferSrc2>(
+      dst, primes, inv_primes, twiddle_factors, twiddle_factors_msb,
+      twiddle_shoup, src2_start, src2_end, dst, src2, inv_p_prod, src2_padding);
+}
+
+template <int log_degree, bool kHybrid, bool kDeferSrc2>
+__global__ void NTTPhase2ForModDownShoup(
+    uint32_t *dst, const uint32_t *primes, const int32_t *inv_primes,
+    const uint32_t *twiddle_factors, const uint32_t *twiddle_factors_msb,
+    const uint2 *twiddle_shoup, int src2_start, int src2_end,
+    const uint32_t *src, const uint32_t *src2, const uint32_t *inv_p_prod,
+    const uint32_t *src2_padding = nullptr,
+    const __grid_constant__ BatchPtrList<int32_t> batch = {}) {
+  if (batch.size > 0) {
+    dst = reinterpret_cast<uint32_t *>(batch.dst[blockIdx.z]);
+    src = reinterpret_cast<const uint32_t *>(batch.src[blockIdx.z]);
+    src2 = reinterpret_cast<const uint32_t *>(batch.src2[blockIdx.z]);
+  }
+  NTTPhase2ForModDownShoupImpl<log_degree, kHybrid, kDeferSrc2>(
+      dst, primes, inv_primes, twiddle_factors, twiddle_factors_msb,
+      twiddle_shoup, src2_start, src2_end, src, src2, inv_p_prod, src2_padding);
+}
+
 }  // namespace kernel
 
 // ----- template for each functions ------
@@ -835,6 +1614,13 @@ void NTTHandler<word>::NTT(DvView<word> &dst, const NPInfo &np,
   const word *tw_ptr = twiddle_factors_.data() + ter_left * param_.degree_;
   const word *tw_msb_ptr =
       twiddle_factors_msb_.data() + ter_left * GetMsbSize();
+  const int shoup_mode =
+      (std::is_same_v<word, uint32_t> && log_degree == 16) ? ShoupNttMode() : 0;
+  const uint2 *tw_shoup_ptr =
+      shoup_mode > 0
+          ? reinterpret_cast<const uint2 *>(twiddle_factors_shoup_.data()) +
+                ter_left * (param_.degree_ >> 3)
+          : nullptr;
 
   // Phase 1
   const cudaStream_t stream = ActiveStream();
@@ -845,6 +1631,24 @@ void NTTHandler<word>::NTT(DvView<word> &dst, const NPInfo &np,
   int shared_mem_size = block_dim * (1 << stage_merging) * sizeof(word);
   constexpr_for<min_log_degree_, max_log_degree_ + 1>([&](auto j) {
     if (log_degree != j) return;
+    if constexpr (std::is_same_v<word, uint32_t> && j == 16) {
+      if (shoup_mode > 0) {
+        if (montgomery_conversion) {
+          InputPtrList<word, 1> src_const_ptr_list;
+          src_const_ptr_list.ptrs_[0] = montgomery_converter_.data() + ter_left;
+          src_const_ptr_list.extra_ = main_left;
+          kernel::NTTPhase1Shoup<j><<<grid_dim, block_dim, shared_mem_size, stream>>>(
+              reinterpret_cast<uint32_t *>(dst_ptr), primes, inv_primes,
+              tw_shoup_ptr, main_left, num_q_primes, 0, 0, src_ptr_list,
+              src_const_ptr_list);
+        } else {
+          kernel::NTTPhase1Shoup<j><<<grid_dim, block_dim, shared_mem_size, stream>>>(
+              reinterpret_cast<uint32_t *>(dst_ptr), primes, inv_primes,
+              tw_shoup_ptr, main_left, num_q_primes, 0, 0, src_ptr_list);
+        }
+        return;
+      }
+    }
     if (montgomery_conversion) {
       InputPtrList<word, 1> src_const_ptr_list;
       src_const_ptr_list.ptrs_[0] = montgomery_converter_.data() + ter_left;
@@ -870,6 +1674,23 @@ void NTTHandler<word>::NTT(DvView<word> &dst, const NPInfo &np,
   shared_mem_size = block_dim * (1 << stage_merging) * sizeof(word);
   constexpr_for<min_log_degree_, max_log_degree_ + 1>([&](auto j) {
     if (log_degree != j) return;
+    if constexpr (std::is_same_v<word, uint32_t> && j == 16) {
+      if (shoup_mode == 2) {
+        kernel::NTTPhase2Shoup<j, false>
+            <<<grid_dim, block_dim, shared_mem_size, stream>>>(
+                reinterpret_cast<uint32_t *>(dst_ptr), primes, inv_primes,
+                tw_ptr, tw_msb_ptr, tw_shoup_ptr, main_left, num_q_primes, 0, 0,
+                src_ptr_list);
+        return;
+      } else if (shoup_mode == 1) {
+        kernel::NTTPhase2Shoup<j, true>
+            <<<grid_dim, block_dim, shared_mem_size, stream>>>(
+                reinterpret_cast<uint32_t *>(dst_ptr), primes, inv_primes,
+                tw_ptr, tw_msb_ptr, tw_shoup_ptr, main_left, num_q_primes, 0, 0,
+                src_ptr_list);
+        return;
+      }
+    }
     kernel::NTTPhase2<word, j><<<grid_dim, block_dim, shared_mem_size, stream>>>(
         dst_ptr, primes, inv_primes, tw_ptr, tw_msb_ptr, main_left,
         num_q_primes, 0, 0, src_ptr_list);
@@ -903,6 +1724,13 @@ void NTTHandler<word>::INTT(DvView<word> &dst, const NPInfo &np,
   const word *tw_ptr = inv_twiddle_factors_.data() + ter_left * param_.degree_;
   const word *tw_msb_ptr =
       inv_twiddle_factors_msb_.data() + ter_left * GetMsbSize();
+  const int shoup_mode =
+      (std::is_same_v<word, uint32_t> && log_degree == 16) ? ShoupNttMode() : 0;
+  const uint2 *tw_shoup_ptr =
+      shoup_mode > 0
+          ? reinterpret_cast<const uint2 *>(inv_twiddle_factors_shoup_.data()) +
+                ter_left * (param_.degree_ >> 3)
+          : nullptr;
 
   // Phase 1
   const cudaStream_t stream = ActiveStream();
@@ -918,6 +1746,23 @@ void NTTHandler<word>::INTT(DvView<word> &dst, const NPInfo &np,
 
   constexpr_for<min_log_degree_, max_log_degree_ + 1>([&](auto j) {
     if (log_degree != j) return;
+    if constexpr (std::is_same_v<word, uint32_t> && j == 16) {
+      if (shoup_mode == 2) {
+        kernel::INTTPhase1Shoup<j, false>
+            <<<grid_dim, block_dim, shared_mem_size, stream>>>(
+                reinterpret_cast<uint32_t *>(dst_ptr), primes, inv_primes,
+                tw_ptr, tw_msb_ptr, tw_shoup_ptr, main_left, num_q_primes,
+                src_ptr_list);
+        return;
+      } else if (shoup_mode == 1) {
+        kernel::INTTPhase1Shoup<j, true>
+            <<<grid_dim, block_dim, shared_mem_size, stream>>>(
+                reinterpret_cast<uint32_t *>(dst_ptr), primes, inv_primes,
+                tw_ptr, tw_msb_ptr, tw_shoup_ptr, main_left, num_q_primes,
+                src_ptr_list);
+        return;
+      }
+    }
     kernel::INTTPhase1<word, j><<<grid_dim, block_dim, shared_mem_size, stream>>>(
         dst_ptr, primes, inv_primes, tw_ptr, tw_msb_ptr, main_left,
         num_q_primes, src_ptr_list);
@@ -944,6 +1789,30 @@ void NTTHandler<word>::INTT(DvView<word> &dst, const NPInfo &np,
 
   constexpr_for<min_log_degree_, max_log_degree_ + 1>([&](auto j) {
     if (log_degree != j) return;
+    if constexpr (std::is_same_v<word, uint32_t> && j == 16) {
+      if (shoup_mode > 0) {
+        using P2Cfg = NTTLaunchConfig<16, NTTType::INTT, Phase::Phase2>;
+        if constexpr (P2Cfg::LogWarpBatching() == 4 &&
+                      P2Cfg::StageMerging() == 4) {
+          if (UseWideInttPhase2(num_total_primes)) {
+            const int w_bd = block_dim << 1;
+            const dim3 w_gd(param_.degree_ / (1 << stage_merging) / w_bd,
+                            num_total_primes);
+            const int w_sm = w_bd * (1 << stage_merging) * sizeof(word);
+            kernel::INTTPhase2Shoup<j, kernel::MultConst<uint32_t>, 5>
+                <<<w_gd, w_bd, w_sm, stream>>>(
+                    dst_ptr, primes, inv_primes, tw_shoup_ptr, main_left,
+                    num_q_primes, src_ptr_list, src_const_ptr_list);
+            return;
+          }
+        }
+        kernel::INTTPhase2Shoup<j, kernel::MultConst<uint32_t>>
+            <<<grid_dim, block_dim, shared_mem_size, stream>>>(
+                dst_ptr, primes, inv_primes, tw_shoup_ptr, main_left,
+                num_q_primes, src_ptr_list, src_const_ptr_list);
+        return;
+      }
+    }
     kernel::INTTPhase2<word, j, kernel::MultConst<word>>
         <<<grid_dim, block_dim, shared_mem_size, stream>>>(
             dst_ptr, primes, inv_primes, tw_ptr, main_left, num_q_primes,
@@ -978,6 +1847,13 @@ void NTTHandler<word>::INTTAndMultConst(DvView<word> &dst, const NPInfo &np,
   const word *tw_ptr = inv_twiddle_factors_.data() + ter_left * param_.degree_;
   const word *tw_msb_ptr =
       inv_twiddle_factors_msb_.data() + ter_left * GetMsbSize();
+  const int shoup_mode =
+      (std::is_same_v<word, uint32_t> && log_degree == 16) ? ShoupNttMode() : 0;
+  const uint2 *tw_shoup_ptr =
+      shoup_mode > 0
+          ? reinterpret_cast<const uint2 *>(inv_twiddle_factors_shoup_.data()) +
+                ter_left * (param_.degree_ >> 3)
+          : nullptr;
 
   // Phase 1
   const cudaStream_t stream = ActiveStream();
@@ -993,6 +1869,23 @@ void NTTHandler<word>::INTTAndMultConst(DvView<word> &dst, const NPInfo &np,
 
   constexpr_for<min_log_degree_, max_log_degree_ + 1>([&](auto j) {
     if (log_degree != j) return;
+    if constexpr (std::is_same_v<word, uint32_t> && j == 16) {
+      if (shoup_mode == 2) {
+        kernel::INTTPhase1Shoup<j, false>
+            <<<grid_dim, block_dim, shared_mem_size, stream>>>(
+                reinterpret_cast<uint32_t *>(dst_ptr), primes, inv_primes,
+                tw_ptr, tw_msb_ptr, tw_shoup_ptr, main_left, num_q_primes,
+                src_ptr_list);
+        return;
+      } else if (shoup_mode == 1) {
+        kernel::INTTPhase1Shoup<j, true>
+            <<<grid_dim, block_dim, shared_mem_size, stream>>>(
+                reinterpret_cast<uint32_t *>(dst_ptr), primes, inv_primes,
+                tw_ptr, tw_msb_ptr, tw_shoup_ptr, main_left, num_q_primes,
+                src_ptr_list);
+        return;
+      }
+    }
     kernel::INTTPhase1<word, j><<<grid_dim, block_dim, shared_mem_size, stream>>>(
         dst_ptr, primes, inv_primes, tw_ptr, tw_msb_ptr, main_left,
         num_q_primes, src_ptr_list);
@@ -1014,6 +1907,44 @@ void NTTHandler<word>::INTTAndMultConst(DvView<word> &dst, const NPInfo &np,
 
   constexpr_for<min_log_degree_, max_log_degree_ + 1>([&](auto j) {
     if (log_degree != j) return;
+    if constexpr (std::is_same_v<word, uint32_t> && j == 16) {
+      if (shoup_mode > 0) {
+        using P2Cfg = NTTLaunchConfig<16, NTTType::INTT, Phase::Phase2>;
+        if constexpr (P2Cfg::LogWarpBatching() == 4 &&
+                      P2Cfg::StageMerging() == 4) {
+          if (UseWideInttPhase2(num_total_primes)) {
+            const int w_bd = block_dim << 1;
+            const dim3 w_gd(param_.degree_ / (1 << stage_merging) / w_bd,
+                            num_total_primes);
+            const int w_sm = w_bd * (1 << stage_merging) * sizeof(word);
+            if (normalize) {
+              kernel::INTTPhase2Shoup<j, kernel::MultConstNormalize<uint32_t>, 5>
+                  <<<w_gd, w_bd, w_sm, stream>>>(
+                      dst_ptr, primes, inv_primes, tw_shoup_ptr, main_left,
+                      num_q_primes, src_ptr_list, src_const_ptr_list);
+            } else {
+              kernel::INTTPhase2Shoup<j, kernel::MultConst<uint32_t>, 5>
+                  <<<w_gd, w_bd, w_sm, stream>>>(
+                      dst_ptr, primes, inv_primes, tw_shoup_ptr, main_left,
+                      num_q_primes, src_ptr_list, src_const_ptr_list);
+            }
+            return;
+          }
+        }
+        if (normalize) {
+          kernel::INTTPhase2Shoup<j, kernel::MultConstNormalize<uint32_t>>
+              <<<grid_dim, block_dim, shared_mem_size, stream>>>(
+                  dst_ptr, primes, inv_primes, tw_shoup_ptr, main_left,
+                  num_q_primes, src_ptr_list, src_const_ptr_list);
+        } else {
+          kernel::INTTPhase2Shoup<j, kernel::MultConst<uint32_t>>
+              <<<grid_dim, block_dim, shared_mem_size, stream>>>(
+                  dst_ptr, primes, inv_primes, tw_shoup_ptr, main_left,
+                  num_q_primes, src_ptr_list, src_const_ptr_list);
+        }
+        return;
+      }
+    }
     if (normalize) {
       kernel::INTTPhase2<word, j, kernel::MultConstNormalize<word>>
           <<<grid_dim, block_dim, shared_mem_size, stream>>>(
@@ -1047,6 +1978,13 @@ void NTTHandler<word>::INTTAndMultConstBatch(
   const word *tw_ptr = inv_twiddle_factors_.data() + ter_left * param_.degree_;
   const word *tw_msb_ptr =
       inv_twiddle_factors_msb_.data() + ter_left * GetMsbSize();
+  const int shoup_mode =
+      (std::is_same_v<word, uint32_t> && log_degree == 16) ? ShoupNttMode() : 0;
+  const uint2 *tw_shoup_ptr =
+      shoup_mode > 0
+          ? reinterpret_cast<const uint2 *>(inv_twiddle_factors_shoup_.data()) +
+                ter_left * (param_.degree_ >> 3)
+          : nullptr;
 
   InputPtrList<word, 1> src_const_ptr_list(src_const);
   src_const_ptr_list.extra_ = src_const.QSize() - num_q_primes;
@@ -1070,6 +2008,23 @@ void NTTHandler<word>::INTTAndMultConstBatch(
     int shared_mem_size = block_dim * (1 << stage_merging) * sizeof(word);
     constexpr_for<min_log_degree_, max_log_degree_ + 1>([&](auto j) {
       if (log_degree != j) return;
+      if constexpr (std::is_same_v<word, uint32_t> && j == 16) {
+        if (shoup_mode == 2) {
+          kernel::INTTPhase1Shoup<j, false>
+              <<<grid_dim, block_dim, shared_mem_size, stream>>>(
+                  reinterpret_cast<uint32_t *>(batch.dst[0]), primes,
+                  inv_primes, tw_ptr, tw_msb_ptr, tw_shoup_ptr, main_left,
+                  num_q_primes, InputPtrList<int32_t, 1>(), batch);
+          return;
+        } else if (shoup_mode == 1) {
+          kernel::INTTPhase1Shoup<j, true>
+              <<<grid_dim, block_dim, shared_mem_size, stream>>>(
+                  reinterpret_cast<uint32_t *>(batch.dst[0]), primes,
+                  inv_primes, tw_ptr, tw_msb_ptr, tw_shoup_ptr, main_left,
+                  num_q_primes, InputPtrList<int32_t, 1>(), batch);
+          return;
+        }
+      }
       kernel::INTTPhase1<word, j>
           <<<grid_dim, block_dim, shared_mem_size, stream>>>(
               batch.dst[0], primes, inv_primes, tw_ptr, tw_msb_ptr, main_left,
@@ -1084,6 +2039,48 @@ void NTTHandler<word>::INTTAndMultConstBatch(
     shared_mem_size = block_dim * (1 << stage_merging) * sizeof(word);
     constexpr_for<min_log_degree_, max_log_degree_ + 1>([&](auto j) {
       if (log_degree != j) return;
+      if constexpr (std::is_same_v<word, uint32_t> && j == 16) {
+        if (shoup_mode > 0) {
+          using P2Cfg = NTTLaunchConfig<16, NTTType::INTT, Phase::Phase2>;
+          if constexpr (P2Cfg::LogWarpBatching() == 4 &&
+                        P2Cfg::StageMerging() == 4) {
+            if (UseWideInttPhase2(num_total_primes * count)) {
+              const int w_bd = block_dim << 1;
+              const dim3 w_gd(param_.degree_ / (1 << stage_merging) / w_bd,
+                              num_total_primes, count);
+              const int w_sm = w_bd * (1 << stage_merging) * sizeof(word);
+              if (normalize) {
+                kernel::INTTPhase2Shoup<j, kernel::MultConstNormalize<uint32_t>,
+                                        5><<<w_gd, w_bd, w_sm, stream>>>(
+                    batch.dst[0], primes, inv_primes, tw_shoup_ptr, main_left,
+                    num_q_primes, InputPtrList<int32_t, 1>(),
+                    src_const_ptr_list, batch);
+              } else {
+                kernel::INTTPhase2Shoup<j, kernel::MultConst<uint32_t>, 5>
+                    <<<w_gd, w_bd, w_sm, stream>>>(
+                        batch.dst[0], primes, inv_primes, tw_shoup_ptr,
+                        main_left, num_q_primes, InputPtrList<int32_t, 1>(),
+                        src_const_ptr_list, batch);
+              }
+              return;
+            }
+          }
+          if (normalize) {
+            kernel::INTTPhase2Shoup<j, kernel::MultConstNormalize<uint32_t>>
+                <<<grid_dim, block_dim, shared_mem_size, stream>>>(
+                    batch.dst[0], primes, inv_primes, tw_shoup_ptr, main_left,
+                    num_q_primes, InputPtrList<int32_t, 1>(),
+                    src_const_ptr_list, batch);
+          } else {
+            kernel::INTTPhase2Shoup<j, kernel::MultConst<uint32_t>>
+                <<<grid_dim, block_dim, shared_mem_size, stream>>>(
+                    batch.dst[0], primes, inv_primes, tw_shoup_ptr, main_left,
+                    num_q_primes, InputPtrList<int32_t, 1>(),
+                    src_const_ptr_list, batch);
+          }
+          return;
+        }
+      }
       if (normalize) {
         kernel::INTTPhase2<word, j, kernel::MultConstNormalize<word>>
             <<<grid_dim, block_dim, shared_mem_size, stream>>>(
@@ -1202,6 +2199,13 @@ void NTTHandler<word>::NTTForModUpDigits(const ModUpDigitBatch<word> &batch,
   const word *tw_ptr = twiddle_factors_.data() + ter_left * param_.degree_;
   const word *tw_msb_ptr =
       twiddle_factors_msb_.data() + ter_left * GetMsbSize();
+  const int shoup_mode =
+      (std::is_same_v<word, uint32_t> && log_degree == 16) ? ShoupNttMode() : 0;
+  const uint2 *tw_shoup_ptr =
+      shoup_mode > 0
+          ? reinterpret_cast<const uint2 *>(twiddle_factors_shoup_.data()) +
+                ter_left * (param_.degree_ >> 3)
+          : nullptr;
 
   kernel::ModUpNTTBatch<signed_word> ntt_batch{};
   ntt_batch.count = batch.count;
@@ -1234,17 +2238,52 @@ void NTTHandler<word>::NTTForModUpDigits(const ModUpDigitBatch<word> &batch,
       if (fuse_conversion) {
         static const int modup_tile = []() -> int {
           const char *v = std::getenv("CHEDDAR_FUSED_MODUP_TILE");
-          if (!v || v[0] == '\0') return 4;
-          const int t = std::atoi(v);
-          return (t == 2 || t == 3 || t == 4) ? t : 4;
+          if (v && v[0] != '\0') {
+            const int t = std::atoi(v);
+            if (t == 2 || t == 3 || t == 4) return t;
+          }
+          return IsSm120OrNewer() ? 3 : 4;
         }();
+        const bool is_sm120 = IsSm120OrNewer();
+        // Zero-parameter-overhead LPT order: place heavy digits (src_len >= 12)
+        // first in batch so light digits (e.g. src_len == 1) fill the wave tail.
+        ModUpDigitBatch<word> ordered_batch = batch;
+        if (batch.count > 1) {
+          int pos = 0;
+          for (int pass = 0; pass < 2; ++pass) {
+            for (int d = 0; d < batch.count; ++d) {
+              const bool heavy = (batch.src_len[d] >= 12);
+              if ((pass == 0) != heavy) continue;
+              ordered_batch.dst[pos] = batch.dst[d];
+              ordered_batch.src[pos] = batch.src[d];
+              ordered_batch.bconv[pos] = batch.bconv[d];
+              ordered_batch.skip_start[pos] = batch.skip_start[d];
+              ordered_batch.skip_end[pos] = batch.skip_end[d];
+              ordered_batch.src_len[pos] = batch.src_len[d];
+              ordered_batch.dst_len[pos] = batch.dst_len[d];
+              ordered_batch.num_total_primes[pos] = batch.num_total_primes[d];
+              ++pos;
+            }
+          }
+        }
         auto launch_modup = [&](auto limbs_tag) {
           constexpr int limbs = decltype(limbs_tag)::value;
           dim3 tiled_grid(grid_dim.x, DivCeil(max_dst_len, limbs), grid_dim.z);
-          const int bytes = limbs * (shared_mem_size + max_src_len * sizeof(word));
-          kernel::FusedModSwitchNTTPhase1ModUpDigits<j, limbs>
-              <<<tiled_grid, block_dim, bytes, stream>>>(
-                  primes, inv_primes, tw_ptr, main_left, num_q_primes, batch);
+          const int bytes =
+              is_sm120
+                  ? (limbs * shared_mem_size)
+                  : (limbs * (shared_mem_size + max_src_len * static_cast<int>(sizeof(word))));
+          if (shoup_mode > 0) {
+            kernel::FusedModSwitchNTTPhase1ModUpDigits<j, limbs, true>
+                <<<tiled_grid, block_dim, bytes, stream>>>(
+                    primes, inv_primes, tw_ptr, tw_shoup_ptr, main_left,
+                    num_q_primes, ordered_batch);
+          } else {
+            kernel::FusedModSwitchNTTPhase1ModUpDigits<j, limbs, false>
+                <<<tiled_grid, block_dim, bytes, stream>>>(
+                    primes, inv_primes, tw_ptr, tw_shoup_ptr, main_left,
+                    num_q_primes, ordered_batch);
+          }
         };
         if (modup_tile == 4 && max_dst_len >= 4) {
           launch_modup(std::integral_constant<int, 4>{});
@@ -1257,6 +2296,15 @@ void NTTHandler<word>::NTTForModUpDigits(const ModUpDigitBatch<word> &batch,
       }
     }
     if constexpr (kFuseMontgomery) {
+      if constexpr (std::is_same_v<word, uint32_t> && j == 16) {
+        if (shoup_mode > 0) {
+          kernel::NTTPhase1ModUpDigitsShoup<j>
+              <<<grid_dim, block_dim, shared_mem_size, stream>>>(
+                  primes, inv_primes, tw_shoup_ptr, main_left, num_q_primes,
+                  ntt_batch);
+          return;
+        }
+      }
       kernel::NTTPhase1ModUpDigits<word, j>
           <<<grid_dim, block_dim, shared_mem_size, stream>>>(
               primes, inv_primes, tw_ptr, main_left, num_q_primes, ntt_batch);
@@ -1282,10 +2330,35 @@ void NTTHandler<word>::NTTForModUpDigits(const ModUpDigitBatch<word> &batch,
     if (log_degree != j) return;
     if constexpr (std::is_same_v<word, uint32_t> && j == 16 && kFuseMontgomery) {
       if (fuse_conversion) {
-        kernel::NTTPhase2ModUpDigits<word, j, true>
+        if (shoup_mode == 2) {
+          kernel::NTTPhase2ModUpDigitsShoup<j, true, false>
+              <<<grid_dim, block_dim, shared_mem_size, stream>>>(
+                  primes, inv_primes, tw_ptr, tw_msb_ptr, tw_shoup_ptr,
+                  main_left, num_q_primes, ntt_batch, original);
+        } else if (shoup_mode == 1) {
+          kernel::NTTPhase2ModUpDigitsShoup<j, true, true>
+              <<<grid_dim, block_dim, shared_mem_size, stream>>>(
+                  primes, inv_primes, tw_ptr, tw_msb_ptr, tw_shoup_ptr,
+                  main_left, num_q_primes, ntt_batch, original);
+        } else {
+          kernel::NTTPhase2ModUpDigits<word, j, true>
+              <<<grid_dim, block_dim, shared_mem_size, stream>>>(
+                  primes, inv_primes, tw_ptr, tw_msb_ptr, main_left,
+                  num_q_primes, ntt_batch, original);
+        }
+        return;
+      }
+      if (shoup_mode == 2) {
+        kernel::NTTPhase2ModUpDigitsShoup<j, false, false>
             <<<grid_dim, block_dim, shared_mem_size, stream>>>(
-                primes, inv_primes, tw_ptr, tw_msb_ptr, main_left, num_q_primes,
-                ntt_batch, original);
+                primes, inv_primes, tw_ptr, tw_msb_ptr, tw_shoup_ptr, main_left,
+                num_q_primes, ntt_batch);
+        return;
+      } else if (shoup_mode == 1) {
+        kernel::NTTPhase2ModUpDigitsShoup<j, false, true>
+            <<<grid_dim, block_dim, shared_mem_size, stream>>>(
+                primes, inv_primes, tw_ptr, tw_msb_ptr, tw_shoup_ptr, main_left,
+                num_q_primes, ntt_batch);
         return;
       }
     }
@@ -1563,8 +2636,6 @@ void NTTHandler<word>::INTTForModDownBatch(
   using signed_word = make_signed_t<word>;
   const int degree = param_.degree_;
   const int num_total_primes = np_src.GetNumTotal() - np_non_intt.GetNumTotal();
-  const int num_q_primes = np_src.GetNumQ();
-  const int q_size = num_q_primes * degree;
   const int log_degree = param_.log_degree_;
   const bool intt_on_main = np_src.num_main_ > np_non_intt.num_main_;
   const bool intt_on_ter = np_src.num_ter_ > np_non_intt.num_ter_;
@@ -1589,10 +2660,18 @@ void NTTHandler<word>::INTTForModDownBatch(
     tw_y_extra = param_.GetMaxNumMain() + np_non_intt.num_ter_;
   }
   const int ter_left = param_.GetMaxNumTer() - np_src.num_ter_;
-  const word *tw_ptr = inv_twiddle_factors_.data() +
-                       (intt_on_ter ? ter_left : param_.GetMaxNumTer() + np_non_intt.num_main_) * degree;
-  const word *tw_msb_ptr = inv_twiddle_factors_msb_.data() +
-                           (intt_on_ter ? ter_left : param_.GetMaxNumTer() + np_non_intt.num_main_) * GetMsbSize();
+  const int tw_base_prime =
+      intt_on_ter ? ter_left : param_.GetMaxNumTer() + np_non_intt.num_main_;
+  const word *tw_ptr = inv_twiddle_factors_.data() + tw_base_prime * degree;
+  const word *tw_msb_ptr =
+      inv_twiddle_factors_msb_.data() + tw_base_prime * GetMsbSize();
+  const int shoup_mode =
+      (std::is_same_v<word, uint32_t> && log_degree == 16) ? ShoupNttMode() : 0;
+  const uint2 *tw_shoup_ptr =
+      shoup_mode > 0
+          ? reinterpret_cast<const uint2 *>(inv_twiddle_factors_shoup_.data()) +
+                tw_base_prime * (degree >> 3)
+          : nullptr;
   const int src_shift = intt_on_ter ? 0 : src_offset_primes * degree;
   InputPtrList<word, 1> const_list;
   const_list.ptrs_[0] = src_const.data();
@@ -1616,6 +2695,49 @@ void NTTHandler<word>::INTTForModDownBatch(
     int shared_mem_size = block_dim * (1 << stage_merging) * sizeof(word);
     constexpr_for<min_log_degree_, max_log_degree_ + 1>([&](auto j) {
       if (log_degree != j) return;
+      if constexpr (std::is_same_v<word, uint32_t> && j == 16) {
+        if (shoup_mode > 0) {
+          const int tw_extra = intt_on_ter ? tw_y_extra : main_left;
+          if (count == 2) {
+            if (shoup_mode == 2) {
+              kernel::INTTPhase1PairShoup<j, false>
+                  <<<grid_dim, block_dim, shared_mem_size, stream>>>(
+                      reinterpret_cast<uint32_t *>(batch.dst[0]),
+                      reinterpret_cast<uint32_t *>(batch.dst[1]), primes,
+                      inv_primes, tw_ptr, tw_msb_ptr, tw_shoup_ptr, tw_extra,
+                      num_intt_q,
+                      reinterpret_cast<const uint32_t *>(batch.src[0]),
+                      reinterpret_cast<const uint32_t *>(batch.src[1]),
+                      batch.extra);
+            } else {
+              kernel::INTTPhase1PairShoup<j, true>
+                  <<<grid_dim, block_dim, shared_mem_size, stream>>>(
+                      reinterpret_cast<uint32_t *>(batch.dst[0]),
+                      reinterpret_cast<uint32_t *>(batch.dst[1]), primes,
+                      inv_primes, tw_ptr, tw_msb_ptr, tw_shoup_ptr, tw_extra,
+                      num_intt_q,
+                      reinterpret_cast<const uint32_t *>(batch.src[0]),
+                      reinterpret_cast<const uint32_t *>(batch.src[1]),
+                      batch.extra);
+            }
+          } else {
+            if (shoup_mode == 2) {
+              kernel::INTTPhase1Shoup<j, false>
+                  <<<grid_dim, block_dim, shared_mem_size, stream>>>(
+                      reinterpret_cast<uint32_t *>(batch.dst[0]), primes,
+                      inv_primes, tw_ptr, tw_msb_ptr, tw_shoup_ptr, tw_extra,
+                      num_intt_q, InputPtrList<int32_t, 1>(), batch);
+            } else {
+              kernel::INTTPhase1Shoup<j, true>
+                  <<<grid_dim, block_dim, shared_mem_size, stream>>>(
+                      reinterpret_cast<uint32_t *>(batch.dst[0]), primes,
+                      inv_primes, tw_ptr, tw_msb_ptr, tw_shoup_ptr, tw_extra,
+                      num_intt_q, InputPtrList<int32_t, 1>(), batch);
+            }
+          }
+          return;
+        }
+      }
       if (count == 2) {
         kernel::INTTPhase1Pair<word, j><<<grid_dim, block_dim, shared_mem_size, stream>>>(
             batch.dst[0], batch.dst[1], primes, inv_primes, tw_ptr, tw_msb_ptr,
@@ -1636,6 +2758,46 @@ void NTTHandler<word>::INTTForModDownBatch(
     shared_mem_size = block_dim * (1 << stage_merging) * sizeof(word);
     constexpr_for<min_log_degree_, max_log_degree_ + 1>([&](auto j) {
       if (log_degree != j) return;
+      if constexpr (std::is_same_v<word, uint32_t> && j == 16) {
+        if (shoup_mode > 0) {
+          const int tw_extra = intt_on_ter ? tw_y_extra : main_left;
+          using P2Cfg = NTTLaunchConfig<16, NTTType::INTT, Phase::Phase2>;
+          if constexpr (P2Cfg::LogWarpBatching() == 4 &&
+                        P2Cfg::StageMerging() == 4) {
+            if (UseWideInttPhase2(num_total_primes * count)) {
+              const int w_bd = block_dim << 1;
+              const dim3 w_gd(degree / (1 << stage_merging) / w_bd,
+                              num_total_primes, count);
+              const int w_sm = w_bd * (1 << stage_merging) * sizeof(word);
+              if (count == 2) {
+                kernel::INTTPhase2PairShoup<
+                    j, kernel::MultConstNormalize<uint32_t>, 5>
+                    <<<w_gd, w_bd, w_sm, stream>>>(
+                        batch.dst[0], batch.dst[1], primes, inv_primes,
+                        tw_shoup_ptr, tw_extra, num_intt_q, const_list);
+              } else {
+                kernel::INTTPhase2Shoup<j, kernel::MultConstNormalize<uint32_t>,
+                                        5><<<w_gd, w_bd, w_sm, stream>>>(
+                    batch.dst[0], primes, inv_primes, tw_shoup_ptr, tw_extra,
+                    num_intt_q, InputPtrList<int32_t, 1>(), const_list, batch);
+              }
+              return;
+            }
+          }
+          if (count == 2) {
+            kernel::INTTPhase2PairShoup<j, kernel::MultConstNormalize<uint32_t>>
+                <<<grid_dim, block_dim, shared_mem_size, stream>>>(
+                    batch.dst[0], batch.dst[1], primes, inv_primes,
+                    tw_shoup_ptr, tw_extra, num_intt_q, const_list);
+          } else {
+            kernel::INTTPhase2Shoup<j, kernel::MultConstNormalize<uint32_t>>
+                <<<grid_dim, block_dim, shared_mem_size, stream>>>(
+                    batch.dst[0], primes, inv_primes, tw_shoup_ptr, tw_extra,
+                    num_intt_q, InputPtrList<int32_t, 1>(), const_list, batch);
+          }
+          return;
+        }
+      }
       if (count == 2) {
         kernel::INTTPhase2Pair<word, j, kernel::MultConstNormalize<word>>
             <<<grid_dim, block_dim, shared_mem_size, stream>>>(
@@ -1684,6 +2846,13 @@ void NTTHandler<word>::NTTForModDownBatch(
   const signed_word *inv_primes = param_.GetInvPrimesPtr(np_src1);
   const word *tw_ptr = twiddle_factors_.data() + ter_left * degree;
   const word *tw_msb_ptr = twiddle_factors_msb_.data() + ter_left * GetMsbSize();
+  const int shoup_mode =
+      (std::is_same_v<word, uint32_t> && log_degree == 16) ? ShoupNttMode() : 0;
+  const uint2 *tw_shoup_ptr =
+      shoup_mode > 0
+          ? reinterpret_cast<const uint2 *>(twiddle_factors_shoup_.data()) +
+                ter_left * (degree >> 3)
+          : nullptr;
   for (int base = 0; base < batch_size; base += 64) {
     const int count = Min(64, batch_size - base);
     BatchPtrList<signed_word> batch;
@@ -1700,13 +2869,33 @@ void NTTHandler<word>::NTTForModDownBatch(
     InputPtrList<signed_word, 1> empty_src;
     if constexpr (std::is_same_v<word, uint32_t>) {
       if (bconv) {
-        LaunchFusedModDown(batch, primes, inv_primes, tw_ptr, bconv, src_len,
-                           num_total_primes, count, stream);
+        LaunchFusedModDown(batch, primes, inv_primes, tw_ptr, tw_shoup_ptr,
+                           bconv, src_len, num_total_primes, count, stream);
       }
     }
     if (!bconv) {
       constexpr_for<min_log_degree_, max_log_degree_ + 1>([&](auto j) {
         if (log_degree != j) return;
+        if constexpr (std::is_same_v<word, uint32_t> && j == 16) {
+          if (shoup_mode > 0) {
+            if (count == 2) {
+              kernel::NTTPhase1PairShoup<j>
+                  <<<grid_dim, block_dim, shared_mem_size, stream>>>(
+                      reinterpret_cast<uint32_t *>(batch.dst[0]),
+                      reinterpret_cast<uint32_t *>(batch.dst[1]), primes,
+                      inv_primes, tw_shoup_ptr, main_left, num_q_primes, 0, 0,
+                      reinterpret_cast<const uint32_t *>(batch.src[0]),
+                      reinterpret_cast<const uint32_t *>(batch.src[1]));
+            } else {
+              kernel::NTTPhase1Shoup<j>
+                  <<<grid_dim, block_dim, shared_mem_size, stream>>>(
+                      reinterpret_cast<uint32_t *>(batch.dst[0]), primes,
+                      inv_primes, tw_shoup_ptr, main_left, num_q_primes, 0, 0,
+                      empty_src, InputPtrList<uint32_t, 1>(), batch);
+            }
+            return;
+          }
+        }
         if (count == 2) {
           kernel::NTTPhase1Pair<word, j><<<grid_dim, block_dim, shared_mem_size, stream>>>(
               batch.dst[0], batch.dst[1], primes, inv_primes, tw_ptr, main_left,
@@ -1726,8 +2915,48 @@ void NTTHandler<word>::NTTForModDownBatch(
     if (vector_batch && block_dim == 64) block_dim = 128;
     grid_dim = dim3(degree / (1 << stage_merging) / block_dim, num_total_primes, count);
     shared_mem_size = block_dim * (1 << stage_merging) * sizeof(word);
+    const bool defer_src2 = DeferModDownSrc2();
     constexpr_for<min_log_degree_, max_log_degree_ + 1>([&](auto j) {
       if (log_degree != j) return;
+      if constexpr (j == 16 && std::is_same_v<word, uint32_t>) {
+        if (vector_batch && shoup_mode > 0) {
+          auto launch_shoup_md = [&](auto hyb_tag, auto defer_tag) {
+            constexpr bool kHyb = decltype(hyb_tag)::value;
+            constexpr bool kDef = decltype(defer_tag)::value;
+            if (count == 2) {
+              kernel::NTTPhase2ForModDownPairShoup<j, kHyb, kDef>
+                  <<<grid_dim, block_dim, shared_mem_size, stream>>>(
+                      reinterpret_cast<uint32_t *>(batch.dst[0]),
+                      reinterpret_cast<uint32_t *>(batch.dst[1]), primes,
+                      inv_primes, tw_ptr, tw_msb_ptr, tw_shoup_ptr, src2_start,
+                      src2_end,
+                      reinterpret_cast<const uint32_t *>(batch.src2[0]),
+                      reinterpret_cast<const uint32_t *>(batch.src2[1]),
+                      inv_p_prod.data(), src2_padding.data());
+            } else {
+              kernel::NTTPhase2ForModDownShoup<j, kHyb, kDef>
+                  <<<grid_dim, block_dim, shared_mem_size, stream>>>(
+                      reinterpret_cast<uint32_t *>(batch.dst[0]), primes,
+                      inv_primes, tw_ptr, tw_msb_ptr, tw_shoup_ptr, src2_start,
+                      src2_end, reinterpret_cast<const uint32_t *>(batch.dst[0]),
+                      reinterpret_cast<const uint32_t *>(batch.src2[0]),
+                      inv_p_prod.data(), src2_padding.data(), batch);
+            }
+          };
+          if (shoup_mode == 2) {
+            if (defer_src2)
+              launch_shoup_md(std::false_type{}, std::true_type{});
+            else
+              launch_shoup_md(std::false_type{}, std::false_type{});
+          } else {
+            if (defer_src2)
+              launch_shoup_md(std::true_type{}, std::true_type{});
+            else
+              launch_shoup_md(std::true_type{}, std::false_type{});
+          }
+          return;
+        }
+      }
       if (count == 2) {
         if constexpr (j == 16 && std::is_same_v<word, uint32_t>) {
           if (vector_batch) {
@@ -1890,6 +3119,13 @@ void NTTHandler<word>::PopulateTwiddleFactors() {
 
   Hv h_psi_rev_mont_msb(msb_size * num_total_primes, 0);
   Hv h_psi_inv_rev_mont_msb(msb_size * num_total_primes, 0);
+  const int shoup_stride = degree >> 3;
+  Hv h_psi_rev_shoup;
+  Hv h_psi_inv_rev_shoup;
+  if constexpr (std::is_same_v<word, uint32_t>) {
+    h_psi_rev_shoup.assign(2 * shoup_stride * num_total_primes, 0);
+    h_psi_inv_rev_shoup.assign(2 * shoup_stride * num_total_primes, 0);
+  }
 
   for (int i = 0; i < num_total_primes; i++) {
     std::vector<word> psi_rev(degree);
@@ -1918,6 +3154,17 @@ void NTTHandler<word>::PopulateTwiddleFactors() {
           primeutil::ToMontgomery<word>(psi_rev[j], p);
       h_psi_inv_rev_mont[i * degree + j] =
           primeutil::ToMontgomery<word>(psi_inv_rev[j], p);
+      if constexpr (std::is_same_v<word, uint32_t>) {
+        if (j < shoup_stride) {
+          const size_t idx = 2u * static_cast<size_t>(i * shoup_stride + j);
+          h_psi_rev_shoup[idx] = psi_rev[j];
+          h_psi_rev_shoup[idx + 1] = static_cast<uint32_t>(
+              (static_cast<uint64_t>(psi_rev[j]) << 32) / p);
+          h_psi_inv_rev_shoup[idx] = psi_inv_rev[j];
+          h_psi_inv_rev_shoup[idx + 1] = static_cast<uint32_t>(
+              (static_cast<uint64_t>(psi_inv_rev[j]) << 32) / p);
+        }
+      }
     }
 
     // OFTwiddle computation
@@ -1936,6 +3183,30 @@ void NTTHandler<word>::PopulateTwiddleFactors() {
   CopyHostToDevice<word>(montgomery_converter_, h_mont_convert);
   CopyHostToDevice<word>(twiddle_factors_msb_, h_psi_rev_mont_msb);
   CopyHostToDevice<word>(inv_twiddle_factors_msb_, h_psi_inv_rev_mont_msb);
+  if constexpr (std::is_same_v<word, uint32_t>) {
+    CopyHostToDevice<word>(twiddle_factors_shoup_, h_psi_rev_shoup);
+    CopyHostToDevice<word>(inv_twiddle_factors_shoup_, h_psi_inv_rev_shoup);
+    ConfigureFusedModDownCarveout();
+    if (UseModSwitchMaxSmemCarveout()) {
+      auto set_max_smem = [](const void *fn) {
+        (void)cudaFuncSetAttribute(
+            fn, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+      };
+      set_max_smem(reinterpret_cast<const void *>(
+          &kernel::FusedModSwitchNTTPhase1ModUpDigits<16, 2, false>));
+      set_max_smem(reinterpret_cast<const void *>(
+          &kernel::FusedModSwitchNTTPhase1ModUpDigits<16, 3, false>));
+      set_max_smem(reinterpret_cast<const void *>(
+          &kernel::FusedModSwitchNTTPhase1ModUpDigits<16, 4, false>));
+      set_max_smem(reinterpret_cast<const void *>(
+          &kernel::FusedModSwitchNTTPhase1ModUpDigits<16, 2, true>));
+      set_max_smem(reinterpret_cast<const void *>(
+          &kernel::FusedModSwitchNTTPhase1ModUpDigits<16, 3, true>));
+      set_max_smem(reinterpret_cast<const void *>(
+          &kernel::FusedModSwitchNTTPhase1ModUpDigits<16, 4, true>));
+      (void)cudaGetLastError();
+    }
+  }
 }
 
 template <typename word>
