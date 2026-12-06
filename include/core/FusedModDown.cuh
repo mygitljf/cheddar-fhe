@@ -153,7 +153,11 @@ __global__ __maxnreg__(48) void FusedRescaleNTTPhase1Pair(
 // loop bounds and branchy normalization checks (e.g. P=12 for short_d4).
 template <int Tile, bool kNeedNorm, int kFixedSources = 0, int merge = 4,
           int batching = 4>
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+__global__ __maxnreg__(Tile <= 2 ? 80 : 96) void FusedModSwitchNTTPhase1Pair(
+#else
 __global__ __maxnreg__(Tile <= 2 ? 64 : (Tile == 3 ? 80 : 96)) void FusedModSwitchNTTPhase1Pair(
+#endif
     const __grid_constant__ BatchPtrList<int32_t> batch, const uint32_t *primes,
     const int32_t *inverses, const uint32_t *twiddle, const int32_t *bconv,
     int sources_arg, int dst_len) {
