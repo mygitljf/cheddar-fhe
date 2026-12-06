@@ -364,6 +364,72 @@ __global__ void GSFusedPipelineKernel(
   }
 }
 
+// Vectorized uint2 + Centered Lazy64 (ReduceMontgomeryS64Wide) giant-step
+// plaintext accumulation kernel for uint32_t (num_bs <= 8).
+// Cuts Montgomery reductions by 8x (1 per giant lane instead of 8), halves
+// bx/ax/dst memory instructions via 64-bit uint2 loads/stores, and reuses the
+// exact same compact plaintext value across both adjacent coefficients whenever
+// mx_shifts >= 1 (true for all compact FFT plaintexts, shift >= 2).
+template <int num_bs_padded>
+__global__ void GSFusedPipelineVec2Kernel(
+    const __grid_constant__ GSInlinePointers<uint32_t> ptrs, int num_bs,
+    int num_gs, const uint32_t *primes, const int32_t *inv_primes,
+    int coefficient_offset = 0) {
+  static_assert(num_bs_padded <= 8, "GSFusedPipelineVec2Kernel requires num_bs_padded <= 8");
+  const int i = (blockIdx.x * blockDim.x + threadIdx.x) * 2;
+  const int absolute_i = i + coefficient_offset;
+  const int prime_index = absolute_i >> __cm_log_degree;
+  const uint32_t prime = basic::StreamingLoadConst(primes + prime_index);
+  const int32_t montgomery = basic::StreamingLoadConst(inv_primes + prime_index);
+  const uint32_t half_q = prime >> 1;
+  int32_t bx_c[num_bs_padded][2] = {};
+  int32_t ax_c[num_bs_padded][2] = {};
+#pragma unroll
+  for (int j = 0; j < num_bs_padded; ++j) {
+    if (j < num_bs) {
+      const uint2 b2 = basic::StreamingLoad2(ptrs.bx[j] + i);
+      const uint2 a2 = basic::StreamingLoad2(ptrs.ax[j] + i);
+      bx_c[j][0] = basic::CenterModQ(b2.x, prime, half_q);
+      bx_c[j][1] = basic::CenterModQ(b2.y, prime, half_q);
+      ax_c[j][0] = basic::CenterModQ(a2.x, prime, half_q);
+      ax_c[j][1] = basic::CenterModQ(a2.y, prime, half_q);
+    }
+  }
+  for (int k = 0; k < num_gs; ++k) {
+    int64_t acc_b0 = 0, acc_b1 = 0, acc_a0 = 0, acc_a1 = 0;
+#pragma unroll
+    for (int j = 0; j < num_bs_padded; ++j) {
+      if (j >= num_bs) continue;
+      const int entry = j + k * num_bs;
+      const uint32_t *plaintext = ptrs.mx[entry];
+      if (plaintext == nullptr) continue;
+      const int shift = ptrs.mx_shifts[entry];
+      int32_t mx0, mx1;
+      if (shift > 0) {
+        const uint32_t m = __ldg(plaintext + (absolute_i >> shift));
+        mx0 = basic::CenterModQ(m, prime, half_q);
+        mx1 = mx0;
+      } else {
+        const uint2 m2 = __ldg(reinterpret_cast<const uint2 *>(plaintext + absolute_i));
+        mx0 = basic::CenterModQ(m2.x, prime, half_q);
+        mx1 = basic::CenterModQ(m2.y, prime, half_q);
+      }
+      acc_b0 += basic::detail::__mult_wide<int32_t>(bx_c[j][0], mx0);
+      acc_b1 += basic::detail::__mult_wide<int32_t>(bx_c[j][1], mx1);
+      acc_a0 += basic::detail::__mult_wide<int32_t>(ax_c[j][0], mx0);
+      acc_a1 += basic::detail::__mult_wide<int32_t>(ax_c[j][1], mx1);
+    }
+    const uint2 out_b = make_uint2(
+        basic::ReduceMontgomeryS64Wide(acc_b0, prime, montgomery),
+        basic::ReduceMontgomeryS64Wide(acc_b1, prime, montgomery));
+    const uint2 out_a = make_uint2(
+        basic::ReduceMontgomeryS64Wide(acc_a0, prime, montgomery),
+        basic::ReduceMontgomeryS64Wide(acc_a1, prime, montgomery));
+    *reinterpret_cast<uint2 *>(ptrs.dst_bx[k] + absolute_i) = out_b;
+    *reinterpret_cast<uint2 *>(ptrs.dst_ax[k] + absolute_i) = out_a;
+  }
+}
+
 // Batched GS plaintext-accumulate pack & kernel (grid.z = kBatch): shares
 // compact plaintexts across kBatch ciphertexts in 1 kernel launch.
 // Supports arbitrary num_gs by chunking in groups of kMaxGs = 8.

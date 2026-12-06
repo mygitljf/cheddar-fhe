@@ -79,6 +79,13 @@ size_t PolyGraphMaxEntries() {
       const int n = std::atoi(v);
       return n > 0 ? static_cast<size_t>(n) : 0u;
     }
+    int dev = 0;
+    cudaDeviceProp prop{};
+    if (cudaGetDevice(&dev) == cudaSuccess &&
+        cudaGetDeviceProperties(&prop, dev) == cudaSuccess &&
+        prop.totalGlobalMem >= (64ULL << 30)) {
+      return 64u;
+    }
     return 16u;
   }();
   return cap;

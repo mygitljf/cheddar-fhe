@@ -427,12 +427,13 @@ void UserInterface<word>::PrepareEvk(int key_idx, const NPInfo &np,
   evk_map_.try_emplace(key_idx, np, beta);
   Evk &evk = evk_map_.at(key_idx);
 
-  // PERSEUS-T2: seeded EVKs keep only bx (or exact lossless warp-bitpacked
-  // bx_packed_).  A stable per-key/digit seed makes ax reproducible in every
-  // consumer while removing its persistent VRAM.
+  // PERSEUS-T2 / W4-B: seeded EVKs are now DEFAULT (opt-out with CHEDDAR_SEEDED_EVK=0);
+  // keep only bx (or exact lossless warp-bitpacked bx_packed_). A stable per-key/digit
+  // seed makes ax reproducible in every consumer while halving EVK DRAM traffic and VRAM.
   const char *seeded_env = std::getenv("CHEDDAR_SEEDED_EVK");
   const bool seeded = std::is_same_v<word, uint32_t> &&
-                      (seeded_env != nullptr && std::atoi(seeded_env) != 0) &&
+                      (seeded_env == nullptr || seeded_env[0] == '\0' ||
+                       std::atoi(seeded_env) != 0) &&
                       key_idx != EvkMap<word>::kSparseToDenseKeyIndex;
   const bool pack_bx =
       seeded && SeededPackedEvkEnabled() && (degree % 32 == 0);

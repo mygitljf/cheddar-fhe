@@ -60,7 +60,19 @@ int InttPhase2CoalesceMode() {
 inline bool UseWideInttPhase2(int total_limb_planes) {
   const int mode = InttPhase2CoalesceMode();
   if (mode == 2) return true;
-  if (mode == 1) return total_limb_planes >= 8;
+  if (mode == 1) {
+    static const int min_planes = []() -> int {
+      const char *v = std::getenv("CHEDDAR_INTT_P2_MIN_PLANES");
+      if (v && v[0] != '\0') return std::atoi(v);
+      int dev = 0, sms = 128;
+      if (cudaGetDevice(&dev) == cudaSuccess)
+        cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+      // Wide INTT Phase 2 uses 16 blocks/limb; require >=12 planes on 188-SM
+      // GPUs (192 CTAs >= 188 SMs) vs >=8 planes on <=128-SM GPUs (128 CTAs).
+      return sms >= 160 ? 12 : 8;
+    }();
+    return total_limb_planes >= min_planes;
+  }
   return false;
 }
 }  // namespace
@@ -3186,6 +3198,59 @@ void NTTHandler<word>::PopulateTwiddleFactors() {
   if constexpr (std::is_same_v<word, uint32_t>) {
     CopyHostToDevice<word>(twiddle_factors_shoup_, h_psi_rev_shoup);
     CopyHostToDevice<word>(inv_twiddle_factors_shoup_, h_psi_inv_rev_shoup);
+    // W4-B: Blackwell L2 persistence (80 MiB MaxPersistL2 on PRO 6000)
+    // pinning hot Shoup NTT/INTT twiddles in persistent L2 (-115 ms/2L!).
+    static const int l2_persist_mode = []() -> int {
+      const char *v = std::getenv("CHEDDAR_L2_PERSIST");
+      if (v && v[0] != '\0') return std::atoi(v);
+      int dev = 0, sm = 0, mp = 0;
+      if (cudaGetDevice(&dev) == cudaSuccess &&
+          cudaDeviceGetAttribute(&sm, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess &&
+          cudaDeviceGetAttribute(&mp, cudaDevAttrMaxPersistingL2CacheSize, dev) == cudaSuccess &&
+          sm >= 160 && mp >= (32 << 20)) {
+        return 1;
+      }
+      return 0;
+    }();
+    if (l2_persist_mode > 0) {
+      int dev = 0, max_persist = 0;
+      if (cudaGetDevice(&dev) == cudaSuccess &&
+          cudaDeviceGetAttribute(&max_persist, cudaDevAttrMaxPersistingL2CacheSize, dev) == cudaSuccess &&
+          max_persist >= (16 << 20)) {
+        uintptr_t p0 = reinterpret_cast<uintptr_t>(twiddle_factors_shoup_.data());
+        uintptr_t p1 = reinterpret_cast<uintptr_t>(inv_twiddle_factors_shoup_.data());
+        size_t s0 = twiddle_factors_shoup_.size() * sizeof(word);
+        size_t s1 = inv_twiddle_factors_shoup_.size() * sizeof(word);
+        if (l2_persist_mode >= 2) {
+          p0 = reinterpret_cast<uintptr_t>(twiddle_factors_.data());
+          p1 = reinterpret_cast<uintptr_t>(inv_twiddle_factors_.data());
+          s0 = twiddle_factors_.size() * sizeof(word);
+          s1 = inv_twiddle_factors_.size() * sizeof(word);
+        }
+        uintptr_t lo = p0 < p1 ? p0 : p1;
+        uintptr_t hi = (p0 + s0) > (p1 + s1) ? (p0 + s0) : (p1 + s1);
+        size_t span = static_cast<size_t>(hi - lo);
+        void *win_ptr = reinterpret_cast<void *>(lo);
+        size_t win_bytes = span;
+        if (win_bytes > static_cast<size_t>(max_persist)) {
+          win_ptr = twiddle_factors_shoup_.data();
+          win_bytes = std::min<size_t>(s0, static_cast<size_t>(max_persist));
+        }
+        const size_t limit_bytes = std::min<size_t>(
+            static_cast<size_t>(max_persist),
+            std::max<size_t>(win_bytes, 16ULL << 20));
+        (void)cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, limit_bytes);
+        cudaStreamAttrValue attr{};
+        attr.accessPolicyWindow.base_ptr = win_ptr;
+        attr.accessPolicyWindow.num_bytes = win_bytes;
+        attr.accessPolicyWindow.hitRatio = 1.0f;
+        attr.accessPolicyWindow.hitProp = cudaAccessPropertyPersisting;
+        attr.accessPolicyWindow.missProp = cudaAccessPropertyStreaming;
+        (void)cudaStreamSetAttribute(cudaStreamLegacy,
+                                     cudaStreamAttributeAccessPolicyWindow, &attr);
+        (void)cudaGetLastError();
+      }
+    }
     ConfigureFusedModDownCarveout();
     if (UseModSwitchMaxSmemCarveout()) {
       auto set_max_smem = [](const void *fn) {

@@ -1393,10 +1393,21 @@ void HoistHandler<word>::GSFusedPAccum(ConstContextPtr<word> context,
     const cudaStream_t stream = ActiveStream();
     if (num_bs <= 8) {
       if constexpr (std::is_same_v<word, uint32_t>) {
-        const dim3 grid_dim(num_primes * context->param_.degree_ / block_dim.x);
-        kernel::GSFusedPipelineKernel<word, 8, 1, 2>
-            <<<grid_dim, block_dim, 0, stream>>>(ptrs, num_bs, num_gs, primes,
-                                                 inv_primes);
+        static const bool use_gs_lazy64 = []() -> bool {
+          const char *v = std::getenv("CHEDDAR_GS_LAZY64");
+          return !v || v[0] == '\0' || std::atoi(v) != 0;
+        }();
+        if (use_gs_lazy64 && (context->param_.degree_ % (block_dim.x * 2) == 0)) {
+          const dim3 grid_dim(num_primes * context->param_.degree_ / (block_dim.x * 2));
+          kernel::GSFusedPipelineVec2Kernel<8>
+              <<<grid_dim, block_dim, 0, stream>>>(ptrs, num_bs, num_gs, primes,
+                                                   inv_primes);
+        } else {
+          const dim3 grid_dim(num_primes * context->param_.degree_ / block_dim.x);
+          kernel::GSFusedPipelineKernel<word, 8, 1, 2>
+              <<<grid_dim, block_dim, 0, stream>>>(ptrs, num_bs, num_gs, primes,
+                                                   inv_primes);
+        }
       } else {
         const dim3 grid_dim(num_primes * context->param_.degree_ / (block_dim.x * 2));
         kernel::GSFusedVectorKernel<word, 8, 2>
