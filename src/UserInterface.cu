@@ -124,9 +124,6 @@ UserInterface<word>::UserInterface(ContextPtr<word> context)
     cm_populated_ = true;
   }
 
-  Warn(
-      "UserInterface is for testing purposes only. "
-      "Do not use in production.");
   PrepareSecrets();
   PrepareBasicEvks();
 }
@@ -440,15 +437,7 @@ void UserInterface<word>::PrepareEvk(int key_idx, const NPInfo &np,
   uint32_t seed[8]{};
   int total_packed_words = 0;
   if (seeded) {
-    uint64_t state = 0x243f6a8885a308d3ULL ^ static_cast<uint64_t>(key_idx);
-    auto splitmix = [&]() {
-      state += 0x9e3779b97f4a7c15ULL;
-      uint64_t z = state;
-      z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
-      z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
-      return static_cast<uint32_t>(z ^ (z >> 31));
-    };
-    for (auto &v : seed) v = splitmix();
+    Random::SampleBytes(seed, sizeof(seed));
     evk.SetSeed(seed);
     evk.ax_.clear();
     if (pack_bx) {
