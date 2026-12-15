@@ -214,7 +214,12 @@ class ElementWiseHandler {
   void PairPack(std::vector<DvView<word>> &dst, const NPInfo &np,
                 const std::vector<DvConstView<word>> &a,
                 const std::vector<DvConstView<word>> &b,
-                const DvConstView<word> &src_i_unit) const;
+                const DvConstView<word> &src_i_unit, bool subtract = false) const;
+  void PairPackSubBatch(std::vector<std::vector<DvView<word>>> &dst,
+                        const NPInfo &np,
+                        const std::vector<std::vector<DvConstView<word>>> &left,
+                        const std::vector<std::vector<DvConstView<word>>> &right,
+                        const DvConstView<word> &src_i_unit) const;
 
   void UnpackRI(std::vector<DvView<word>> &dst_re,
                 std::vector<DvView<word>> &dst_im, const NPInfo &np,

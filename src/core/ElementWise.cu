@@ -3037,15 +3037,12 @@ __global__ void MultImaginaryUnit(OutputPtrList<word, num_poly> dst,
   }
 }
 
-// Fused complex PairPack: dst = a + i * b (aliasing-safe, uint4 vectorized).
-template <typename word, int num_poly>
-__global__ void PairPackKernel(OutputPtrList<word, num_poly> dst,
-                               const word *primes,
-                               const make_signed_t<word> *inv_primes,
-                               int num_q_primes,
-                               const InputPtrList<word, num_poly> a,
-                               const InputPtrList<word, num_poly> b,
-                               const InputPtrList<word, 1> i_unit) {
+template <typename word, int num_poly, bool subtract>
+__device__ __forceinline__ void PairPackImpl(
+    const OutputPtrList<word, num_poly> &dst, const word *primes,
+    const make_signed_t<word> *inv_primes, int num_q_primes,
+    const InputPtrList<word, num_poly> &a, const InputPtrList<word, num_poly> &b,
+    const InputPtrList<word, 1> &i_unit) {
   constexpr int width = elem_width<word>;
   using Vec = Coefficients<word, width>;
   const int log_degree = cm_log_degree();
@@ -3072,10 +3069,39 @@ __global__ void PairPackKernel(OutputPtrList<word, num_poly> dst,
 #pragma unroll
     for (int l = 0; l < width; ++l) {
       const word ib = basic::MultMontgomery(bv.lane[l], psi, prime, inv_prime);
-      out.lane[l] = basic::Add(av.lane[l], ib, prime);
+      out.lane[l] = subtract ? basic::Sub(av.lane[l], ib, prime)
+                             : basic::Add(av.lane[l], ib, prime);
     }
     out.Store(dst.ptrs_[j] + i);
   }
+}
+
+template <typename word, int num_poly, bool subtract>
+__global__ void PairPackKernel(
+    OutputPtrList<word, num_poly> dst, const word *primes,
+    const make_signed_t<word> *inv_primes, int num_q_primes,
+    InputPtrList<word, num_poly> left, InputPtrList<word, num_poly> right,
+    InputPtrList<word, 1> unit) {
+  PairPackImpl<word, num_poly, subtract>(dst, primes, inv_primes, num_q_primes,
+                                         left, right, unit);
+}
+
+template <typename word, int num_poly>
+struct PairPackSubParams {
+  static constexpr int capacity = 32;
+  OutputPtrList<word, num_poly> dst[capacity];
+  InputPtrList<word, num_poly> left[capacity], right[capacity];
+};
+static_assert(sizeof(PairPackSubParams<uint64_t, 3>) < 3500);
+
+template <typename word, int num_poly>
+__global__ void PairPackSubBatchKernel(
+    const __grid_constant__ PairPackSubParams<word, num_poly> params,
+    const word *primes, const make_signed_t<word> *inv_primes, int num_q,
+    InputPtrList<word, 1> unit) {
+  const int item = blockIdx.z;
+  PairPackImpl<word, num_poly, true>(params.dst[item], primes, inv_primes,
+      num_q, params.left[item], params.right[item], unit);
 }
 
 // Fused complex UnpackRI: re = z + cj, im = i * (cj - z) (aliasing-safe).
@@ -5751,7 +5777,7 @@ void ElementWiseHandler<word>::PairPack(
     std::vector<DvView<word>> &dst, const NPInfo &np,
     const std::vector<DvConstView<word>> &a,
     const std::vector<DvConstView<word>> &b,
-    const DvConstView<word> &src_i_unit) const {
+    const DvConstView<word> &src_i_unit, bool subtract) const {
   const int num_poly = static_cast<int>(dst.size());
   AssertTrue(num_poly == static_cast<int>(a.size()) &&
                  num_poly == static_cast<int>(b.size()),
@@ -5777,9 +5803,51 @@ void ElementWiseHandler<word>::PairPack(
     b_list.extra_ = b.at(0).QSize() - q_size;
     InputPtrList<word, 1> iu(src_i_unit);
     iu.extra_ = src_i_unit.QSize() - q_size;
-    kernel::PairPackKernel<word, j>
-        <<<grid_dim, kernel_block_dim_, 0, stream>>>(
-            dst_list, primes, inv_primes, num_q, a_list, b_list, iu);
+    if (subtract)
+      kernel::PairPackKernel<word, j, true><<<grid_dim, kernel_block_dim_, 0, stream>>>(
+          dst_list, primes, inv_primes, num_q, a_list, b_list, iu);
+    else
+      kernel::PairPackKernel<word, j, false><<<grid_dim, kernel_block_dim_, 0, stream>>>(
+          dst_list, primes, inv_primes, num_q, a_list, b_list, iu);
+  });
+}
+
+template <typename word>
+void ElementWiseHandler<word>::PairPackSubBatch(
+    std::vector<std::vector<DvView<word>>> &dst, const NPInfo &np,
+    const std::vector<std::vector<DvConstView<word>>> &left,
+    const std::vector<std::vector<DvConstView<word>>> &right,
+    const DvConstView<word> &src_i_unit) const {
+  AssertTrue(dst.size() == left.size() && dst.size() == right.size(),
+             "PairPackSubBatch: size mismatch");
+  if (dst.empty()) return;
+  const int polys = dst.front().size();
+  AssertTrue(polys > 0 && polys <= max_num_poly_, "Invalid polynomial count");
+  const int num_q = np.GetNumQ();
+  const int q_size = num_q * param_.degree_;
+  const int blocks = np.GetNumTotal() * param_.degree_ /
+                     (kernel_block_dim_ * kernel::elem_width<word>);
+  InputPtrList<word, 1> unit(src_i_unit);
+  unit.extra_ = src_i_unit.QSize() - q_size;
+  constexpr_for<1, max_num_poly_ + 1>([&](auto count) {
+    if (polys != count) return;
+    kernel::PairPackSubParams<word, count> params;
+    for (size_t base = 0; base < dst.size(); base += params.capacity) {
+      const int chunk = std::min<size_t>(params.capacity, dst.size() - base);
+      for (int item = 0; item < chunk; ++item) {
+        const size_t index = base + item;
+        AssertNPMatch(dst[index], np);
+        params.dst[item] = OutputPtrList<word, count>(dst[index]);
+        params.left[item] = InputPtrList<word, count>(left[index]);
+        params.right[item] = InputPtrList<word, count>(right[index]);
+        params.left[item].extra_ = left[index][0].QSize() - q_size;
+        params.right[item].extra_ = right[index][0].QSize() - q_size;
+      }
+      kernel::PairPackSubBatchKernel<word, count>
+          <<<dim3(blocks, 1, chunk), kernel_block_dim_, 0, ActiveStream()>>>(
+              params, param_.GetPrimesPtr(np), param_.GetInvPrimesPtr(np),
+              num_q, unit);
+    }
   });
 }
 

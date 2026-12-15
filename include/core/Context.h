@@ -311,6 +311,10 @@ class Context {
 
   // Cerium-style fused complex & inline-constant / batched ciphertext ops.
   void PairPack(Ct &res, const Ct &a, const Ct &b) const;
+  void PairPackSub(Ct &res, const Ct &a, const Ct &b) const;
+  void PairPackSubBatch(const std::vector<Ct *> &dst,
+                        const std::vector<const Ct *> &left,
+                        const std::vector<const Ct *> &right) const;
   void UnpackRI(Ct &re, Ct &im, const Ct &z, const Ct &cj) const;
   void UnpackRIBatch(std::vector<Ct *> &re, std::vector<Ct *> &im,
                      const std::vector<const Ct *> &zs,
