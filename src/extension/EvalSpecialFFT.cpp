@@ -19,6 +19,7 @@ EvalSpecialFFT<word>::EvalSpecialFFT(ConstContextPtr<word> context,
       cts_const_{cts_const},
       stc_const_{stc_const},
       full_slot_{num_slots == context->param_.degree_ / 2},
+      pack_real_imag_{!full_slot_ && !boot_param.stc_first_},
       bs16_plan_{([](int degree) {
         const char *v = std::getenv("CHEDDAR_BOOT_BS16_PLAN");
         return v ? std::atoi(v) != 0 : degree == 65536;
@@ -41,6 +42,7 @@ EvalSpecialFFT<word>::EvalSpecialFFT(ConstContextPtr<word> context,
     : num_slots_{num_slots}, boot_param_{boot_param},
       cts_const_{cts_const}, stc_const_{stc_const},
       full_slot_{num_slots == context->param_.degree_ / 2},
+      pack_real_imag_{!full_slot_ && !boot_param.stc_first_},
       bs16_plan_{([](int degree) {
         const char *v = std::getenv("CHEDDAR_BOOT_BS16_PLAN");
         return v ? std::atoi(v) != 0 : degree == 65536;
@@ -53,15 +55,107 @@ EvalSpecialFFT<word>::EvalSpecialFFT(ConstContextPtr<word> context,
       boot_param_.num_cts_levels_, boot_param_.num_stc_levels_);
   cts_plan_ = resolved.cts;
   stc_plan_ = resolved.stc;
+  cts_explicit_bs_.resize(cts_plan_.size(), false);
+  for (size_t i = 0; i < cts_plan_.size(); ++i) {
+    cts_explicit_bs_[i] = execution_plan.HasExplicitBS(true, i);
+  }
+  stc_explicit_bs_.resize(stc_plan_.size(), false);
+  for (size_t i = 0; i < stc_plan_.size(); ++i) {
+    stc_explicit_bs_[i] = execution_plan.HasExplicitBS(false, i);
+  }
   PopulatePlainMatrices(context);
   PreparePlaintexts(context);
 }
 
 template <typename word>
-std::pair<int, int> EvalSpecialFFT<word>::BSGSSplit(int num_diag) const {
+std::pair<int, int> EvalSpecialFFT<word>::BSGSSplit(int num_diag,
+                                                    bool is_stc) const {
   AssertTrue(IsPowOfTwo(num_diag) || IsPowOfTwo(num_diag + 1),
              "Invalid number of diagonals for EvalSpecialFFT");
-  // this is somewhat heuristic
+  if (num_diag <= 4) {
+    return {num_diag, 1};
+  }
+
+  const char *policy = std::getenv("CHEDDAR_BSGS_SPLIT_POLICY");
+  const char *fused_env = std::getenv("CHEDDAR_BSGS_FUSED");
+  const bool fused_on = (fused_env == nullptr || fused_env[0] == '\0' ||
+                         std::strcmp(fused_env, "0") != 0);
+  if (policy == nullptr || policy[0] == '\0') {
+    policy = (bs16_plan_ && fused_on) ? "sm120" : "legacy";
+  }
+
+  const bool stc_first_wide_candidate =
+      is_stc && sizeof(word) == 4 && boot_param_.stc_first_ && full_slot_ &&
+      num_slots_ == (1 << 15) && boot_param_.num_stc_levels_ == 3;
+
+  if (std::strcmp(policy, "sm120") == 0) {
+    if (stc_first_wide_candidate && fused_on) {
+      constexpr int bs = 32;
+      return {bs, DivCeil(num_diag, bs)};
+    }
+    // Measured sm_120 fused BSGS split:
+    // - <=8 diagonals (sparse decode phases): single giant step (zero giant KS)
+    // - <=16 diagonals: bs=8, gs=2
+    // - >16 diagonals: bs=16, gs=ceil(diag/16)
+    if (num_diag <= 8) return {num_diag, 1};
+    int bs = num_diag > 16 ? 16 : 8;
+    while (bs >= num_diag) bs /= 2;
+    return {bs, DivCeil(num_diag, bs)};
+  }
+  if (std::strcmp(policy, "sm120_bs16") == 0) {
+    int bs = num_diag > 16 ? 16 : 8;
+    while (bs >= num_diag) bs /= 2;
+    return {bs, DivCeil(num_diag, bs)};
+  }
+  if (std::strcmp(policy, "sm120_gs1") == 0) {
+    if (stc_first_wide_candidate && fused_on) {
+      constexpr int bs = 32;
+      return {bs, DivCeil(num_diag, bs)};
+    }
+    if (num_diag <= 16) return {num_diag, 1};
+    return {16, DivCeil(num_diag, 16)};
+  }
+  if (std::strcmp(policy, "sm120_gs1_8") == 0) {
+    if (stc_first_wide_candidate && fused_on) {
+      constexpr int bs = 32;
+      return {bs, DivCeil(num_diag, bs)};
+    }
+    if (num_diag <= 8) return {num_diag, 1};
+    int bs = num_diag > 16 ? 16 : 8;
+    return {bs, DivCeil(num_diag, bs)};
+  }
+  if (std::strcmp(policy, "wide") == 0) {
+    if (stc_first_wide_candidate && fused_on) {
+      constexpr int bs = 32;
+      return {bs, DivCeil(num_diag, bs)};
+    }
+    if (num_diag == 63 || num_diag == 64) return {32, 2};
+    if (num_diag == 31 || num_diag == 32) return {16, 2};
+    if (num_diag == 15 || num_diag == 16) return {8, 2};
+    if (num_diag == 7 || num_diag == 8) return {4, 2};
+    int bs = 1 << DivCeil(Log2Ceil(num_diag), 2);
+    return {bs, DivCeil(num_diag, bs)};
+  }
+  if (std::strcmp(policy, "ultra") == 0) {
+    if (num_diag == 63 || num_diag == 64) return {32, 2};
+    if (num_diag == 31 || num_diag == 32) return {32, 1};
+    if (num_diag == 15 || num_diag == 16) return {16, 1};
+    if (num_diag == 7 || num_diag == 8) return {8, 1};
+    int bs = 1 << DivCeil(Log2Ceil(num_diag), 2);
+    return {bs, DivCeil(num_diag, bs)};
+  }
+  if (std::strcmp(policy, "balanced") == 0) {
+    if (stc_first_wide_candidate) {
+      constexpr int bs = 32;
+      return {bs, DivCeil(num_diag, bs)};
+    }
+    int bs = 8;
+    if (num_diag == 7 || num_diag == 8) bs = 4;
+    else if (num_diag > 64) bs = 1 << DivCeil(Log2Ceil(num_diag), 2);
+    return {bs, DivCeil(num_diag, bs)};
+  }
+
+  // Legacy split policy (bs16_plan_ / Cheddar baseline).
   int bs, gs;
   if (bs16_plan_) {
     const char *variant = std::getenv("CHEDDAR_BOOT_BS16_VARIANT");
@@ -72,9 +166,6 @@ std::pair<int, int> EvalSpecialFFT<word>::BSGSSplit(int num_diag) const {
                       : std::pair<int, int>{8, 4};
     if (num_diag == 15) return all_bs16 ? std::pair<int, int>{8, 2}
                                        : std::pair<int, int>{4, 4};
-  }
-  if (num_diag <= 4) {
-    return {num_diag, 1};
   }
 
   switch (num_diag) {
@@ -247,9 +338,8 @@ void EvalSpecialFFT<word>::PreparePlaintexts(ConstContextPtr<word> context) {
       phase_matrix = StripedMatrix::Mult(plain_ifft_stages_[j], phase_matrix);
     }
 
-    // Decomposing into Wx and -iWx part for later decomposition of real and
-    // imag part for non-full-slot cases
-    if (i == num_cts_phases - 1 && !full_slot_) {
+    // Place Wx and -iWx in separate slot ranges for packing before EvalMod.
+    if (i == num_cts_phases - 1 && pack_real_imag_) {
       StripedMatrix extended(num_slots_ * 2, num_slots_ * 2);
       for (auto &[i, diag] : phase_matrix) {
         int dst_idx = i;
@@ -266,12 +356,20 @@ void EvalSpecialFFT<word>::PreparePlaintexts(ConstContextPtr<word> context) {
 
     int num_eff_diag = phase_matrix.GetNumDiag();
     if (i == num_cts_phases - 1) num_eff_diag += 1;
-    auto [bs, gs] = BSGSSplit(num_eff_diag);
+    auto [bs, gs] = BSGSSplit(num_eff_diag, /*is_stc=*/false);
     if (!cts_plan_.empty()) {
       AssertTrue(cts_plan_.at(i).effective_diagonals == num_eff_diag,
                  "CtS execution plan diagonal count mismatch");
-      bs = cts_plan_.at(i).bs;
-      gs = cts_plan_.at(i).gs;
+      if (i < static_cast<int>(cts_explicit_bs_.size()) &&
+          cts_explicit_bs_[i]) {
+        bs = cts_plan_.at(i).bs;
+        gs = cts_plan_.at(i).gs;
+      }
+    }
+    if (std::getenv("CHEDDAR_BOOT_PRINT_PLAN") != nullptr) {
+      std::cout << "  CtS phase " << i << " L=" << (cts_level - i)
+                << " diag=" << num_eff_diag << " bs=" << bs << " gs=" << gs
+                << std::endl;
     }
 
     // std::cout << "CtS phase " << i << ": bs = " << bs << ", gs = " << gs
@@ -291,9 +389,11 @@ void EvalSpecialFFT<word>::PreparePlaintexts(ConstContextPtr<word> context) {
     // std::cout << "Pre rotation: " << pre_rotation << std::endl;
     // std::cout << "Additional pt rot: " << additional_pt_rot << std::endl;
 
+    const bool compress_plaintexts = (cts_stages_cumul > 0) || !full_slot_;
     cts_phases_.emplace_back(context, phase_matrix, cts_level - i,
                              context->param_.GetRescalePrimeProd(cts_level - i),
-                             bs, gs, pre_rotation, additional_pt_rot);
+                             bs, gs, pre_rotation, additional_pt_rot,
+                             compress_plaintexts);
     cts_stages_cumul += num_stages;
   }
 
@@ -313,7 +413,7 @@ void EvalSpecialFFT<word>::PreparePlaintexts(ConstContextPtr<word> context) {
       phase_matrix = StripedMatrix::Mult(plain_fft_stages_[j], phase_matrix);
     }
 
-    if (i == 0 && !full_slot_) {
+    if (i == 0 && pack_real_imag_) {
       StripedMatrix extended(num_slots_ * 2, num_slots_ * 2);
       for (auto &[i, diag] : phase_matrix) {
         int dst_idx = i;
@@ -330,12 +430,20 @@ void EvalSpecialFFT<word>::PreparePlaintexts(ConstContextPtr<word> context) {
 
     int num_eff_diag = phase_matrix.GetNumDiag();
     if (i == 0) num_eff_diag += 1;
-    auto [bs, gs] = BSGSSplit(num_eff_diag);
+    auto [bs, gs] = BSGSSplit(num_eff_diag, /*is_stc=*/true);
     if (!stc_plan_.empty()) {
       AssertTrue(stc_plan_.at(i).effective_diagonals == num_eff_diag,
                  "StC execution plan diagonal count mismatch");
-      bs = stc_plan_.at(i).bs;
-      gs = stc_plan_.at(i).gs;
+      if (i < static_cast<int>(stc_explicit_bs_.size()) &&
+          stc_explicit_bs_[i]) {
+        bs = stc_plan_.at(i).bs;
+        gs = stc_plan_.at(i).gs;
+      }
+    }
+    if (std::getenv("CHEDDAR_BOOT_PRINT_PLAN") != nullptr) {
+      std::cout << "  StC phase " << i << " L=" << (stc_level - i)
+                << " diag=" << num_eff_diag << " bs=" << bs << " gs=" << gs
+                << std::endl;
     }
 
     // std::cout << "StC phase " << i << ": bs = " << bs << ", gs = " << gs
@@ -358,8 +466,10 @@ void EvalSpecialFFT<word>::PreparePlaintexts(ConstContextPtr<word> context) {
 
     // double stc_scale = context->param_.GetScale(stc_level - i);
     double stc_scale = context->param_.GetRescalePrimeProd(stc_level - i);
+    const bool compress_plaintexts = (stc_stages_left > 0) || !full_slot_;
     stc_phases_.emplace_back(context, phase_matrix, stc_level - i, stc_scale,
-                             bs, gs, pre_rotation, additional_pt_rot);
+                             bs, gs, pre_rotation, additional_pt_rot,
+                             compress_plaintexts);
     stc_stages_cumul += num_stages;
   }
 }
@@ -373,7 +483,7 @@ void EvalSpecialFFT<word>::AddRequiredRotations(EvkRequest &req,
   for (const auto &stc_phase : stc_phases_) {
     stc_phase.AddRequiredRotations(req, min_ks);
   }
-  if (!full_slot_) {
+  if (pack_real_imag_) {
     req.AddRequest(num_slots_, boot_param_.GetEndLevel());
   }
 }
@@ -388,7 +498,7 @@ void EvalSpecialFFT<word>::EvaluateCtS(ConstContextPtr<word> context, Ct &res,
   for (int i = 1; i < num_cts_phases; i++) {
     cts_phases_.at(i).Evaluate(context, res, res, evk_map, min_ks);
   }
-  if (!full_slot_) {
+  if (pack_real_imag_) {
     res.SetNumSlots(num_slots_ * 2);
   }
 }
@@ -405,7 +515,7 @@ void EvalSpecialFFT<word>::EvaluateStC(ConstContextPtr<word> context, Ct &res,
   }
 
   Ct tmp;
-  if (!full_slot_) {
+  if (pack_real_imag_) {
     res.SetNumSlots(num_slots_ * 2);
     // res += HRot(res, num_slots_)
     context->HRotAdd(res, res, res, evk_map.GetRotationKey(num_slots_),
@@ -431,7 +541,7 @@ void EvalSpecialFFT<word>::EvaluateCtSBatch(
   for (int i = 1; i < num_cts_phases; ++i) {
     cts_phases_.at(i).EvaluateBatch(context, res, cur, evk_map, min_ks);
   }
-  if (!full_slot_) {
+  if (pack_real_imag_) {
     for (Ct *ct : res) ct->SetNumSlots(num_slots_ * 2);
   }
 }
@@ -453,7 +563,7 @@ void EvalSpecialFFT<word>::EvaluateStCBatch(
   for (int i = 1; i < num_stc_phases; ++i) {
     stc_phases_.at(i).EvaluateBatch(context, res, cur, evk_map, min_ks);
   }
-  if (!full_slot_) {
+  if (pack_real_imag_) {
     for (Ct *ct : res) ct->SetNumSlots(num_slots_ * 2);
     cur.assign(res.begin(), res.end());
     context->HRotAddBatch(res, cur, evk_map.GetRotationKey(num_slots_),

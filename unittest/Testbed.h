@@ -93,7 +93,11 @@ class Testbed : public testing::TestWithParam<const char *> {
   static inline constexpr double max_error_ = 1e-3;
 
   void SetUp() override {
-    std::string json_path = std::string(PARAM_DIR) + "/" + GetParam();
+    const char *env_param_dir = std::getenv("CHEDDAR_PARAM_DIR");
+    std::string param_dir =
+        (env_param_dir != nullptr && env_param_dir[0] != '\0') ? env_param_dir
+                                                               : PARAM_DIR;
+    std::string json_path = param_dir + "/" + GetParam();
     std::ifstream json_file(json_path);
     Check(json_file.is_open(), "Failed to open JSON file: " + json_path);
     json json_data = json::parse(json_file);
@@ -208,9 +212,29 @@ class Testbed : public testing::TestWithParam<const char *> {
       Check(json_data["num_stc_levels"].is_number_integer(),
             "num_stc_levels should be an integer");
       int num_stc_levels = json_data["num_stc_levels"];
-      context_ = BootContext<word>::Create(
-          *param_,
-          BootParameter(param_->max_level_, num_cts_levels, num_stc_levels));
+      int log_message_ratio = json_data.value("log_message_ratio", 5);
+      if (json_data.contains("mod_coefficients")) {
+        const auto &values = json_data.at("mod_coefficients");
+        Check(values.is_array(), "mod_coefficients must be an array");
+        std::vector<double> coefficients;
+        coefficients.reserve(values.size());
+        for (const auto &value : values) {
+          Check(value.is_number(), "mod_coefficients must contain numbers");
+          coefficients.push_back(value.get<double>());
+        }
+        int num_double_angle = json_data.value("num_double_angle", 3);
+        int initial_K = json_data.value("initial_K", 2);
+        bool stc_first = json_data.value("stc_first", false);
+        context_ = BootContext<word>::Create(
+            *param_, BootParameter(param_->max_level_, num_cts_levels,
+                                   num_stc_levels, std::move(coefficients),
+                                   log_message_ratio, num_double_angle,
+                                   initial_K, stc_first));
+      } else {
+        context_ = BootContext<word>::Create(
+            *param_, BootParameter(param_->max_level_, num_cts_levels,
+                                   num_stc_levels, log_message_ratio));
+      }
     } else {
       context_ = Context<word>::Create(*param_);
     }

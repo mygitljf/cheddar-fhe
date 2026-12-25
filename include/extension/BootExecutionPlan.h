@@ -44,6 +44,11 @@ class BootExecutionPlan {
 
   bool PairEvalMod() const { return pair_evalmod_; }
 
+  bool HasExplicitBS(bool cts, size_t phase_index) const {
+    const auto &overrides = cts ? cts_bs_ : stc_bs_;
+    return phase_index < overrides.size() && overrides[phase_index] > 0;
+  }
+
   ResolvedBootExecutionPlan Resolve(int log_slots, int cts_levels,
                                     int stc_levels) const {
     // All shifts, matrix widths and rotation indices must fit signed int.

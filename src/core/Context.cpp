@@ -12,6 +12,7 @@
 #include "common/PrimeUtils.h"
 #include "common/SeededKey.h"
 #include "common/StreamContext.h"
+#include "core/Execution.h"
 
 namespace cheddar {
 
@@ -236,7 +237,8 @@ Context<word>::Context(const Parameter<word> &param)
       elem_handler_(param_),
       ntt_handler_(param_),
       encoder_(param_, ntt_handler_) {
-  // 0. Set some static variables
+  // 0. Set some static variables and prepare execution streams
+  gpu::InitializeStreams();
   Container<word>::SetDegree(param_.degree_);
   MultiLevelCiphertext<word>::StaticInit(param_, encoder_);
 
@@ -261,14 +263,14 @@ Context<word>::Context(const Parameter<word> &param)
   }
   CopyHostToDevice(p_prod_, h_p_prod);
 
-  if (!param_.IsUsingSparseSecretEncapsulation()) return;
-
   // 3. Initialize level_down_consts_
   level_down_consts_.resize(param_.default_encryption_level_ + 1);
   for (int i = param_.default_encryption_level_; i > 0; i--) {
     double scale = param_.GetScale(i);
     encoder_.EncodeConstant(level_down_consts_[i], i, scale, 1.0);
   }
+
+  if (!param_.IsUsingSparseSecretEncapsulation()) return;
 
   // Extra data for SSE
   mod_switch_handlers_.emplace_back(param_, -1, elem_handler_, ntt_handler_);
@@ -1179,7 +1181,7 @@ void Context<word>::MultKey(Ct &res, const Ct &a, const Evk &key,
   }
   const NPInfo np_accum(np.num_main_, np.num_ter_, num_aux);
   const bool use_arena =
-      !IsGraphCapturing() && np.num_aux_ == 0 && active_count > 0 && active_count <= 5;
+      !UseActiveStream() && np.num_aux_ == 0 && active_count > 0 && active_count <= 5;
 
   Ct accum;
   const word *source_ptrs[2] = {nullptr, nullptr};
@@ -1592,7 +1594,7 @@ void Context<word>::HoistRotateSumBatch(
     const size_t chunk = std::min(b_tile, cts.size() - base);
     const size_t poly_words = static_cast<size_t>(np.GetNumQ() + num_aux) * param_.degree_;
     const bool use_modup_arena =
-        !IsGraphCapturing() && (fused_stored || fused_seeded || use_original);
+        !UseActiveStream() && (fused_stored || fused_seeded || use_original);
     std::vector<std::vector<Dv>> mod_up_results;
     std::vector<std::vector<DvView<word>>> mod_up_views(chunk);
     std::vector<DvConstView<word>> src_views;
@@ -1652,7 +1654,7 @@ void Context<word>::HoistRotateSumBatch(
     }
 
     const bool use_accum_arena =
-        !IsGraphCapturing() && (fused_stored || fused_seeded || use_original);
+        !UseActiveStream() && (fused_stored || fused_seeded || use_original);
     std::vector<Ct> accum;
     std::vector<std::vector<DvView<word>>> accum_views(chunk);
     std::vector<std::vector<DvConstView<word>>> modup_const_views(chunk);
@@ -2006,7 +2008,7 @@ void Context<word>::MultKeyNoModDown(Ct &accum, const Ct &a,
   // Mod-up result preparation (reusing ks_modup_arena_ outside graph capture)
   const size_t poly_words =
       static_cast<size_t>(num_q + num_aux) * param_.degree_;
-  const bool use_modup_arena = !IsGraphCapturing();
+  const bool use_modup_arena = !UseActiveStream();
   std::vector<Dv> mod_up_result;
   std::vector<DvView<word>> mod_up_result_view;
   std::vector<DvConstView<word>> mod_up_const_views;
@@ -2166,7 +2168,7 @@ void Context<word>::MultKeyNoModDownBatchToViews(
 
   const size_t poly_words =
       static_cast<size_t>(num_q + num_aux) * param_.degree_;
-  const bool use_arenas = !IsGraphCapturing();
+  const bool use_arenas = !UseActiveStream();
   std::vector<std::vector<Dv>> mod_up_results;
   std::vector<std::vector<DvView<word>>> mod_up_views(B);
   std::vector<DvConstView<word>> src_views;
@@ -2438,7 +2440,7 @@ void Context<word>::MultKeyNoModDownBatch(
   // Allocate ModUp outputs (reusing persistent ks_modup_arena_ outside capture)
   // and dispatch one batched ModUp across all B inputs.
   const size_t poly_words = static_cast<size_t>(num_q + num_aux) * param_.degree_;
-  const bool use_modup_arena = !IsGraphCapturing();
+  const bool use_modup_arena = !UseActiveStream();
   std::vector<std::vector<Dv>> mod_up_results;
   std::vector<std::vector<DvView<word>>> mod_up_views(B);
   std::vector<DvConstView<word>> src_views;
@@ -2531,7 +2533,7 @@ bool Context<word>::MaybePromoteHotEvk(const Evk &key, bool priority) const {
     if (!key.IsSeeded() || key.Seed() == nullptr || key.IsBxPacked()) {
       return false;
     }
-    if (IsGraphCapturing()) return false;
+    if (UseActiveStream()) return false;
     const size_t budget = HotEvkBudgetBytes();
     if (budget == 0) return false;
     const uint32_t hits = ++key.hot_hits_;
@@ -2591,7 +2593,7 @@ void Context<word>::RelinearizeRescale(Ct &res, const Ct &a,
   }
   const NPInfo np_accum(np.num_main_, np.num_ter_, num_aux);
   const bool use_arena =
-      !IsGraphCapturing() && np.num_aux_ == 0 && active_count > 0 && active_count <= 5;
+      !UseActiveStream() && np.num_aux_ == 0 && active_count > 0 && active_count <= 5;
 
   Ct accum;
   const word *source_ptrs[2] = {nullptr, nullptr};
@@ -2931,7 +2933,7 @@ void Context<word>::HoistedRotBatch(
 
   // One batched ModUp across all B ciphertexts, shared across all S steps!
   const size_t poly_words = static_cast<size_t>(num_q + num_aux) * param_.degree_;
-  const bool use_modup_arena = !IsGraphCapturing();
+  const bool use_modup_arena = !UseActiveStream();
   std::vector<std::vector<Dv>> mod_up_results;
   std::vector<std::vector<DvView<word>>> mod_up_views(B);
   std::vector<DvConstView<word>> src_views;
@@ -3113,7 +3115,7 @@ void Context<word>::HoistedRotBatch(
   const size_t chunk = std::max<size_t>(1, std::min({S, max_steps, poly_limit / (2 * B)}));
   std::vector<Ct> accum;
   std::vector<std::vector<std::vector<DvView<word>>>> accum_views(chunk);
-  if (!IsGraphCapturing()) {
+  if (!UseActiveStream()) {
     const size_t acc_words = chunk * B * 2u * poly_words;
     if (ks_accum_arena_.size() < acc_words)
       ks_accum_arena_.ResetSize(static_cast<int>(acc_words));
@@ -3393,7 +3395,7 @@ void Context<word>::HMultRescaleBatch(
   for (int i = 0; i < beta; ++i)
     if (Min((i + 1) * num_aux, padded) > po) ++active;
   const bool use_tensor_arena =
-      !IsGraphCapturing() && res.size() >= 2 && BatchKeySwitchEnabled() &&
+      !UseActiveStream() && res.size() >= 2 && BatchKeySwitchEnabled() &&
       h_np.num_aux_ == 0 && active > 0 && active <= 5 &&
       CanUseHoistOriginalSlices<word>(ks_lvl, beta, po, num_aux, param_.degree_,
                                       mult_key.IsSeeded());

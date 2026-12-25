@@ -29,9 +29,12 @@ class EvalSpecialFFT {
   const double cts_const_;
   const double stc_const_;
   const bool full_slot_;
+  const bool pack_real_imag_;
   const bool bs16_plan_;
   std::vector<BootFFTPhasePlan> cts_plan_;
   std::vector<BootFFTPhasePlan> stc_plan_;
+  std::vector<bool> cts_explicit_bs_;
+  std::vector<bool> stc_explicit_bs_;
 
   std::vector<LinearTransform<word>> cts_phases_;
   std::vector<LinearTransform<word>> stc_phases_;
@@ -39,7 +42,7 @@ class EvalSpecialFFT {
   std::vector<StripedMatrix> plain_fft_stages_;
   std::vector<StripedMatrix> plain_ifft_stages_;
 
-  std::pair<int, int> BSGSSplit(int num_diag) const;
+  std::pair<int, int> BSGSSplit(int num_diag, bool is_stc = false) const;
   void PopulatePlainMatrices(ConstContextPtr<word> context);
   void PreparePlaintexts(ConstContextPtr<word> context);
 

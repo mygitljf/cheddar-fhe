@@ -138,6 +138,25 @@ __inline__ __device__ int64_t __mult_montgomery_lazy<uint64_t>(
 
 }  // namespace detail
 
+// Map [-q, q) to [0, q). Keep the correction predicated on newer GPUs:
+// the ordinary C++ expression can become a sign mask and unconditional add.
+template <typename word>
+__inline__ __host__ __device__ void AddIfNegative(make_signed_t<word> &value,
+                                                  const word q) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ > 900
+  if constexpr (std::is_same_v<word, uint32_t>) {
+    asm("{ .reg .pred p;\n\t"
+        "  setp.lt.s32 p, %0, 0;\n\t"
+        "  @p add.s32 %0, %0, %1;\n\t"
+        "}"
+        : "+r"(value)
+        : "r"(q));
+    return;
+  }
+#endif
+  if (value < 0) value += q;
+}
+
 /**
  * @brief Returns Montgomery reduced number in [0, q)
  *
@@ -152,7 +171,7 @@ __inline__ __device__ word
 ReduceMontgomery(const make_signed_double_word_t<word> a, const word q,
                  const make_signed_t<word> q_inv) {
   auto res = detail::__montgomery_reduction_lazy<word>(a, q, q_inv);
-  if (res < 0) res += q;
+  AddIfNegative<word>(res, q);
   return static_cast<word>(res);
 }
 
@@ -174,7 +193,7 @@ __inline__ __device__ uint32_t ReduceMontgomeryU64(const uint64_t acc,
   const uint32_t t_u = lo_u * static_cast<uint32_t>(q_inv);
   const uint32_t hi_tq = __umulhi(t_u, q);
   int32_t res = static_cast<int32_t>(hi_u) - static_cast<int32_t>(hi_tq);
-  if (res < 0) res += static_cast<int32_t>(q);
+  AddIfNegative<uint32_t>(res, q);
   return static_cast<uint32_t>(res);
 }
 
@@ -187,11 +206,32 @@ __inline__ __device__ uint32_t ReduceMontgomeryS64Wide(const int64_t acc,
   uint32_t lo_u;
   int32_t hi_s;
   asm("mov.b64 {%0, %1}, %2;" : "=r"(lo_u), "=r"(hi_s) : "l"(acc));
-  if (hi_s < 0) hi_s += static_cast<int32_t>(q);
+  AddIfNegative<uint32_t>(hi_s, q);
   const uint32_t t_u = lo_u * static_cast<uint32_t>(q_inv);
   const uint32_t hi_tq = __umulhi(t_u, q);
   int32_t res = hi_s - static_cast<int32_t>(hi_tq);
-  if (res < 0) res += static_cast<int32_t>(q);
+  AddIfNegative<uint32_t>(res, q);
+  return static_cast<uint32_t>(res);
+}
+
+// Exact Montgomery reduction for signed 64-bit accumulator bounded by
+// -2 * q * 2^32 <= acc < 2 * q * 2^32 (and |acc| <= INT64_MAX), q < 2^31.
+// Used when setup proves a BConv row cannot exceed 3/2 * q * 2^32 without
+// intermediate recentering.
+__inline__ __device__ uint32_t ReduceMontgomeryS64Bound2Q(const int64_t acc,
+                                                          const uint32_t q,
+                                                          const int32_t q_inv) {
+  uint32_t lo_u;
+  int32_t hi_s;
+  asm("mov.b64 {%0, %1}, %2;" : "=r"(lo_u), "=r"(hi_s) : "l"(acc));
+  const int32_t qs = static_cast<int32_t>(q);
+  AddIfNegative<uint32_t>(hi_s, q);
+  AddIfNegative<uint32_t>(hi_s, q);
+  if (hi_s >= qs) hi_s -= qs;
+  const uint32_t t_u = lo_u * static_cast<uint32_t>(q_inv);
+  const uint32_t hi_tq = __umulhi(t_u, q);
+  int32_t res = hi_s - static_cast<int32_t>(hi_tq);
+  AddIfNegative<uint32_t>(res, q);
   return static_cast<uint32_t>(res);
 }
 
@@ -226,7 +266,7 @@ __inline__ __host__ __device__ word Sub(const word a, const word b,
                                         const word q) {
   using signed_word = make_signed_t<word>;
   signed_word res = static_cast<signed_word>(a) - static_cast<signed_word>(b);
-  if (res < 0) res += q;
+  AddIfNegative<word>(res, q);
   return static_cast<word>(res);
 }
 
@@ -294,7 +334,7 @@ __inline__ __device__ word MultMontgomery(const word a, const word b,
   using signed_word = make_signed_t<word>;
   signed_word res = detail::__mult_montgomery_lazy<word>(
       static_cast<signed_word>(a), static_cast<signed_word>(b), q, q_inv);
-  if (res < 0) res += q;
+  AddIfNegative<word>(res, q);
   return static_cast<word>(res);
 }
 

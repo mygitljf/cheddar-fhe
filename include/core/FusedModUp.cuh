@@ -15,7 +15,8 @@ __device__ __forceinline__ void ModUpClampAccHi32(int64_t &acc, uint32_t q,
   asm("mov.b64 %0, {%1, %2};" : "=l"(acc) : "r"(lo_u), "r"(hi_s));
 }
 
-template <int log_degree, int limb_tile, bool kShoup = false>
+template <int log_degree, int limb_tile, bool kShoup = false,
+          bool kSkipClamp = false>
 __global__ __maxnreg__(limb_tile <= 2 ? 96 : 128)
 void FusedModSwitchNTTPhase1ModUpDigits(
     const uint32_t *primes, const int32_t *inv_primes, const uint32_t *twiddles,
@@ -145,11 +146,13 @@ void FusedModSwitchNTTPhase1ModUpDigits(
           acc[k][1] += basic::detail::__mult_wide<int32_t>(values4.y, weight);
           acc[k][2] += basic::detail::__mult_wide<int32_t>(values4.z, weight);
           acc[k][3] += basic::detail::__mult_wide<int32_t>(values4.w, weight);
-          if (j == 7) {
-            const int32_t hq = static_cast<int32_t>(q[k] >> 1);
+          if constexpr (!kSkipClamp) {
+            if (j == 7) {
+              const int32_t hq = static_cast<int32_t>(q[k] >> 1);
 #pragma unroll
-            for (int i = 0; i < 4; ++i) {
-              ModUpClampAccHi32(acc[k][i], q[k], hq);
+              for (int i = 0; i < 4; ++i) {
+                ModUpClampAccHi32(acc[k][i], q[k], hq);
+              }
             }
           }
         }
@@ -196,11 +199,13 @@ void FusedModSwitchNTTPhase1ModUpDigits(
           acc[k][1] += basic::detail::__mult_wide<int32_t>(values4.y, weight);
           acc[k][2] += basic::detail::__mult_wide<int32_t>(values4.z, weight);
           acc[k][3] += basic::detail::__mult_wide<int32_t>(values4.w, weight);
-          if (j >= 7 && (j & 3) == 3 && j + 1 < len) {
-            const int32_t hq = static_cast<int32_t>(q[k] >> 1);
+          if constexpr (!kSkipClamp) {
+            if (j >= 7 && (j & 3) == 3 && j + 1 < len) {
+              const int32_t hq = static_cast<int32_t>(q[k] >> 1);
 #pragma unroll
-            for (int i = 0; i < 4; ++i) {
-              ModUpClampAccHi32(acc[k][i], q[k], hq);
+              for (int i = 0; i < 4; ++i) {
+                ModUpClampAccHi32(acc[k][i], q[k], hq);
+              }
             }
           }
         }

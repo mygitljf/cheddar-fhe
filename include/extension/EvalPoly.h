@@ -41,6 +41,7 @@ class AXYPBZ {
   bool has_a_;
   bool has_b_;
   bool has_z_;
+  bool fuse_relinearize_rescale_ = true;
 
   void AssertSameLevelAndScale(ConstContextPtr<word> context, const Ct &ct,
                                int level, double scale) const;
@@ -62,6 +63,9 @@ class AXYPBZ {
          double z_scale);
   AXYPBZ(ConstContextPtr<word> context, int a, double b, int x_level,
          double x_scale, int y_level, double y_scale);
+  AXYPBZ(ConstContextPtr<word> context, int a, double b, int x_level,
+         double x_scale, int y_level, double y_scale,
+         bool fuse_relinearize_rescale);
 
   void Evaluate(ConstContextPtr<word> context, Ct &res, const Ct &x,
                 const Ct &y, const Ct &z, const Evk &mult_key) const;

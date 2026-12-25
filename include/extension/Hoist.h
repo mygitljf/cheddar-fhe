@@ -39,6 +39,7 @@ class HoistHandler {
 
   int pt_level_;
   double pt_scale_;
+  int plaintext_log_stride_ = 0;
 
   std::set<int> bs_indices_;
   std::vector<int> gs_indices_;
@@ -58,6 +59,8 @@ class HoistHandler {
   int compact_degree_ = 0;
   bool compact_drop_dense_ = false;
   void BuildCompactPlaintexts();
+  void CompressPlaintexts(int log_degree);
+  bool CanFuseBSGS(const Parameter<word> &param, const NPInfo &input_np) const;
 
   // Reused device-side pointer tables.  Their allocation used to occur on
   // every BS/GS call, creating a host-to-device micro-copy stream and a large
@@ -93,8 +96,10 @@ class HoistHandler {
                       const EvkMap<word> &keys, std::vector<int> &rotations,
                       const Dv &input_bx_pseudo_modup,
                       const ModUpOriginalSlices<word> *original_slices = nullptr) const;
-  void FusedBSGSPAccum(ConstContextPtr<word> context, std::map<int, Ct> &accum,
-                       const Ct &input, const EvkMap<word> &keys) const;
+  void EvaluateFusedBSGS(ConstContextPtr<word> context, Ct &res,
+                         const Ct &input, const EvkMap<word> &evk_map) const;
+  void MultPlaintext(ConstContextPtr<word> context, Ct &res, const Ct &input,
+                     const Pt &pt) const;
   void FinishGiantStep(ConstContextPtr<word> context, Ct &res,
                        std::map<int, Ct> &accum, const EvkMap<word> &evk_map,
                        int input_num_slots, double input_scale,
@@ -122,6 +127,9 @@ class HoistHandler {
  public:
   HoistHandler(ConstContextPtr<word> context, const PlainHoistMap &hoist_map,
                int pt_level, double pt_scale, bool suppress_bs_swap = false);
+  HoistHandler(ConstContextPtr<word> context, const PlainHoistMap &hoist_map,
+               int pt_level, double pt_scale, bool suppress_bs_swap,
+               bool compress_plaintexts);
 
   HoistHandler(const HoistHandler &) = delete;
   HoistHandler &operator=(const HoistHandler &) = delete;

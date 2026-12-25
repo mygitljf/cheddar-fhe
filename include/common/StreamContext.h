@@ -8,8 +8,15 @@ namespace cheddar {
 
 // Thread-local active CUDA stream and graph-capture state owned by libcheddar.so.
 cudaStream_t ActiveStream();
+void SetActiveStream(cudaStream_t stream);
 bool IsGraphCapturing();
 void SetGraphCaptureState(cudaStream_t stream, bool capturing);
+bool IsInParallelStreams();
+void SetInParallelStreams(bool parallel);
+
+inline bool UseActiveStream() {
+  return IsGraphCapturing() || IsInParallelStreams();
+}
 
 inline cudaStream_t ResolveStream(cudaStream_t stream) {
   return stream == cudaStreamLegacy ? ActiveStream() : stream;

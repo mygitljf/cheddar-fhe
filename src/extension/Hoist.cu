@@ -3,11 +3,13 @@
 #include "common/ConstantMemory.cuh"
 #include "common/SeededKey.cuh"
 #include "common/StreamContext.h"
+#include "core/Execution.h"
 #include "extension/Hoist.h"
 #include "GSInlineKernels.cuh"
-#include "HoistFusedBSGS.cuh"
+#include "extension/HoistFusedBSGS.cuh"
 #include "HoistGiantTail.cuh"
 #include <cstdlib>
+#include <cstring>
 
 namespace {
 // https://artificial-mind.net/blog/2020/10/31/constexpr-for
@@ -17,6 +19,26 @@ constexpr void constexpr_for(Func &&func) {
     func(std::integral_constant<decltype(Start), Start>());
     constexpr_for<Start + Inc, End, Inc>(std::forward<Func>(func));
   }
+}
+
+bool FusedBSGSEnabled() {
+  const char *v = std::getenv("CHEDDAR_BSGS_FUSED");
+  return v == nullptr || v[0] == '\0' || std::strcmp(v, "0") != 0;
+}
+
+bool CompressPlaintextsEnabled() {
+  const char *v = std::getenv("CHEDDAR_COMPRESS_PTXT");
+  return v == nullptr || v[0] == '\0' || std::strcmp(v, "0") != 0;
+}
+
+bool HoistModUpParallelEnabled() {
+  const char *v = std::getenv("CHEDDAR_HOIST_MODUP_PARALLEL");
+  return v == nullptr || v[0] == '\0' || std::strcmp(v, "0") != 0;
+}
+
+bool HoistGsParallelEnabled() {
+  const char *v = std::getenv("CHEDDAR_HOIST_GS_PARALLEL");
+  return v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0;
 }
 }  // namespace
 
@@ -673,7 +695,8 @@ template <typename word, int num_bs_padded>
 __global__ void GSFusedKernel(word **dst_bx, word **dst_ax, const word **bx,
                               const word **ax, const word **mx, int num_bs,
                               int num_gs, const word *primes,
-                              const make_signed_t<word> *inv_primes) {
+                              const make_signed_t<word> *inv_primes,
+                              int log_stride = 0) {
   int i = blockIdx.x * blockDim.x + threadIdx.x;
   int log_degree = cm_log_degree();
   int prime_index = (i >> log_degree);
@@ -695,7 +718,8 @@ __global__ void GSFusedKernel(word **dst_bx, word **dst_ax, const word **bx,
     word res_ax = 0;
     for (int j = 0; j < num_bs; j++) {
       if (mx[j + k * num_bs] == nullptr) continue;
-      word mx_value = basic::StreamingLoad(mx[j + k * num_bs] + cx_index);
+      word mx_value = LoadHoistPlaintext<word>(
+          mx[j + k * num_bs], static_cast<size_t>(cx_index), log_stride);
       word bx_value = bx_[j];
       word ax_value = ax_[j];
       word mult = basic::MultMontgomery(bx_value, mx_value, prime, montgomery);
@@ -711,19 +735,23 @@ __global__ void GSFusedKernel(word **dst_bx, word **dst_ax, const word **bx,
 
 template <typename word>
 void HoistHandler<word>::ExtractBSIndices(const PlainHoistMap &hoist_map) {
-  for (const auto &[_, bs_map] : hoist_map) {
+  bs_indices_.clear();
+  gs_indices_.clear();
+  for (const auto &[gs_idx, bs_map] : hoist_map) {
+    gs_indices_.push_back(gs_idx);
     for (const auto &[bs_idx, _] : bs_map) {
       bs_indices_.insert(bs_idx);
     }
   }
+  std::sort(gs_indices_.begin(), gs_indices_.end());
 }
 
 template <typename word>
 void HoistHandler<word>::CompilePlaintexts(ConstContextPtr<word> context,
                                            const PlainHoistMap &hoist_map) {
+  hoist_pt_map_.clear();
   for (const auto &[gs_idx, bs_map] : hoist_map) {
     hoist_pt_map_.try_emplace(gs_idx, std::map<int, Pt>{});
-    gs_indices_.push_back(gs_idx);
     for (const auto &[bs_idx, message] : bs_map) {
       hoist_pt_map_.at(gs_idx).try_emplace(bs_idx, NPInfo(0, 0, 0));
       int num_p_primes = context->param_.alpha_;
@@ -732,9 +760,62 @@ void HoistHandler<word>::CompilePlaintexts(ConstContextPtr<word> context,
                                pt_scale_, message, num_p_primes);
     }
   }
-  std::sort(gs_indices_.begin(), gs_indices_.end());
   compact_degree_ = context->param_.degree_;
-  BuildCompactPlaintexts();
+}
+
+template <typename word>
+void HoistHandler<word>::CompressPlaintexts(int log_degree) {
+  const uint32_t initial_log = static_cast<uint32_t>(log_degree);
+  DeviceVector<uint32_t> common(1);
+  const cudaStream_t stream = ActiveStream();
+  AssertTrue(cudaMemcpyAsync(common.data(), &initial_log, sizeof(initial_log),
+                             cudaMemcpyHostToDevice, stream) == cudaSuccess,
+             "Hoist: failed to initialize compression validation");
+  for (const auto &[g, plaintexts] : hoist_pt_map_) {
+    for (const auto &[b, pt] : plaintexts) {
+      const int size = static_cast<int>(pt.mx_.size());
+      if (size <= 0) continue;
+      kernel::FindPlaintextCompressionLog<word>
+          <<<DivCeil(size, 256), 256, 0, stream>>>(
+              pt.mx_.data(), size, log_degree, common.data());
+    }
+  }
+  uint32_t actual = 0;
+  AssertTrue(cudaMemcpyAsync(&actual, common.data(), sizeof(actual),
+                             cudaMemcpyDeviceToHost, stream) == cudaSuccess &&
+                 cudaStreamSynchronize(stream) == cudaSuccess,
+             "Hoist: plaintext compression validation failed");
+  if (actual == 0) return;
+  for (auto &[g, plaintexts] : hoist_pt_map_) {
+    for (auto &[b, pt] : plaintexts) {
+      const int size = static_cast<int>(pt.mx_.size() >> actual);
+      Dv compact(size);
+      kernel::PackPlaintext<word><<<DivCeil(size, 256), 256, 0, stream>>>(
+          compact.data(), pt.mx_.data(), size, static_cast<int>(actual));
+      pt.mx_ = std::move(compact);
+    }
+  }
+  plaintext_log_stride_ = static_cast<int>(actual);
+}
+
+template <typename word>
+bool HoistHandler<word>::CanFuseBSGS(const Parameter<word> &param,
+                                     const NPInfo &input_np) const {
+  if (!FusedBSGSEnabled() || !kFuseBSKeyMult || !kFuseGSPAccum ||
+      !kOptimizeAutomorphism) {
+    return false;
+  }
+  const int num_bs = static_cast<int>(bs_indices_.size());
+  const int num_gs = static_cast<int>(gs_indices_.size());
+  if (num_bs <= 1 || num_gs <= 0 || num_gs > kernel::kFusedMaxGS ||
+      num_bs > kernel::kBSGSMaxBS ||
+      num_bs * num_gs > kernel::kBSGSMaxPlaintexts) {
+    return false;
+  }
+  const int prime_offset = param.GetMaxNumTer() - input_np.num_ter_;
+  const int beta = DivCeil(input_np.GetNumQ() + prime_offset, param.alpha_);
+  const int num_digits = beta - prime_offset / param.alpha_;
+  return num_digits > 0 && num_digits <= kernel::kFusedMaxKM;
 }
 
 template <typename word>
@@ -795,11 +876,22 @@ template <typename word>
 HoistHandler<word>::HoistHandler(ConstContextPtr<word> context,
                                  const PlainHoistMap &hoist_map, int pt_level,
                                  double pt_scale, bool suppress_bs_swap)
+    : HoistHandler(context, hoist_map, pt_level, pt_scale, suppress_bs_swap,
+                   false) {}
+
+template <typename word>
+HoistHandler<word>::HoistHandler(ConstContextPtr<word> context,
+                                 const PlainHoistMap &hoist_map, int pt_level,
+                                 double pt_scale, bool suppress_bs_swap,
+                                 bool compress_plaintexts)
     : pt_level_(pt_level), pt_scale_(pt_scale) {
   AssertTrue(hoist_map.size() > 0, "Hoist: hoist_map should not be empty");
-  if (kOptimizeAutomorphism && hoist_map.size() == 1 &&
-      hoist_map.begin()->first == 0 && !suppress_bs_swap) {
-    // when gs = 1, swap bs and gs.
+  ExtractBSIndices(hoist_map);
+  const bool can_fuse =
+      CanFuseBSGS(context->param_, context->param_.LevelToNP(pt_level_));
+  if (kOptimizeAutomorphism && !suppress_bs_swap && gs_indices_.size() == 1 &&
+      gs_indices_.front() == 0 && !can_fuse) {
+    // when gs = 1 and unfused, swap bs and gs.
     PlainHoistMap optimized;
 
     for (const auto &[bs_idx, msg] : hoist_map.begin()->second) {
@@ -814,8 +906,12 @@ HoistHandler<word>::HoistHandler(ConstContextPtr<word> context,
     ExtractBSIndices(optimized);
     CompilePlaintexts(context, optimized);
   } else {
-    ExtractBSIndices(hoist_map);
     CompilePlaintexts(context, hoist_map);
+  }
+  if (compress_plaintexts && CompressPlaintextsEnabled()) {
+    CompressPlaintexts(context->param_.log_degree_);
+  } else if (!can_fuse) {
+    BuildCompactPlaintexts();
   }
   if (!cm_populated_) {
     PopulateConstantMemory(context->param_);
@@ -1375,13 +1471,19 @@ void HoistHandler<word>::GSFusedPAccum(ConstContextPtr<word> context,
     for (int k = 0; k < num_gs; ++k) {
       for (int j = 0; j < num_bs; ++j) {
         const int entry = k * num_bs + j;
-        const auto compact = compact_plaintexts_.find({gs_indices[k], *std::next(bs_indices_.begin(), j)});
-        if (compact != compact_plaintexts_.end()) {
-          ptrs.mx[entry] = compact->second.values.data();
-          ptrs.mx_shifts[entry] = compact->second.shift;
-        } else {
+        if (plaintext_log_stride_ > 0) {
           ptrs.mx[entry] = mx_ptrs[entry];
-          ptrs.mx_shifts[entry] = 0;
+          ptrs.mx_shifts[entry] = plaintext_log_stride_;
+        } else {
+          const auto compact = compact_plaintexts_.find(
+              {gs_indices[k], *std::next(bs_indices_.begin(), j)});
+          if (compact != compact_plaintexts_.end()) {
+            ptrs.mx[entry] = compact->second.values.data();
+            ptrs.mx_shifts[entry] = compact->second.shift;
+          } else {
+            ptrs.mx[entry] = mx_ptrs[entry];
+            ptrs.mx_shifts[entry] = 0;
+          }
         }
       }
       ptrs.dst_bx[k] = dst_b_ptrs[k];
@@ -1450,7 +1552,7 @@ void HoistHandler<word>::GSFusedPAccum(ConstContextPtr<word> context,
         <<<grid_dim, block_dim, 0, stream>>>(
             gs_dst_b_ptrs_.data(), gs_dst_a_ptrs_.data(), gs_bx_ptrs_.data(),
             gs_ax_ptrs_.data(), gs_mx_ptrs_.data(), num_bs, num_gs, primes,
-            inv_primes);
+            inv_primes, plaintext_log_stride_);
   });
 }
 
@@ -1493,6 +1595,34 @@ void HoistHandler<word>::EvaluateSingleAccum(ConstContextPtr<word> context,
   res.ModifyNP(np);
   res.SetScale(scale);
   res.SetNumSlots(num_slots);
+
+  if (plaintext_log_stride_ > 0) {
+    const word *primes = context->param_.GetPrimesPtr(np);
+    const make_signed_t<word> *inv_primes = context->param_.GetInvPrimesPtr(np);
+    const int total = np.GetNumTotal() * context->param_.degree_;
+    const cudaStream_t stream = ActiveStream();
+    auto it = pt_map.begin();
+    bool accumulate = inplace;
+    while (it != pt_map.end()) {
+      kernel::SingleAccumPack<word> ptrs{};
+      ptrs.log_stride = plaintext_log_stride_;
+      ptrs.dst_b = res.bx_.data();
+      ptrs.dst_a = res.ax_.data();
+      int count = 0;
+      for (; count < kernel::kFusedMaxBS && it != pt_map.end(); ++count, ++it) {
+        const auto &ct = bs.at(it->first);
+        ptrs.baby_b[count] = ct.bx_.data();
+        ptrs.baby_a[count] = ct.ax_.data();
+        ptrs.plaintext[count] = it->second.mx_.data();
+      }
+      kernel::GSSingleAccumCompressedKernel<word>
+          <<<DivCeil(total, 256), 256, 0, stream>>>(
+              ptrs, count, accumulate, primes, inv_primes, total);
+      accumulate = true;
+    }
+    return;
+  }
+
   std::vector<DvView<word>> res_bx_ax_view = res.ViewVector();
   // Add res to last if inplace
   if (inplace) {
@@ -1500,6 +1630,37 @@ void HoistHandler<word>::EvaluateSingleAccum(ConstContextPtr<word> context,
   }
 
   context->elem_handler_.PAccum(res_bx_ax_view, np, bs_bx_ax_view, pt_mx_view);
+}
+
+template <typename word>
+void HoistHandler<word>::MultPlaintext(ConstContextPtr<word> context, Ct &res,
+                                       const Ct &input, const Pt &pt) const {
+  if (plaintext_log_stride_ == 0) {
+    context->Mult(res, input, pt);
+    return;
+  }
+  const NPInfo np = input.GetNP();
+  AssertFalse(input.HasRx(), "Hoist: input should be relinearized");
+  const double scale = input.GetScale() * pt.GetScale();
+  const int slots = Max(input.GetNumSlots(), pt.GetNumSlots());
+  if (&res != &input) {
+    res.RemoveRx();
+    res.ModifyNP(np);
+  }
+  res.SetScale(scale);
+  res.SetNumSlots(slots);
+  kernel::SingleAccumPack<word> ptrs{};
+  ptrs.log_stride = plaintext_log_stride_;
+  ptrs.baby_b[0] = input.bx_.data();
+  ptrs.baby_a[0] = input.ax_.data();
+  ptrs.plaintext[0] = pt.mx_.data();
+  ptrs.dst_b = res.bx_.data();
+  ptrs.dst_a = res.ax_.data();
+  const int total = np.GetNumTotal() * context->param_.degree_;
+  kernel::GSSingleAccumCompressedKernel<word>
+      <<<DivCeil(total, 256), 256, 0, ActiveStream()>>>(
+          ptrs, 1, false, context->param_.GetPrimesPtr(np),
+          context->param_.GetInvPrimesPtr(np), total);
 }
 
 template <typename word>
@@ -1590,134 +1751,225 @@ void HoistHandler<word>::EvaluateMinKSGiantStep(
 }
 
 template <typename word>
-void HoistHandler<word>::FusedBSGSPAccum(
-    ConstContextPtr<word> context, std::map<int, Ct> &accum,
-    const Ct &input, const EvkMap<word> &keys) const {
-  if constexpr (!std::is_same_v<word, uint32_t>) {
-    return;
-  } else {
-
+void HoistHandler<word>::EvaluateFusedBSGS(ConstContextPtr<word> context,
+                                           Ct &res, const Ct &input,
+                                           const EvkMap<word> &evk_map) const {
+  const auto &param = context->param_;
   const NPInfo input_np = input.GetNP();
-  const int degree = context->param_.degree_;
+  const int degree = param.degree_;
   const int num_q = input_np.GetNumQ();
-  const int num_p = context->param_.alpha_;
-  const int prime_offset = context->param_.GetMaxNumTer() - input_np.num_ter_;
+  const int num_p = param.alpha_;
+  const int prime_offset = param.GetMaxNumTer() - input_np.num_ter_;
   const int beta = DivCeil(num_q + prime_offset, num_p);
-  const int num_accum = beta - prime_offset / num_p;
-  AssertTrue(num_accum >= 1 && num_accum <= 5,
+  const int first_digit = prime_offset / num_p;
+  const int num_digits = beta - first_digit;
+  const int num_bs = static_cast<int>(bs_indices_.size());
+  const int num_gs = static_cast<int>(gs_indices_.size());
+  AssertTrue(num_q == param.LevelToNP(pt_level_).GetNumQ(),
+             "Hoist: input level mismatch");
+  AssertTrue(input_np.num_aux_ == 0, "Hoist: input should be mod-down");
+  AssertFalse(input.HasRx(), "Hoist: input should be relinearized");
+  AssertTrue(num_digits >= 1 && num_digits <= kernel::kFusedMaxKM,
              "Fused BSGS: unsupported live digit count");
-  AssertTrue(gs_indices_.size() == 2 || gs_indices_.size() == 4,
-             "Fused BSGS requires GS2 or GS4");
 
-  auto &mod_switcher = context->mod_switch_handlers_.at(pt_level_);
+  bool all_stored = true;
+  for (int rotation : bs_indices_) {
+    if (rotation == 0) continue;
+    const auto &key = evk_map.GetRotationKey(rotation);
+    if (!key.HasResidentAx()) {
+      all_stored = false;
+      break;
+    }
+  }
+
+  const NPInfo modup_np(input_np.num_main_, input_np.num_ter_, num_p);
+  const auto &mod_switcher = context->mod_switch_handlers_.at(pt_level_);
   std::vector<Dv> modup;
-  std::vector<DvView<word>> modup_view;
+  std::vector<DvView<word>> modup_views;
   modup.reserve(beta);
-  modup_view.reserve(beta);
+  modup_views.reserve(beta);
   for (int i = 0; i < beta; ++i) {
     modup.emplace_back((num_q + num_p) * degree);
-    modup_view.push_back(modup.back().View(num_p * degree));
+    modup_views.push_back(modup.back().View(num_p * degree));
   }
-  mod_switcher.ModUp(modup_view, input.AxConstView());
 
-  NPInfo modup_np(input_np.num_main_, input_np.num_ter_, num_p);
-  Ct baby_zero(modup_np);
-  baby_zero.SetScale(input.GetScale());
-  baby_zero.SetNumSlots(input.GetNumSlots());
-  DvConstView<word> p_prod_view(context->p_prod_.data() + prime_offset,
-                                num_q);
-  auto baby_zero_views = baby_zero.ViewVector();
-  context->elem_handler_.PseudoModUpZeroExtend(
-      baby_zero_views, modup_np, input.ConstViewVector(0, true), p_prod_view);
+  const bool has_bs_zero = (bs_indices_.count(0) != 0);
+  Ct baby_zero;
+  Dv pseudo_b_only;
+  const word *pseudo_b_ptr = nullptr;
+  const word *baby0_b_ptr = nullptr;
+  const word *baby0_a_ptr = nullptr;
+  if (has_bs_zero) {
+    baby_zero.ModifyNP(modup_np);
+    baby_zero.SetScale(input.GetScale());
+    baby_zero.SetNumSlots(input.GetNumSlots());
+    pseudo_b_ptr = baby_zero.bx_.data();
+    baby0_b_ptr = baby_zero.bx_.data();
+    baby0_a_ptr = baby_zero.ax_.data();
+  } else {
+    pseudo_b_only.resize((num_q + num_p) * degree);
+    pseudo_b_ptr = pseudo_b_only.data();
+  }
 
-  kernel::FusedBSGSStoredPack pack{};
-  pack.num_bs = static_cast<int>(bs_indices_.size());
-  pack.num_accum = num_accum;
-  pack.num_q = num_q;
-  pack.num_total = num_q + num_p;
-  pack.prime_offset = prime_offset;
-  pack.polynomial_offset = prime_offset / num_p;
-  pack.zero_index = -1;
-  pack.baby0_b = baby_zero.bx_.data();
-  pack.baby0_a = baby_zero.ax_.data();
-  pack.pseudo_b = baby_zero.bx_.data();
-  for (int digit = 0; digit < num_accum; ++digit)
-    pack.modup[digit] = modup[digit + pack.polynomial_offset].data();
+  const DvConstView<word> p_prod_view(context->p_prod_.data() + prime_offset,
+                                      num_q);
+  ModUpOriginalSlices<word> original_slices{};
+  const bool use_original_slices = CanUseHoistOriginalSlices<word>(
+      pt_level_, beta, prime_offset, num_p, degree, !all_stored);
 
-  int baby = 0;
-  for (int rotation : bs_indices_) {
-    if (rotation == 0) {
-      pack.zero_index = baby;
-      ++baby;
-      continue;
+  auto run_modup = [&]() {
+    if (use_original_slices) {
+      original_slices = mod_switcher.ModUpForHoist(
+          modup_views, input.AxConstView(), cudaStreamLegacy);
+    } else {
+      mod_switcher.ModUp(modup_views, input.AxConstView());
     }
-    AssertTrue(rotation > 0 && rotation < degree / 2,
-               "Fused BSGS: invalid baby rotation");
-    const auto &key = keys.GetRotationKey(rotation);
-    const int key_offset = prime_offset * degree;
-    pack.key_extra[baby] = key.BxConstView(0, prime_offset).QSize() -
-                           num_q * degree;
-    // Fused BSGS gathers the source tile, so this is the forward factor.
-    pack.galois[baby] = context->param_.GetGaloisFactor(rotation);
-    for (int digit = 0; digit < num_accum; ++digit) {
-      pack.key_b[baby][digit] =
-          key.bx_[digit + pack.polynomial_offset].data() + key_offset;
-      pack.key_a[baby][digit] =
-          key.ax_[digit + pack.polynomial_offset].data() + key_offset;
+  };
+  auto run_pseudo = [&]() {
+    if (has_bs_zero) {
+      auto views = baby_zero.ViewVector();
+      context->elem_handler_.PseudoModUpZeroExtend(
+          views, modup_np, input.ConstViewVector(0, true), p_prod_view);
+    } else {
+      std::vector<DvView<word>> views{pseudo_b_only.View(num_p * degree)};
+      context->elem_handler_.PseudoModUpZeroExtend(
+          views, modup_np, {input.BxConstView()}, p_prod_view);
     }
-    ++baby;
+  };
+  if (HoistModUpParallelEnabled()) {
+    gpu::parallel(run_modup, run_pseudo);
+  } else {
+    run_modup();
+    run_pseudo();
   }
 
   const Pt &first_pt = hoist_pt_map_.at(gs_indices_.front()).begin()->second;
   const double scale = input.GetScale() * first_pt.GetScale();
   int num_slots = input.GetNumSlots();
-  for (const auto &[gs, pt_map] : hoist_pt_map_) {
-    Ct &out = accum.try_emplace(gs, modup_np).first->second;
+  std::map<int, Ct> accum;
+  for (int gs_idx : gs_indices_) {
+    Ct &out = accum.try_emplace(gs_idx, modup_np).first->second;
     out.SetScale(scale);
-    out.SetNumSlots(num_slots);
-    int baby_index = 0;
-    for (int bs : bs_indices_) {
-      auto pt = pt_map.find(bs);
-      if (pt != pt_map.end()) {
-        context->AssertSameScale(scale, input.GetScale() * pt->second.GetScale());
-        num_slots = Max(num_slots, pt->second.GetNumSlots());
-        const auto compact = compact_plaintexts_.find({gs, bs});
-        if (compact != compact_plaintexts_.end()) {
-          pack.plaintext[std::distance(gs_indices_.begin(),
-                                       std::find(gs_indices_.begin(), gs_indices_.end(), gs))][baby_index] =
-              compact->second.values.data();
-          pack.plaintext_shift[std::distance(gs_indices_.begin(),
-                                             std::find(gs_indices_.begin(), gs_indices_.end(), gs))][baby_index] =
-              compact->second.shift;
-        } else {
-          pack.plaintext[std::distance(gs_indices_.begin(),
-                                       std::find(gs_indices_.begin(), gs_indices_.end(), gs))][baby_index] =
-              pt->second.mx_.data();
-        }
-      }
-      ++baby_index;
+    for (const auto &[_, pt] : hoist_pt_map_.at(gs_idx)) {
+      context->AssertSameScale(scale, input.GetScale() * pt.GetScale());
+      num_slots = Max(num_slots, pt.GetNumSlots());
     }
   }
   for (auto &[_, out] : accum) out.SetNumSlots(num_slots);
-  const int giant_count = static_cast<int>(gs_indices_.size());
-  for (int giant = 0; giant < giant_count; ++giant) {
-    pack.dst_b[giant] = accum.at(gs_indices_[giant]).bx_.data();
-    pack.dst_a[giant] = accum.at(gs_indices_[giant]).ax_.data();
-  }
-  const NPInfo np = accum.begin()->second.GetNP();
-  const dim3 block(128);
-  const dim3 grid((np.GetNumTotal() * degree + 1023) / 1024);
+
+  const word *primes = param.GetPrimesPtr(modup_np);
+  const make_signed_t<word> *inv_primes = param.GetInvPrimesPtr(modup_np);
+  const int total_size = modup_np.GetNumTotal() * degree;
   const cudaStream_t stream = ActiveStream();
-  if (giant_count == 2)
-    kernel::FusedBSGSStoredKernel<2><<<grid, block, 0, stream>>>(
-        pack, context->param_.GetPrimesPtr(np),
-        context->param_.GetInvPrimesPtr(np));
-  else
-    kernel::FusedBSGSStoredKernel<4><<<grid, block, 0, stream>>>(
-        pack, context->param_.GetPrimesPtr(np),
-        context->param_.GetInvPrimesPtr(np));
-  AssertTrue(cudaPeekAtLastError() == cudaSuccess, "Fused BSGS launch failed");
+
+  if (all_stored) {
+    kernel::BSGSWarpStoredPack<word> ptrs{};
+    ptrs.log_stride = plaintext_log_stride_;
+    ptrs.digit_offset = first_digit;
+    if (use_original_slices) ptrs.original_slices = original_slices;
+    for (int k = 0; k < num_digits; ++k) {
+      ptrs.modup[k] = modup[first_digit + k].data();
+    }
+    for (int g = 0; g < num_gs; ++g) {
+      ptrs.dst_b[g] = accum.at(gs_indices_[g]).bx_.data();
+      ptrs.dst_a[g] = accum.at(gs_indices_[g]).ax_.data();
+    }
+    int b = 0;
+    for (int rotation : bs_indices_) {
+      AssertTrue(rotation >= 0 && rotation < degree / 2,
+                 "Fused BSGS: invalid baby rotation");
+      if (rotation != 0) {
+        const auto &key = evk_map.GetRotationKey(rotation);
+        const size_t key_offset = static_cast<size_t>(prime_offset) * degree;
+        ptrs.galois[b] = param.GetGaloisFactor(rotation);
+        ptrs.key_extra[b] =
+            (key.GetNP().GetNumQ() - prime_offset - num_q) * degree;
+        for (int k = 0; k < num_digits; ++k) {
+          ptrs.key_b[b * kernel::kFusedMaxKM + k] =
+              key.bx_[first_digit + k].data() + key_offset;
+          ptrs.key_a[b * kernel::kFusedMaxKM + k] =
+              key.ResidentAx()[first_digit + k].data() + key_offset;
+        }
+      }
+      for (int g = 0; g < num_gs; ++g) {
+        const auto &pts = hoist_pt_map_.at(gs_indices_[g]);
+        const auto it = pts.find(rotation);
+        if (it != pts.end()) ptrs.plaintext[b * num_gs + g] = it->second.mx_.data();
+      }
+      ++b;
+    }
+    kernel::LaunchBSGSWarpFusedStored<word>(
+        ptrs, num_bs, num_gs, num_digits, primes, inv_primes, num_q,
+        modup_np.GetNumTotal(), degree, pseudo_b_ptr, baby0_a_ptr, total_size,
+        use_original_slices, stream);
+  } else {
+    if constexpr (std::is_same_v<word, uint32_t>) {
+      kernel::BSGSSeededPack pack{};
+      pack.log_stride = plaintext_log_stride_;
+      pack.num_bs = num_bs;
+      pack.num_gs = num_gs;
+      pack.num_accum = num_digits;
+      pack.num_q = num_q;
+      pack.num_total = modup_np.GetNumTotal();
+      pack.prime_offset = prime_offset;
+      pack.digit_offset = first_digit;
+      pack.zero_index = -1;
+      pack.baby0_b = baby0_b_ptr;
+      pack.baby0_a = baby0_a_ptr;
+      pack.pseudo_b = pseudo_b_ptr;
+      if (use_original_slices) pack.original_slices = original_slices;
+      for (int k = 0; k < num_digits; ++k) {
+        pack.modup[k] = modup[first_digit + k].data();
+      }
+      for (int g = 0; g < num_gs; ++g) {
+        pack.dst_b[g] = accum.at(gs_indices_[g]).bx_.data();
+        pack.dst_a[g] = accum.at(gs_indices_[g]).ax_.data();
+      }
+      int b = 0;
+      for (int rotation : bs_indices_) {
+        if (rotation == 0) {
+          pack.zero_index = b;
+        } else {
+          AssertTrue(rotation > 0 && rotation < degree / 2,
+                     "Fused BSGS: invalid baby rotation");
+          const auto &key = evk_map.GetRotationKey(rotation);
+          const size_t key_offset = static_cast<size_t>(prime_offset) * degree;
+          pack.galois[b] = param.GetGaloisFactor(rotation);
+          pack.key_extra[b] =
+              (key.GetNP().GetNumQ() - prime_offset - num_q) * degree;
+          for (int w = 0; w < 8; ++w) pack.seeds[b][w] = key.Seed()[w];
+          for (int k = 0; k < num_digits; ++k) {
+            pack.key_b[b * kernel::kFusedMaxKM + k] =
+                key.bx_[first_digit + k].data() + key_offset;
+          }
+        }
+        for (int g = 0; g < num_gs; ++g) {
+          const auto &pts = hoist_pt_map_.at(gs_indices_[g]);
+          const auto it = pts.find(rotation);
+          if (it != pts.end()) pack.plaintext[b * num_gs + g] = it->second.mx_.data();
+        }
+        ++b;
+      }
+      kernel::LaunchBSGSFusedSeeded(pack, primes, inv_primes,
+                                    param.GetMuPrimesPtr(modup_np), total_size,
+                                    use_original_slices, stream);
+    } else {
+      Fail("Fused BSGS: seeded evaluation keys require uint32_t");
+    }
   }
+  AssertTrue(cudaPeekAtLastError() == cudaSuccess, "Fused BSGS launch failed");
+
+  // Release baby-step scratch before giant-step ModDown / ModUp.
+  modup_views.clear();
+  modup.clear();
+
+  if (num_gs == 1 && gs_indices_.front() == 0) {
+    EvaluateFinalModDown(context, res, accum.at(0), input.GetNumSlots(),
+                         input.GetScale());
+    return;
+  }
+  FinishGiantStep(context, res, accum, evk_map, input.GetNumSlots(),
+                  input.GetScale(), hoist_pt_map_.count(0) != 0);
 }
 
 template <typename word>
@@ -1780,6 +2032,190 @@ void HoistHandler<word>::FinishGiantStep(
 
   const bool use_original_slices = CanUseHoistOriginalSlices<word>(
       pt_level_, beta, prime_offset, num_p, degree, true);
+  // Optional 2-lane stream overlap across nonzero giant steps (pairs ModUp
+  // NTTs on one lane against bandwidth/ChaCha-bound GiantPermuteAdd on the
+  // other). Pre-allocate all lane buffers and promote hot EVKs before forking
+  // so both eager mode and CUDA Graph capture stay race-free.
+  const bool can_parallel_gs =
+      std::is_same_v<word, uint32_t> && can_fuse && beta <= 5 &&
+      nonzero_gs_indices.size() >= 2 && HoistGsParallelEnabled() &&
+      !IsInParallelStreams();
+  bool all_tail_eligible = can_parallel_gs;
+  if (all_tail_eligible) {
+    for (int gs_idx : nonzero_gs_indices) {
+      if (gs_idx <= 0 || gs_idx >= degree / 2) {
+        all_tail_eligible = false;
+        break;
+      }
+      const auto &key = evk_map.GetRotationKey(gs_idx);
+      context->MaybePromoteHotEvk(key, /*priority=*/true);
+      if (!((key.IsSeeded() && !key.HasResidentAx()) || key.HasResidentAx())) {
+        all_tail_eligible = false;
+        break;
+      }
+    }
+  }
+
+  if constexpr (std::is_same_v<word, uint32_t>) {
+    if (all_tail_eligible) {
+      std::vector<Dv> lane_modup[2];
+      std::vector<DvView<word>> lane_modup_view[2];
+      for (int lane = 0; lane < 2; ++lane) {
+        lane_modup[lane].reserve(beta);
+        lane_modup_view[lane].reserve(beta);
+        for (int i = 0; i < beta; ++i) {
+          lane_modup[lane].emplace_back((num_q + num_p) * degree);
+          lane_modup_view[lane].push_back(
+              lane_modup[lane][i].View(num_p * degree));
+        }
+      }
+      Ct lane1_accum(np);
+      lane1_accum.SetScale(final_accum.GetScale());
+      lane1_accum.SetNumSlots(final_accum.GetNumSlots());
+
+      const int offset = prime_offset / num_p;
+      const int total = np.GetNumTotal() * degree;
+      const dim3 block(256);
+      const dim3 grid4((total + 4 * block.x - 1) / (4 * block.x));
+      const dim3 grid8((total + 8 * block.x - 1) / (8 * block.x));
+      const word *primes_ptr = context->param_.GetPrimesPtr(np);
+      const auto *inv_primes_ptr = context->param_.GetInvPrimesPtr(np);
+      const auto *mu_primes_ptr = context->param_.GetMuPrimesPtr(np);
+
+      auto run_lane = [&](int lane) {
+        const cudaStream_t lane_stream = ActiveStream();
+        Ct &dst_acc = (lane == 0) ? final_accum : lane1_accum;
+        bool lane_first = (lane == 0) ? (!gs_idx_0_exists) : true;
+        for (size_t idx = static_cast<size_t>(lane);
+             idx < nonzero_gs_indices.size(); idx += 2) {
+          const int gs_idx = nonzero_gs_indices[idx];
+          const Ct &ct = accum.at(gs_idx);
+          const DvConstView<word> moddown_view(
+              batched_moddown_destinations[idx], num_q * degree, 0);
+          const auto &key = evk_map.GetRotationKey(gs_idx);
+          ModUpOriginalSlices<word> original_slices;
+          if (use_original_slices) {
+            original_slices = mod_switcher.ModUpForHoist(
+                lane_modup_view[lane], moddown_view, lane_stream);
+          } else {
+            mod_switcher.ModUp(lane_modup_view[lane], moddown_view);
+          }
+          if (key.IsSeeded() && !key.HasResidentAx()) {
+            kernel::GiantTailPack pack{};
+            pack.count = beta - offset;
+            pack.num_total = np.GetNumTotal();
+            pack.prime_offset = prime_offset;
+            pack.polynomial_offset = offset;
+            pack.digit_offset = offset;
+            pack.key_extra =
+                (key.GetNP().GetNumQ() - prime_offset - num_q) * degree;
+            pack.bx_packed_meta = key.BxPackedMetaPtr();
+            pack.ct_bx = ct.BxConstView().data();
+            pack.galois = context->param_.GetGaloisFactor(degree / 2 - gs_idx);
+            for (int w = 0; w < 8; ++w) pack.seed.words[w] = key.Seed()[w];
+            if (use_original_slices) pack.original_slices = original_slices;
+            for (int digit = 0; digit < pack.count; ++digit) {
+              pack.modup[digit] = lane_modup[lane][digit + offset].data();
+              pack.key_b[digit] =
+                  key.IsBxPacked()
+                      ? key.bx_packed_[digit + offset].data()
+                      : (key.bx_[digit + offset].data() +
+                         size_t(prime_offset) * degree);
+            }
+            auto launch_gs = [&](auto acc_tag, auto orig_tag) {
+              constexpr bool kAcc = decltype(acc_tag)::value;
+              constexpr bool kOrig = decltype(orig_tag)::value;
+              if (pack.bx_packed_meta != nullptr) {
+                kernel::GiantSeededPermuteAddKernel<kAcc, kOrig, true>
+                    <<<grid8, block, 0, lane_stream>>>(
+                        dst_acc.bx_.data(), dst_acc.ax_.data(), primes_ptr,
+                        inv_primes_ptr, mu_primes_ptr, num_q, pack.count, pack);
+              } else {
+                kernel::GiantSeededPermuteAddKernel<kAcc, kOrig, false>
+                    <<<grid8, block, 0, lane_stream>>>(
+                        dst_acc.bx_.data(), dst_acc.ax_.data(), primes_ptr,
+                        inv_primes_ptr, mu_primes_ptr, num_q, pack.count, pack);
+              }
+            };
+            if (use_original_slices) {
+              if (lane_first) launch_gs(std::false_type{}, std::true_type{});
+              else launch_gs(std::true_type{}, std::true_type{});
+            } else if (lane_first) {
+              launch_gs(std::false_type{}, std::false_type{});
+            } else {
+              launch_gs(std::true_type{}, std::false_type{});
+            }
+          } else {
+            kernel::GiantStoredTailPack pack{};
+            pack.count = beta - offset;
+            pack.num_q = num_q;
+            pack.num_total = np.GetNumTotal();
+            pack.prime_offset = prime_offset;
+            pack.key_extra =
+                key.BxConstView(0, prime_offset).QSize() - num_q * degree;
+            pack.ct_bx = ct.BxConstView().data();
+            pack.galois = context->param_.GetGaloisFactor(degree / 2 - gs_idx);
+            if (use_original_slices) {
+              pack.original_slices = original_slices;
+              pack.digit_offset = offset;
+              pack.use_original_slices = true;
+            }
+            for (int digit = 0; digit < pack.count; ++digit) {
+              pack.modup[digit] = lane_modup[lane][digit + offset].data();
+              pack.key_b[digit] = key.bx_[digit + offset].data() +
+                                  size_t(prime_offset) * degree;
+              pack.key_a[digit] = key.ResidentAx()[digit + offset].data() +
+                                  size_t(prime_offset) * degree;
+            }
+            if (degree % 1024 == 0) {
+              if (use_original_slices) {
+                if (lane_first)
+                  kernel::GiantHotPermuteAddKernel<false, true>
+                      <<<grid8, block, 0, lane_stream>>>(
+                          dst_acc.bx_.data(), dst_acc.ax_.data(), primes_ptr,
+                          inv_primes_ptr, num_q, pack.count, pack);
+                else
+                  kernel::GiantHotPermuteAddKernel<true, true>
+                      <<<grid8, block, 0, lane_stream>>>(
+                          dst_acc.bx_.data(), dst_acc.ax_.data(), primes_ptr,
+                          inv_primes_ptr, num_q, pack.count, pack);
+              } else if (lane_first) {
+                kernel::GiantHotPermuteAddKernel<false, false>
+                    <<<grid8, block, 0, lane_stream>>>(
+                        dst_acc.bx_.data(), dst_acc.ax_.data(), primes_ptr,
+                        inv_primes_ptr, num_q, pack.count, pack);
+              } else {
+                kernel::GiantHotPermuteAddKernel<true, false>
+                    <<<grid8, block, 0, lane_stream>>>(
+                        dst_acc.bx_.data(), dst_acc.ax_.data(), primes_ptr,
+                        inv_primes_ptr, num_q, pack.count, pack);
+              }
+            } else if (lane_first) {
+              kernel::GiantStoredPermuteAdd4<false>
+                  <<<grid4, block, 0, lane_stream>>>(
+                      dst_acc.bx_.data(), dst_acc.ax_.data(), primes_ptr,
+                      inv_primes_ptr, pack);
+            } else {
+              kernel::GiantStoredPermuteAdd4<true>
+                  <<<grid4, block, 0, lane_stream>>>(
+                      dst_acc.bx_.data(), dst_acc.ax_.data(), primes_ptr,
+                      inv_primes_ptr, pack);
+            }
+          }
+          AssertTrue(cudaPeekAtLastError() == cudaSuccess,
+                     "Giant parallel fused tail launch failed");
+          lane_first = false;
+        }
+      };
+
+      gpu::parallel([&]() { run_lane(0); }, [&]() { run_lane(1); });
+      context->Add(final_accum, final_accum, lane1_accum);
+      EvaluateFinalModDown(context, res, final_accum, input_num_slots,
+                           input_scale);
+      return;
+    }
+  }
+
   // Keep giant-step ModUp per-ciphertext so tmp_modup (~72 MB at high levels)
   // stays hot in L2 cache directly into GiantStoredPermuteAdd4/GiantSeeded
   // without bloating peak VRAM or evicting earlier giant steps.
@@ -1987,36 +2423,32 @@ template <typename word>
 void HoistHandler<word>::Evaluate(ConstContextPtr<word> context, Ct &res,
                                   const Ct &input, const EvkMap<word> &evk_map,
                                   bool min_ks) const {
-  if constexpr (std::is_same_v<word, uint32_t>) {
-    const char *setting = std::getenv("CHEDDAR_BSGS_FUSED");
-    // Stored-key FusedBSGS re-reads modup per baby and spills accumulators on
-    // A100 (+3.1 ms vs inline BS+GS); keep opt-in for Seeded/4090 A/B.
-    const bool enabled = setting ? std::atoi(setting) != 0 : false;
-    const int prime_offset = context->param_.GetMaxNumTer() - input.GetNP().num_ter_;
-    const int live_digits = DivCeil(input.GetNP().GetNumQ() + prime_offset,
-                                    context->param_.alpha_) -
-                            prime_offset / context->param_.alpha_;
-    bool eligible = enabled && !min_ks && kOptimizeAutomorphism &&
-        kFuseBSKeyMult && kFuseGSPAccum && context->param_.degree_ % 1024 == 0 &&
-        live_digits >= 1 && live_digits <= 5 && bs_indices_.size() > 1 &&
-        bs_indices_.size() <= 16 && bs_indices_.count(0) &&
-        (gs_indices_.size() == 2 || gs_indices_.size() == 4) &&
-        gs_indices_.front() == 0;
-    if (eligible) {
-      for (int rotation : bs_indices_) {
-        if (rotation != 0 &&
-            (rotation < 0 || rotation >= context->param_.degree_ / 2 ||
-             evk_map.GetRotationKey(rotation).ax_.empty())) {
-          eligible = false;
-          break;
+  if (!min_ks && !input.HasRx() && input.GetNP().num_aux_ == 0 &&
+      compact_plaintexts_.empty() &&
+      CanFuseBSGS(context->param_, input.GetNP())) {
+    bool all_stored = true;
+    bool all_seeded_dense = std::is_same_v<word, uint32_t> &&
+                            (context->param_.degree_ % 1024 == 0);
+    bool valid_rotations = true;
+    for (int rotation : bs_indices_) {
+      if (rotation == 0) continue;
+      if (rotation < 0 || rotation >= context->param_.degree_ / 2) {
+        valid_rotations = false;
+        break;
+      }
+      const auto &key = evk_map.GetRotationKey(rotation);
+      context->MaybePromoteHotEvk(key, /*priority=*/true);
+      if (key.HasResidentAx()) {
+        all_seeded_dense = false;
+      } else {
+        all_stored = false;
+        if (!key.IsSeeded() || key.Seed() == nullptr || key.IsBxPacked()) {
+          all_seeded_dense = false;
         }
       }
     }
-    if (eligible) {
-      std::map<int, Ct> fused_accum;
-      FusedBSGSPAccum(context, fused_accum, input, evk_map);
-      FinishGiantStep(context, res, fused_accum, evk_map, input.GetNumSlots(),
-                      input.GetScale(), hoist_pt_map_.count(0) != 0);
+    if (valid_rotations && (all_stored || all_seeded_dense)) {
+      EvaluateFusedBSGS(context, res, input, evk_map);
       return;
     }
   }
@@ -2281,14 +2713,20 @@ void HoistHandler<word>::EvaluateBatch(ConstContextPtr<word> context,
             int j = 0;
             for (int bs_idx : bs_indices_) {
               const int entry = k * num_bs + j;
-              const auto compact = compact_plaintexts_.find({gs_idx, bs_idx});
-              if (compact != compact_plaintexts_.end()) {
-                ptrs.mx[entry] = compact->second.values.data();
-                ptrs.mx_shifts[entry] = static_cast<uint8_t>(compact->second.shift);
-              } else {
+              if (plaintext_log_stride_ > 0) {
                 auto it = pt_map.find(bs_idx);
                 ptrs.mx[entry] = (it == pt_map.end()) ? nullptr : it->second.mx_.data();
-                ptrs.mx_shifts[entry] = 0;
+                ptrs.mx_shifts[entry] = static_cast<uint8_t>(plaintext_log_stride_);
+              } else {
+                const auto compact = compact_plaintexts_.find({gs_idx, bs_idx});
+                if (compact != compact_plaintexts_.end()) {
+                  ptrs.mx[entry] = compact->second.values.data();
+                  ptrs.mx_shifts[entry] = static_cast<uint8_t>(compact->second.shift);
+                } else {
+                  auto it = pt_map.find(bs_idx);
+                  ptrs.mx[entry] = (it == pt_map.end()) ? nullptr : it->second.mx_.data();
+                  ptrs.mx_shifts[entry] = 0;
+                }
               }
               ++j;
             }
@@ -2647,7 +3085,7 @@ void HoistHandler<word>::EvaluateGiantStep(ConstContextPtr<word> context,
         context->elem_handler_.PseudoModUpZeroExtend(
             pt0_views, q_p_prime_np, {ct_bx_view, ct_ax_view}, p_prod_view);
         bx_pseudo = &pt_mult.at(0).bx_;
-        context->Mult(final_accum, pt_mult.at(0), pt);
+        MultPlaintext(context, final_accum, pt_mult.at(0), pt);
 
         inplace = true;
         continue;
@@ -2666,7 +3104,7 @@ void HoistHandler<word>::EvaluateGiantStep(ConstContextPtr<word> context,
           DvView<word>((*bx_pseudo).data(), num_q_primes * degree, 0)};
       context->elem_handler_.Add(pt_mult_bx_view_vec, q_prime_np,
                                  {pt_mult_bx_view}, bx_pseudo_view);
-      context->Mult(pt_mult.at(gs_idx), pt_mult.at(gs_idx), pt);
+      MultPlaintext(context, pt_mult.at(gs_idx), pt_mult.at(gs_idx), pt);
 
       ct_bx_ax_view.push_back(
           {pt_mult.at(gs_idx).BxConstView(), pt_mult.at(gs_idx).AxConstView()});
@@ -2897,8 +3335,8 @@ void HoistHandler<word>::AddRequiredRotations(EvkRequest &req,
                                               bool min_ks) const {
   if (min_ks) {
     auto [bs_stride, gs_stride] = CheckStrideMinKS();
-    req.AddRequest(bs_stride, pt_level_);
-    req.AddRequest(gs_stride, pt_level_);
+    if (bs_stride != 0) req.AddRequest(bs_stride, pt_level_);
+    if (gs_stride != 0) req.AddRequest(gs_stride, pt_level_);
     return;
   }
 

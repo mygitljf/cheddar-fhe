@@ -10,6 +10,7 @@ TEST_P(Testbed32, Bootstrap) {
             << std::endl;
   std::shared_ptr<BootContext<word>> boot_context =
       std::dynamic_pointer_cast<BootContext<word>>(context_);
+  const int input_level = boot_context->boot_param_.GetInputLevel();
   boot_context->PrepareEvalMod();
   boot_context->PrepareEvalSpecialFFT(num_slots);
   EvkRequest req;
@@ -23,7 +24,8 @@ TEST_P(Testbed32, Bootstrap) {
   Ciphertext<word> ct_res;
   std::vector<Complex> res;
 
-  __ProfileStart("Boot-Basic", warm_up, EncodeAndEncrypt(ct1, msg1, 0));
+  __ProfileStart("Boot-Basic", warm_up,
+                 EncodeAndEncrypt(ct1, msg1, input_level));
   boot_context->Boot(ct_res, ct1, interface_->GetEvkMap());
   __ProfileEnd("Boot-Basic");
 
@@ -31,7 +33,8 @@ TEST_P(Testbed32, Bootstrap) {
   DecryptAndDecode(res, ct_res);
   CompareMessages(msg1, res);
 
-  __ProfileStart("Boot-MinKS", warm_up, EncodeAndEncrypt(ct1, msg1, 0));
+  __ProfileStart("Boot-MinKS", warm_up,
+                 EncodeAndEncrypt(ct1, msg1, input_level));
   boot_context->Boot(ct_res, ct1, interface_->GetEvkMap(), true);
   __ProfileEnd("Boot-MinKS");
 
@@ -43,7 +46,8 @@ TEST_P(Testbed32, Bootstrap) {
 INSTANTIATE_TEST_SUITE_P(
     Cheddar, Testbed32,
     testing::Values("bootparam_30.json", "bootparam_35.json",
-                    "bootparam_40.json"),
+                    "bootparam_40.json",
+                    "bootparam_short_d4_sec128_stc_first.json"),
     [](const testing::TestParamInfo<Testbed32::ParamType> &info) {
       std::string param_name = info.param;
       std::replace(param_name.begin(), param_name.end(), '.', '_');
@@ -56,6 +60,7 @@ TEST_P(Testbed64, Bootstrap) {
             << std::endl;
   std::shared_ptr<BootContext<word>> boot_context =
       std::dynamic_pointer_cast<BootContext<word>>(context_);
+  const int input_level = boot_context->boot_param_.GetInputLevel();
   boot_context->PrepareEvalMod();
   boot_context->PrepareEvalSpecialFFT(num_slots);
   EvkRequest req;
@@ -69,7 +74,8 @@ TEST_P(Testbed64, Bootstrap) {
   Ciphertext<word> ct_res;
   std::vector<Complex> res;
 
-  __ProfileStart("Boot-Basic", warm_up, EncodeAndEncrypt(ct1, msg1, 0));
+  __ProfileStart("Boot-Basic", warm_up,
+                 EncodeAndEncrypt(ct1, msg1, input_level));
   boot_context->Boot(ct_res, ct1, interface_->GetEvkMap());
   __ProfileEnd("Boot-Basic");
 
@@ -77,7 +83,8 @@ TEST_P(Testbed64, Bootstrap) {
   DecryptAndDecode(res, ct_res);
   CompareMessages(msg1, res);
 
-  __ProfileStart("Boot-MinKS", warm_up, EncodeAndEncrypt(ct1, msg1, 0));
+  __ProfileStart("Boot-MinKS", warm_up,
+                 EncodeAndEncrypt(ct1, msg1, input_level));
   boot_context->Boot(ct_res, ct1, interface_->GetEvkMap(), true);
   __ProfileEnd("Boot-MinKS");
 

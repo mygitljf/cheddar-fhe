@@ -47,7 +47,9 @@ double GetBootEvalModStartScale(const ParameterType &param,
   std::vector<double> products;
   for (int i = 0; i < boot_param.GetNumEvalModLevels(); ++i)
     products.push_back(param.GetRescalePrimeProd(boot_param.GetEvalModStartLevel() - i));
-  double target_end_scale = param.GetScale(boot_param.GetStCStartLevel());
+  double target_end_scale = param.GetScale(
+      boot_param.stc_first_ ? boot_param.GetEndLevel()
+                            : boot_param.GetStCStartLevel());
   // The frozen 3/4 schedule otherwise ends EvalMod near 2^49. Keep the
   // polynomial and its eight levels, but target at least 2^58 internally.
   // BootContext uses this same selector to compensate both FFT constants.

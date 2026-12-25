@@ -1837,6 +1837,15 @@ void NTTHandler<word>::INTTAndMultConst(DvView<word> &dst, const NPInfo &np,
                                         const DvConstView<word> &src,
                                         const DvConstView<word> &src_const,
                                         bool normalize /*= false*/) const {
+  INTTAndMultConst(dst, np, src, src_const, normalize, 0, np.GetNumTotal());
+}
+
+template <typename word>
+void NTTHandler<word>::INTTAndMultConst(DvView<word> &dst, const NPInfo &np,
+                                        const DvConstView<word> &src,
+                                        const DvConstView<word> &src_const,
+                                        bool normalize, int prime_start,
+                                        int prime_end) const {
   using signed_word = make_signed_t<word>;
   int log_degree = param_.log_degree_;
   int num_q_primes = np.GetNumQ();
@@ -1844,17 +1853,28 @@ void NTTHandler<word>::INTTAndMultConst(DvView<word> &dst, const NPInfo &np,
   int num_total_primes = np.GetNumTotal();
   AssertTrue(dst.TotalSize() == num_total_primes * param_.degree_,
              "INTTForModUp: Invalid dst size");
+  AssertTrue(prime_start >= 0 && prime_start <= prime_end &&
+                 prime_end <= num_total_primes,
+             "INTTAndMultConst: Invalid prime range");
+  if (prime_start == prime_end) return;
+  const bool full_range = (prime_start == 0 && prime_end == num_total_primes);
+  AssertTrue(full_range || np.num_aux_ == 0,
+             "INTTAndMultConst: partial prime range requires num_aux == 0");
 
-  const word *primes = param_.GetPrimesPtr(np);
-  const signed_word *inv_primes = param_.GetInvPrimesPtr(np);
-  int ter_left = param_.GetMaxNumTer() - np.num_ter_;
+  const int slice_primes = prime_end - prime_start;
+  const word *primes = param_.GetPrimesPtr(np) + prime_start;
+  const signed_word *inv_primes = param_.GetInvPrimesPtr(np) + prime_start;
+  int ter_left = param_.GetMaxNumTer() - np.num_ter_ + prime_start;
   int main_left = param_.GetMaxNumMain() - np.num_main_;
+  int eff_num_q = full_range ? num_q_primes : slice_primes;
   // unsafe conversion
-  auto dst_ptr = reinterpret_cast<signed_word *>(dst.data());
-  auto src_ptr = reinterpret_cast<const signed_word *>(src.data());
+  auto dst_ptr = reinterpret_cast<signed_word *>(dst.data()) +
+                 static_cast<size_t>(prime_start) * param_.degree_;
+  auto src_ptr = reinterpret_cast<const signed_word *>(src.data()) +
+                 static_cast<size_t>(prime_start) * param_.degree_;
   InputPtrList<signed_word, 1> src_ptr_list;
   src_ptr_list.ptrs_[0] = src_ptr;
-  src_ptr_list.extra_ = src.QSize() - q_size;
+  src_ptr_list.extra_ = full_range ? (src.QSize() - q_size) : 0;
 
   const word *tw_ptr = inv_twiddle_factors_.data() + ter_left * param_.degree_;
   const word *tw_msb_ptr =
@@ -1876,7 +1896,7 @@ void NTTHandler<word>::INTTAndMultConst(DvView<word> &dst, const NPInfo &np,
   }
   int stage_merging = GetStageMerging(NTTType::INTT, Phase::Phase1);
   dim3 grid_dim(param_.degree_ / (1 << stage_merging) / block_dim,
-                num_total_primes);
+                slice_primes);
   int shared_mem_size = block_dim * (1 << stage_merging) * sizeof(word);
 
   constexpr_for<min_log_degree_, max_log_degree_ + 1>([&](auto j) {
@@ -1886,35 +1906,36 @@ void NTTHandler<word>::INTTAndMultConst(DvView<word> &dst, const NPInfo &np,
         kernel::INTTPhase1Shoup<j, false>
             <<<grid_dim, block_dim, shared_mem_size, stream>>>(
                 reinterpret_cast<uint32_t *>(dst_ptr), primes, inv_primes,
-                tw_ptr, tw_msb_ptr, tw_shoup_ptr, main_left, num_q_primes,
+                tw_ptr, tw_msb_ptr, tw_shoup_ptr, main_left, eff_num_q,
                 src_ptr_list);
         return;
       } else if (shoup_mode == 1) {
         kernel::INTTPhase1Shoup<j, true>
             <<<grid_dim, block_dim, shared_mem_size, stream>>>(
                 reinterpret_cast<uint32_t *>(dst_ptr), primes, inv_primes,
-                tw_ptr, tw_msb_ptr, tw_shoup_ptr, main_left, num_q_primes,
+                tw_ptr, tw_msb_ptr, tw_shoup_ptr, main_left, eff_num_q,
                 src_ptr_list);
         return;
       }
     }
     kernel::INTTPhase1<word, j><<<grid_dim, block_dim, shared_mem_size, stream>>>(
         dst_ptr, primes, inv_primes, tw_ptr, tw_msb_ptr, main_left,
-        num_q_primes, src_ptr_list);
+        eff_num_q, src_ptr_list);
   });
 
   src_ptr_list.ptrs_[0] = dst_ptr;
   src_ptr_list.extra_ = 0;
 
   // Preparing src_const
-  InputPtrList<word, 1> src_const_ptr_list(src_const);
-  src_const_ptr_list.extra_ = src_const.QSize() - num_q_primes;
+  InputPtrList<word, 1> src_const_ptr_list;
+  src_const_ptr_list.ptrs_[0] = src_const.data() + prime_start;
+  src_const_ptr_list.extra_ = full_range ? (src_const.QSize() - num_q_primes) : 0;
 
   // Phase 2
   block_dim = GetBlockDim(NTTType::INTT, Phase::Phase2);
   stage_merging = GetStageMerging(NTTType::INTT, Phase::Phase2);
   grid_dim =
-      dim3(param_.degree_ / (1 << stage_merging) / block_dim, num_total_primes);
+      dim3(param_.degree_ / (1 << stage_merging) / block_dim, slice_primes);
   shared_mem_size = block_dim * (1 << stage_merging) * sizeof(word);
 
   constexpr_for<min_log_degree_, max_log_degree_ + 1>([&](auto j) {
@@ -1924,21 +1945,21 @@ void NTTHandler<word>::INTTAndMultConst(DvView<word> &dst, const NPInfo &np,
         using P2Cfg = NTTLaunchConfig<16, NTTType::INTT, Phase::Phase2>;
         if constexpr (P2Cfg::LogWarpBatching() == 4 &&
                       P2Cfg::StageMerging() == 4) {
-          if (UseWideInttPhase2(num_total_primes)) {
+          if (UseWideInttPhase2(slice_primes)) {
             const int w_bd = block_dim << 1;
             const dim3 w_gd(param_.degree_ / (1 << stage_merging) / w_bd,
-                            num_total_primes);
+                            slice_primes);
             const int w_sm = w_bd * (1 << stage_merging) * sizeof(word);
             if (normalize) {
               kernel::INTTPhase2Shoup<j, kernel::MultConstNormalize<uint32_t>, 5>
                   <<<w_gd, w_bd, w_sm, stream>>>(
                       dst_ptr, primes, inv_primes, tw_shoup_ptr, main_left,
-                      num_q_primes, src_ptr_list, src_const_ptr_list);
+                      eff_num_q, src_ptr_list, src_const_ptr_list);
             } else {
               kernel::INTTPhase2Shoup<j, kernel::MultConst<uint32_t>, 5>
                   <<<w_gd, w_bd, w_sm, stream>>>(
                       dst_ptr, primes, inv_primes, tw_shoup_ptr, main_left,
-                      num_q_primes, src_ptr_list, src_const_ptr_list);
+                      eff_num_q, src_ptr_list, src_const_ptr_list);
             }
             return;
           }
@@ -1947,12 +1968,12 @@ void NTTHandler<word>::INTTAndMultConst(DvView<word> &dst, const NPInfo &np,
           kernel::INTTPhase2Shoup<j, kernel::MultConstNormalize<uint32_t>>
               <<<grid_dim, block_dim, shared_mem_size, stream>>>(
                   dst_ptr, primes, inv_primes, tw_shoup_ptr, main_left,
-                  num_q_primes, src_ptr_list, src_const_ptr_list);
+                  eff_num_q, src_ptr_list, src_const_ptr_list);
         } else {
           kernel::INTTPhase2Shoup<j, kernel::MultConst<uint32_t>>
               <<<grid_dim, block_dim, shared_mem_size, stream>>>(
                   dst_ptr, primes, inv_primes, tw_shoup_ptr, main_left,
-                  num_q_primes, src_ptr_list, src_const_ptr_list);
+                  eff_num_q, src_ptr_list, src_const_ptr_list);
         }
         return;
       }
@@ -1960,12 +1981,12 @@ void NTTHandler<word>::INTTAndMultConst(DvView<word> &dst, const NPInfo &np,
     if (normalize) {
       kernel::INTTPhase2<word, j, kernel::MultConstNormalize<word>>
           <<<grid_dim, block_dim, shared_mem_size, stream>>>(
-              dst_ptr, primes, inv_primes, tw_ptr, main_left, num_q_primes,
+              dst_ptr, primes, inv_primes, tw_ptr, main_left, eff_num_q,
               src_ptr_list, src_const_ptr_list);
     } else {
       kernel::INTTPhase2<word, j, kernel::MultConst<word>>
           <<<grid_dim, block_dim, shared_mem_size, stream>>>(
-              dst_ptr, primes, inv_primes, tw_ptr, main_left, num_q_primes,
+              dst_ptr, primes, inv_primes, tw_ptr, main_left, eff_num_q,
               src_ptr_list, src_const_ptr_list);
     }
   });
@@ -2189,13 +2210,14 @@ template <typename word>
 void NTTHandler<word>::NTTForModUpDigits(const ModUpDigitBatch<word> &batch,
                                          const NPInfo &np,
                                          cudaStream_t stream) const {
-  NTTForModUpDigits(batch, np, stream, false, nullptr);
+  NTTForModUpDigits(batch, np, stream, false, nullptr, false);
 }
 
 template <typename word>
 void NTTHandler<word>::NTTForModUpDigits(const ModUpDigitBatch<word> &batch,
                                          const NPInfo &np, cudaStream_t stream,
-                                         bool fuse_conversion, const word *original) const {
+                                         bool fuse_conversion, const word *original,
+                                         bool skip_clamp) const {
   if (batch.count <= 0) return;
   stream = ResolveStream(stream);
   AssertTrue(batch.count <= ModUpDigitBatch<word>::kMaxDigits,
@@ -2286,15 +2308,29 @@ void NTTHandler<word>::NTTForModUpDigits(const ModUpDigitBatch<word> &batch,
                   ? (limbs * shared_mem_size)
                   : (limbs * (shared_mem_size + max_src_len * static_cast<int>(sizeof(word))));
           if (shoup_mode > 0) {
-            kernel::FusedModSwitchNTTPhase1ModUpDigits<j, limbs, true>
-                <<<tiled_grid, block_dim, bytes, stream>>>(
-                    primes, inv_primes, tw_ptr, tw_shoup_ptr, main_left,
-                    num_q_primes, ordered_batch);
+            if (skip_clamp) {
+              kernel::FusedModSwitchNTTPhase1ModUpDigits<j, limbs, true, true>
+                  <<<tiled_grid, block_dim, bytes, stream>>>(
+                      primes, inv_primes, tw_ptr, tw_shoup_ptr, main_left,
+                      num_q_primes, ordered_batch);
+            } else {
+              kernel::FusedModSwitchNTTPhase1ModUpDigits<j, limbs, true, false>
+                  <<<tiled_grid, block_dim, bytes, stream>>>(
+                      primes, inv_primes, tw_ptr, tw_shoup_ptr, main_left,
+                      num_q_primes, ordered_batch);
+            }
           } else {
-            kernel::FusedModSwitchNTTPhase1ModUpDigits<j, limbs, false>
-                <<<tiled_grid, block_dim, bytes, stream>>>(
-                    primes, inv_primes, tw_ptr, tw_shoup_ptr, main_left,
-                    num_q_primes, ordered_batch);
+            if (skip_clamp) {
+              kernel::FusedModSwitchNTTPhase1ModUpDigits<j, limbs, false, true>
+                  <<<tiled_grid, block_dim, bytes, stream>>>(
+                      primes, inv_primes, tw_ptr, tw_shoup_ptr, main_left,
+                      num_q_primes, ordered_batch);
+            } else {
+              kernel::FusedModSwitchNTTPhase1ModUpDigits<j, limbs, false, false>
+                  <<<tiled_grid, block_dim, bytes, stream>>>(
+                      primes, inv_primes, tw_ptr, tw_shoup_ptr, main_left,
+                      num_q_primes, ordered_batch);
+            }
           }
         };
         if (modup_tile == 4 && max_dst_len >= 4) {
@@ -2836,7 +2872,20 @@ void NTTHandler<word>::NTTForModDownBatch(
     const DvView<word>* dst_views, word* const* dst_ptrs, int batch_size,
     const NPInfo& np_src1, const NPInfo& np_src2, word* const* src1_ptrs,
     const word* const* src2_ptrs, const DvConstView<word>& inv_p_prod,
-    const DvConstView<word>& src2_padding, cudaStream_t stream, const make_signed_t<word>* bconv, int src_len) const {
+    const DvConstView<word>& src2_padding, cudaStream_t stream,
+    const make_signed_t<word>* bconv, int src_len) const {
+  NTTForModDownBatchWithTier(dst_views, dst_ptrs, batch_size, np_src1, np_src2,
+                             src1_ptrs, src2_ptrs, inv_p_prod, src2_padding,
+                             stream, bconv, src_len, 0);
+}
+
+template <typename word>
+void NTTHandler<word>::NTTForModDownBatchWithTier(
+    const DvView<word>* dst_views, word* const* dst_ptrs, int batch_size,
+    const NPInfo& np_src1, const NPInfo& np_src2, word* const* src1_ptrs,
+    const word* const* src2_ptrs, const DvConstView<word>& inv_p_prod,
+    const DvConstView<word>& src2_padding, cudaStream_t stream,
+    const make_signed_t<word>* bconv, int src_len, int skip_tier) const {
   AssertTrue(dst_views != nullptr && dst_ptrs != nullptr &&
                  src1_ptrs != nullptr && src2_ptrs != nullptr &&
                  batch_size > 0,
@@ -2882,7 +2931,8 @@ void NTTHandler<word>::NTTForModDownBatch(
     if constexpr (std::is_same_v<word, uint32_t>) {
       if (bconv) {
         LaunchFusedModDown(batch, primes, inv_primes, tw_ptr, tw_shoup_ptr,
-                           bconv, src_len, num_total_primes, count, stream);
+                           bconv, src_len, num_total_primes, count, stream,
+                           skip_tier);
       }
     }
     if (!bconv) {
@@ -3258,17 +3308,29 @@ void NTTHandler<word>::PopulateTwiddleFactors() {
             fn, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
       };
       set_max_smem(reinterpret_cast<const void *>(
-          &kernel::FusedModSwitchNTTPhase1ModUpDigits<16, 2, false>));
+          &kernel::FusedModSwitchNTTPhase1ModUpDigits<16, 2, false, false>));
       set_max_smem(reinterpret_cast<const void *>(
-          &kernel::FusedModSwitchNTTPhase1ModUpDigits<16, 3, false>));
+          &kernel::FusedModSwitchNTTPhase1ModUpDigits<16, 3, false, false>));
       set_max_smem(reinterpret_cast<const void *>(
-          &kernel::FusedModSwitchNTTPhase1ModUpDigits<16, 4, false>));
+          &kernel::FusedModSwitchNTTPhase1ModUpDigits<16, 4, false, false>));
       set_max_smem(reinterpret_cast<const void *>(
-          &kernel::FusedModSwitchNTTPhase1ModUpDigits<16, 2, true>));
+          &kernel::FusedModSwitchNTTPhase1ModUpDigits<16, 2, true, false>));
       set_max_smem(reinterpret_cast<const void *>(
-          &kernel::FusedModSwitchNTTPhase1ModUpDigits<16, 3, true>));
+          &kernel::FusedModSwitchNTTPhase1ModUpDigits<16, 3, true, false>));
       set_max_smem(reinterpret_cast<const void *>(
-          &kernel::FusedModSwitchNTTPhase1ModUpDigits<16, 4, true>));
+          &kernel::FusedModSwitchNTTPhase1ModUpDigits<16, 4, true, false>));
+      set_max_smem(reinterpret_cast<const void *>(
+          &kernel::FusedModSwitchNTTPhase1ModUpDigits<16, 2, false, true>));
+      set_max_smem(reinterpret_cast<const void *>(
+          &kernel::FusedModSwitchNTTPhase1ModUpDigits<16, 3, false, true>));
+      set_max_smem(reinterpret_cast<const void *>(
+          &kernel::FusedModSwitchNTTPhase1ModUpDigits<16, 4, false, true>));
+      set_max_smem(reinterpret_cast<const void *>(
+          &kernel::FusedModSwitchNTTPhase1ModUpDigits<16, 2, true, true>));
+      set_max_smem(reinterpret_cast<const void *>(
+          &kernel::FusedModSwitchNTTPhase1ModUpDigits<16, 3, true, true>));
+      set_max_smem(reinterpret_cast<const void *>(
+          &kernel::FusedModSwitchNTTPhase1ModUpDigits<16, 4, true, true>));
       (void)cudaGetLastError();
     }
   }

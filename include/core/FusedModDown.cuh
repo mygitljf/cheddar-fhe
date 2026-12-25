@@ -245,7 +245,7 @@ __device__ __forceinline__ void ModDownClampAccHi32(int64_t &acc, uint32_t q,
 // __ldg, eliminating SM_120 occupancy cliffs). Specializes kFixedSources for
 // short_d4 hot counts (2, 12, 14, 17).
 template <int Tile, bool kNeedNorm, int kFixedSources = 0, bool kShoup = false,
-          int merge = 4, int batching = 4>
+          bool kBound2Q = false, int merge = 4, int batching = 4>
 __global__ __maxnreg__(Tile <= 2 ? 80 : (Tile == 3 ? 96 : 128)) void FusedModSwitchNTTPhase1Pair(
     const __grid_constant__ BatchPtrList<int32_t> batch, const uint32_t *primes,
     const int32_t *inverses, const uint32_t *twiddle,
@@ -324,11 +324,13 @@ __global__ __maxnreg__(Tile <= 2 ? 80 : (Tile == 3 ? 96 : 128)) void FusedModSwi
           acc[t][1] += basic::detail::__mult_wide<int32_t>(values4.y, w);
           acc[t][2] += basic::detail::__mult_wide<int32_t>(values4.z, w);
           acc[t][3] += basic::detail::__mult_wide<int32_t>(values4.w, w);
-          if (kNeedNorm && j >= 7 && (j & 3) == 3 && j + 1 < kFixedSources) {
-            const int32_t hq = static_cast<int32_t>(q[t] >> 1);
+          if constexpr (kNeedNorm) {
+            if (j >= 7 && (j & 3) == 3 && j + 1 < kFixedSources) {
+              const int32_t hq = static_cast<int32_t>(q[t] >> 1);
 #pragma unroll
-            for (int i = 0; i < 4; ++i) {
-              ModDownClampAccHi32(acc[t][i], q[t], hq);
+              for (int i = 0; i < 4; ++i) {
+                ModDownClampAccHi32(acc[t][i], q[t], hq);
+              }
             }
           }
         }
@@ -371,8 +373,13 @@ __global__ __maxnreg__(Tile <= 2 ? 80 : (Tile == 3 ? 96 : 128)) void FusedModSwi
       alignas(16) int32_t out4[4];
 #pragma unroll
       for (int i = 0; i < 4; ++i) {
-        out4[i] = static_cast<int32_t>(
-            basic::ReduceMontgomeryS64Wide(acc[t][i], q[t], inv_q[t]));
+        if constexpr (kBound2Q) {
+          out4[i] = static_cast<int32_t>(
+              basic::ReduceMontgomeryS64Bound2Q(acc[t][i], q[t], inv_q[t]));
+        } else {
+          out4[i] = static_cast<int32_t>(
+              basic::ReduceMontgomeryS64Wide(acc[t][i], q[t], inv_q[t]));
+        }
       }
       basic::VectorizedMove<int32_t, 4>(workspace + t * tile_words + 4 * v, out4);
     }
@@ -457,30 +464,34 @@ inline void ConfigureFusedModDownCarveout() {
   };
   auto reg_shoup = [&](auto shoup_tag) {
     constexpr bool kS = decltype(shoup_tag)::value;
+    auto reg_fixed = [&](auto fixed_tag) {
+      constexpr int kF = decltype(fixed_tag)::value;
+      set_max_smem(reinterpret_cast<const void *>(
+          &kernel::FusedModSwitchNTTPhase1Pair<3, true, kF, kS, false>));
+      set_max_smem(reinterpret_cast<const void *>(
+          &kernel::FusedModSwitchNTTPhase1Pair<4, true, kF, kS, false>));
+      set_max_smem(reinterpret_cast<const void *>(
+          &kernel::FusedModSwitchNTTPhase1Pair<3, false, kF, kS, false>));
+      set_max_smem(reinterpret_cast<const void *>(
+          &kernel::FusedModSwitchNTTPhase1Pair<4, false, kF, kS, false>));
+      set_max_smem(reinterpret_cast<const void *>(
+          &kernel::FusedModSwitchNTTPhase1Pair<3, false, kF, kS, true>));
+      set_max_smem(reinterpret_cast<const void *>(
+          &kernel::FusedModSwitchNTTPhase1Pair<4, false, kF, kS, true>));
+    };
+    reg_fixed(std::integral_constant<int, 12>{});
+    reg_fixed(std::integral_constant<int, 13>{});
+    reg_fixed(std::integral_constant<int, 14>{});
+    reg_fixed(std::integral_constant<int, 17>{});
+    reg_fixed(std::integral_constant<int, 0>{});
     set_max_smem(reinterpret_cast<const void *>(
-        &kernel::FusedModSwitchNTTPhase1Pair<3, true, 12, kS>));
+        &kernel::FusedModSwitchNTTPhase1Pair<3, false, 2, kS, false>));
     set_max_smem(reinterpret_cast<const void *>(
-        &kernel::FusedModSwitchNTTPhase1Pair<4, true, 12, kS>));
+        &kernel::FusedModSwitchNTTPhase1Pair<4, false, 2, kS, false>));
     set_max_smem(reinterpret_cast<const void *>(
-        &kernel::FusedModSwitchNTTPhase1Pair<3, true, 14, kS>));
+        &kernel::FusedModSwitchNTTPhase1Pair<3, false, 5, kS, false>));
     set_max_smem(reinterpret_cast<const void *>(
-        &kernel::FusedModSwitchNTTPhase1Pair<4, true, 14, kS>));
-    set_max_smem(reinterpret_cast<const void *>(
-        &kernel::FusedModSwitchNTTPhase1Pair<3, true, 17, kS>));
-    set_max_smem(reinterpret_cast<const void *>(
-        &kernel::FusedModSwitchNTTPhase1Pair<4, true, 17, kS>));
-    set_max_smem(reinterpret_cast<const void *>(
-        &kernel::FusedModSwitchNTTPhase1Pair<3, true, 0, kS>));
-    set_max_smem(reinterpret_cast<const void *>(
-        &kernel::FusedModSwitchNTTPhase1Pair<4, true, 0, kS>));
-    set_max_smem(reinterpret_cast<const void *>(
-        &kernel::FusedModSwitchNTTPhase1Pair<3, false, 2, kS>));
-    set_max_smem(reinterpret_cast<const void *>(
-        &kernel::FusedModSwitchNTTPhase1Pair<4, false, 2, kS>));
-    set_max_smem(reinterpret_cast<const void *>(
-        &kernel::FusedModSwitchNTTPhase1Pair<3, false, 5, kS>));
-    set_max_smem(reinterpret_cast<const void *>(
-        &kernel::FusedModSwitchNTTPhase1Pair<4, false, 5, kS>));
+        &kernel::FusedModSwitchNTTPhase1Pair<4, false, 5, kS, false>));
   };
   reg_shoup(std::false_type{});
   reg_shoup(std::true_type{});
@@ -492,7 +503,7 @@ inline void LaunchFusedModDown(const BatchPtrList<int32_t> &batch,
                                const uint32_t *twiddle,
                                const uint2 *twiddle_shoup, const int32_t *bconv,
                                int sources, int limbs, int count,
-                               cudaStream_t stream) {
+                               cudaStream_t stream, int skip_tier = 0) {
   const bool use_shoup = (twiddle_shoup != nullptr);
   if (sources == 1) {
     if (use_shoup) {
@@ -508,39 +519,54 @@ inline void LaunchFusedModDown(const BatchPtrList<int32_t> &batch,
   }
   const int tile_pref = FusedModDownTilePref();
   const bool is_sm120 = IsSm120OrNewer();
-  auto launch = [&](auto tile_tag, auto norm_tag, auto fixed_src_tag) {
+  auto launch = [&](auto tile_tag, auto norm_tag, auto fixed_src_tag,
+                    auto bound2q_tag) {
     constexpr int kTile = decltype(tile_tag)::value;
     constexpr bool kNorm = decltype(norm_tag)::value;
     constexpr int kFixed = decltype(fixed_src_tag)::value;
+    constexpr bool kB2Q = decltype(bound2q_tag)::value;
     const int smem_bytes =
         is_sm120
             ? (kTile * 8192)
             : (kTile * (8192 + sources * static_cast<int>(sizeof(int32_t))));
     if (use_shoup) {
-      kernel::FusedModSwitchNTTPhase1Pair<kTile, kNorm, kFixed, true>
+      kernel::FusedModSwitchNTTPhase1Pair<kTile, kNorm, kFixed, true, kB2Q>
           <<<dim3(32, (limbs + kTile - 1) / kTile, count), 128, smem_bytes,
              stream>>>(batch, primes, inverses, twiddle, twiddle_shoup, bconv,
                        sources, limbs);
     } else {
-      kernel::FusedModSwitchNTTPhase1Pair<kTile, kNorm, kFixed, false>
+      kernel::FusedModSwitchNTTPhase1Pair<kTile, kNorm, kFixed, false, kB2Q>
           <<<dim3(32, (limbs + kTile - 1) / kTile, count), 128, smem_bytes,
              stream>>>(batch, primes, inverses, twiddle, twiddle_shoup, bconv,
                        sources, limbs);
+    }
+  };
+  auto launch_with_tier = [&](auto tile_tag, auto fixed_tag) {
+    if (skip_tier >= 2) {
+      launch(tile_tag, std::false_type{}, fixed_tag, std::false_type{});
+    } else if (skip_tier == 1) {
+      launch(tile_tag, std::false_type{}, fixed_tag, std::true_type{});
+    } else {
+      launch(tile_tag, std::true_type{}, fixed_tag, std::false_type{});
     }
   };
   auto launch_fixed_norm = [&](auto fixed_tag) {
     if (tile_pref == 4 && limbs >= 4) {
-      launch(std::integral_constant<int, 4>{}, std::true_type{}, fixed_tag);
+      launch_with_tier(std::integral_constant<int, 4>{}, fixed_tag);
     } else if (tile_pref >= 3 && limbs >= 3) {
-      launch(std::integral_constant<int, 3>{}, std::true_type{}, fixed_tag);
+      launch_with_tier(std::integral_constant<int, 3>{}, fixed_tag);
     } else if (limbs >= 2) {
-      launch(std::integral_constant<int, 2>{}, std::true_type{}, fixed_tag);
+      launch_with_tier(std::integral_constant<int, 2>{}, fixed_tag);
     } else {
-      launch(std::integral_constant<int, 1>{}, std::true_type{}, fixed_tag);
+      launch_with_tier(std::integral_constant<int, 1>{}, fixed_tag);
     }
   };
   if (sources == 12) {
     launch_fixed_norm(std::integral_constant<int, 12>{});
+    return;
+  }
+  if (sources == 13) {
+    launch_fixed_norm(std::integral_constant<int, 13>{});
     return;
   }
   if (sources == 14) {
@@ -554,53 +580,53 @@ inline void LaunchFusedModDown(const BatchPtrList<int32_t> &batch,
   if (sources == 2) {
     if (limbs >= 4) {
       launch(std::integral_constant<int, 4>{}, std::false_type{},
-             std::integral_constant<int, 2>{});
+             std::integral_constant<int, 2>{}, std::false_type{});
     } else if (limbs >= 3) {
       launch(std::integral_constant<int, 3>{}, std::false_type{},
-             std::integral_constant<int, 2>{});
+             std::integral_constant<int, 2>{}, std::false_type{});
     } else if (limbs >= 2) {
       launch(std::integral_constant<int, 2>{}, std::false_type{},
-             std::integral_constant<int, 2>{});
+             std::integral_constant<int, 2>{}, std::false_type{});
     } else {
       launch(std::integral_constant<int, 1>{}, std::false_type{},
-             std::integral_constant<int, 2>{});
+             std::integral_constant<int, 2>{}, std::false_type{});
     }
     return;
   }
   if (sources == 5) {
     if (limbs >= 3) {
       launch(std::integral_constant<int, 3>{}, std::false_type{},
-             std::integral_constant<int, 5>{});
+             std::integral_constant<int, 5>{}, std::false_type{});
     } else if (limbs >= 2) {
       launch(std::integral_constant<int, 2>{}, std::false_type{},
-             std::integral_constant<int, 5>{});
+             std::integral_constant<int, 5>{}, std::false_type{});
     } else {
       launch(std::integral_constant<int, 1>{}, std::false_type{},
-             std::integral_constant<int, 5>{});
+             std::integral_constant<int, 5>{}, std::false_type{});
     }
     return;
   }
   if (sources > 4) {
     if (tile_pref == 4 && limbs >= 4 && sources >= 11) {
-      launch(std::integral_constant<int, 4>{}, std::true_type{},
-             std::integral_constant<int, 0>{});
+      launch_with_tier(std::integral_constant<int, 4>{},
+                       std::integral_constant<int, 0>{});
     } else if (tile_pref >= 3 && limbs >= 3 && sources >= 11) {
-      launch(std::integral_constant<int, 3>{}, std::true_type{},
-             std::integral_constant<int, 0>{});
+      launch_with_tier(std::integral_constant<int, 3>{},
+                       std::integral_constant<int, 0>{});
     } else if (limbs >= 2) {
-      launch(std::integral_constant<int, 2>{}, std::true_type{},
-             std::integral_constant<int, 0>{});
+      launch_with_tier(std::integral_constant<int, 2>{},
+                       std::integral_constant<int, 0>{});
     } else {
-      launch(std::integral_constant<int, 1>{}, std::true_type{},
-             std::integral_constant<int, 0>{});
+      launch_with_tier(std::integral_constant<int, 1>{},
+                       std::integral_constant<int, 0>{});
     }
   } else {
     if (limbs >= 2) {
       launch(std::integral_constant<int, 2>{}, std::false_type{},
-             std::integral_constant<int, 0>{});
+             std::integral_constant<int, 0>{}, std::false_type{});
     } else {
       launch(std::integral_constant<int, 1>{}, std::false_type{},
-             std::integral_constant<int, 0>{});
+             std::integral_constant<int, 0>{}, std::false_type{});
     }
   }
 }

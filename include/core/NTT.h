@@ -48,7 +48,16 @@ class NTTHandler {
   friend class ModSwitchHandler;
   void NTTForModUpDigits(const ModUpDigitBatch<word> &batch,
                          const NPInfo &np, cudaStream_t stream,
-                         bool fuse_conversion, const word *original) const;
+                         bool fuse_conversion, const word *original,
+                         bool skip_clamp = false) const;
+  void NTTForModDownBatchWithTier(
+      const DvView<word>* dst_views, word* const* dst_ptrs, int batch_size,
+      const NPInfo& np_src1, const NPInfo& np_src2,
+      word* const* src1_ptrs, const word* const* src2_ptrs,
+      const DvConstView<word>& inv_p_prod,
+      const DvConstView<word>& src2_padding,
+      cudaStream_t stream,
+      const make_signed_t<word>* bconv, int src_len, int skip_tier) const;
 
  public:
   // TODO: allow for different log_degree
@@ -74,6 +83,10 @@ class NTTHandler {
                         const DvConstView<word> &src,
                         const DvConstView<word> &src_const,
                         bool normalize = false) const;
+  void INTTAndMultConst(DvView<word> &dst, const NPInfo &np,
+                        const DvConstView<word> &src,
+                        const DvConstView<word> &src_const,
+                        bool normalize, int prime_start, int prime_end) const;
   void INTTAndMultConstBatch(word *const *dst_ptrs,
                              const word *const *src_ptrs, int batch_size,
                              const NPInfo &np,

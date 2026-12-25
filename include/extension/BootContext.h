@@ -47,6 +47,7 @@ class BootContext : public Context<word>,
 
   double cts_const_;
   double stc_const_;
+  double eval_mod_gain_ = 1.0;
 
   DeviceVector<word> mod_max_intt_const_;
 

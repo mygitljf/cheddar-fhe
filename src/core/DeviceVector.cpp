@@ -13,6 +13,7 @@ namespace {
 
 thread_local cudaStream_t g_active_stream = cudaStreamLegacy;
 thread_local bool g_graph_capturing = false;
+thread_local bool g_in_parallel_streams = false;
 
 class GraphAsyncMemoryResource final : public rmm::mr::device_memory_resource {
  public:
@@ -66,12 +67,18 @@ bool ParseToggle(const char *specific, const char *fallback, bool default_on) {
 
 cudaStream_t ActiveStream() { return g_active_stream; }
 
+void SetActiveStream(cudaStream_t stream) { g_active_stream = stream; }
+
 bool IsGraphCapturing() { return g_graph_capturing; }
 
 void SetGraphCaptureState(cudaStream_t stream, bool capturing) {
   g_active_stream = stream;
   g_graph_capturing = capturing;
 }
+
+bool IsInParallelStreams() { return g_in_parallel_streams; }
+
+void SetInParallelStreams(bool parallel) { g_in_parallel_streams = parallel; }
 
 rmm::mr::device_memory_resource *GetGraphAsyncMemoryResource() {
   static GraphAsyncMemoryResource resource;
@@ -170,13 +177,21 @@ void DeviceVector<word>::resize(int size) {
   AssertTrue(size >= 0, "DeviceVector::resize: size must be non-negative");
   const std::size_t new_size = static_cast<std::size_t>(size);
   const cudaStream_t target =
-      IsGraphCapturing() ? ActiveStream() : this->stream().value();
+      UseActiveStream() ? ActiveStream() : this->stream().value();
   if (new_size == this->size() &&
       (!IsGraphCapturing() || this->stream().value() == target)) {
     return;
   }
+  if (IsInParallelStreams() && new_size <= this->capacity() &&
+      this->stream().value() != target) {
+    // Shrinking a pre-allocated buffer from the parent stream issues no CUDA
+    // work; preserve its owning stream so destruction stays parent-ordered.
+    this->resize(size, this->stream());
+    return;
+  }
   if (this->size() == 0 && new_size > this->capacity()) {
     // Avoid RMM device_buffer::resize's unconditional 0-byte cudaMemcpyAsync.
+    this->set_stream(target);
     *this = DeviceVector<word>(size, target);
     return;
   }
@@ -188,13 +203,19 @@ void DeviceVector<word>::ResetSize(int size) {
   AssertTrue(size >= 0, "DeviceVector::ResetSize: size must be non-negative");
   const std::size_t new_size = static_cast<std::size_t>(size);
   const cudaStream_t target =
-      IsGraphCapturing() ? ActiveStream() : this->stream().value();
+      UseActiveStream() ? ActiveStream() : this->stream().value();
   if (new_size == this->size() &&
       (!IsGraphCapturing() || this->stream().value() == target)) {
     return;
   }
+  if (IsInParallelStreams() && new_size <= this->capacity() &&
+      this->stream().value() != target) {
+    this->resize(size, this->stream());
+    return;
+  }
   if (new_size > this->capacity()) {
     // Discard old contents without issuing a wasted D2D cudaMemcpyAsync.
+    this->set_stream(target);
     *this = DeviceVector<word>(size, target);
     return;
   }
@@ -210,7 +231,7 @@ void DeviceVector<word>::ZeroExtend(int size) {
   auto old_size = this->size();
   resize(old_size + size);
   const cudaStream_t target =
-      IsGraphCapturing() ? ActiveStream() : this->stream().value();
+      UseActiveStream() ? ActiveStream() : this->stream().value();
   cudaMemsetAsync(this->data() + old_size, 0, size * sizeof(word), target);
 }
 
@@ -253,8 +274,8 @@ void CopyDeviceToDevice(DeviceVector<word> &dst,
   }
   if (src.size() == 0 || src.data() == dst.data()) return;
   const cudaStream_t stream =
-      IsGraphCapturing() ? ActiveStream() : dst.stream().value();
-  if (!IsGraphCapturing()) {
+      UseActiveStream() ? ActiveStream() : dst.stream().value();
+  if (!UseActiveStream()) {
     CheckTrue(dst.stream() == src.stream(),
               "CopyDeviceToDevice: Copying between different streams...");
   }

@@ -1,0 +1,116 @@
+#include "core/Execution.h"
+
+#include <algorithm>
+#include <array>
+#include <cstdlib>
+#include <cstring>
+#include <exception>
+#include <memory>
+#include <string>
+
+#include "common/Assert.h"
+#include "common/StreamContext.h"
+
+namespace cheddar::gpu {
+namespace {
+
+constexpr int kStreamCount = 4;
+
+void Check(cudaError_t error) {
+  if (error != cudaSuccess)
+    Fail(std::string("CUDA execution: ") + cudaGetErrorString(error));
+}
+
+bool ParallelStreamsEnabled() {
+  const char *v = std::getenv("CHEDDAR_PARALLEL_STREAMS");
+  return v == nullptr || v[0] == '\0' || std::strcmp(v, "0") != 0;
+}
+
+struct StreamPool {
+  int device = 0;
+  std::array<cudaStream_t, kStreamCount> streams{};
+  std::array<cudaEvent_t, kStreamCount> done{};
+  cudaEvent_t fork = nullptr;
+
+  StreamPool() {
+    Check(cudaGetDevice(&device));
+    Check(cudaEventCreateWithFlags(&fork, cudaEventDisableTiming));
+    for (std::size_t i = 0; i < streams.size(); ++i) {
+      Check(cudaStreamCreateWithFlags(&streams[i], cudaStreamNonBlocking));
+      Check(cudaEventCreateWithFlags(&done[i], cudaEventDisableTiming));
+    }
+  }
+  ~StreamPool() {
+    int previous = device;
+    cudaGetDevice(&previous);
+    cudaSetDevice(device);
+    for (std::size_t i = 0; i < streams.size(); ++i) {
+      cudaEventDestroy(done[i]);
+      cudaStreamDestroy(streams[i]);
+    }
+    cudaEventDestroy(fork);
+    cudaSetDevice(previous);
+  }
+};
+
+thread_local std::unique_ptr<StreamPool> stream_pool;
+
+}  // namespace
+
+cudaStream_t stream() noexcept { return ActiveStream(); }
+
+void InitializeStreams() {
+  int device = 0;
+  Check(cudaGetDevice(&device));
+  if (!stream_pool) stream_pool = std::make_unique<StreamPool>();
+  AssertTrue(stream_pool->device == device,
+             "Only one CUDA device per CPU thread is supported");
+}
+
+namespace detail {
+
+cudaStream_t GetPrimaryStream() noexcept { return stream_pool->streams[0]; }
+
+void SetStream(cudaStream_t target) noexcept { SetActiveStream(target); }
+
+}  // namespace detail
+
+void parallel_for(std::size_t task_count,
+                  const std::function<void(std::size_t)> &function) {
+  if (task_count <= 1 || IsInParallelStreams() || !ParallelStreamsEnabled()) {
+    for (std::size_t i = 0; i < task_count; ++i) function(i);
+    return;
+  }
+  if (!stream_pool) InitializeStreams();
+  auto &pool = *stream_pool;
+  const auto parent = ActiveStream();
+  const auto worker_count = std::min(task_count, pool.streams.size());
+  Check(cudaEventRecord(pool.fork, parent));
+  for (std::size_t i = 0; i < worker_count; ++i) {
+    if (pool.streams[i] != parent)
+      Check(cudaStreamWaitEvent(pool.streams[i], pool.fork, 0));
+  }
+
+  std::exception_ptr error;
+  SetInParallelStreams(true);
+  try {
+    for (std::size_t i = 0; i < task_count; ++i) {
+      SetActiveStream(pool.streams[i % worker_count]);
+      function(i);
+    }
+  } catch (...) {
+    error = std::current_exception();
+  }
+  SetActiveStream(parent);
+  SetInParallelStreams(false);
+
+  // Join submitted work before propagating a callback exception.
+  for (std::size_t i = 0; i < worker_count; ++i) {
+    if (pool.streams[i] == parent) continue;
+    Check(cudaEventRecord(pool.done[i], pool.streams[i]));
+    Check(cudaStreamWaitEvent(parent, pool.done[i], 0));
+  }
+  if (error) std::rethrow_exception(error);
+}
+
+}  // namespace cheddar::gpu

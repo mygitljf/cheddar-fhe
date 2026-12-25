@@ -43,6 +43,10 @@ class LinearTransform {
   LinearTransform(ConstContextPtr<word> context, const StripedMatrix &matrix,
                   int pt_level, double pt_scale, int bs, int gs = 1,
                   int pre_rotation = 0, int additional_pt_rot = 0);
+  LinearTransform(ConstContextPtr<word> context, const StripedMatrix &matrix,
+                  int pt_level, double pt_scale, int bs, int gs,
+                  int pre_rotation, int additional_pt_rot,
+                  bool compress_plaintexts);
 
   bool IsUsingBSGS() const;
   int GetBS() const;
