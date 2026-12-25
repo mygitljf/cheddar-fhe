@@ -4,7 +4,7 @@ namespace cheddar {
 
 template <typename word>
 MemoryPool::MemoryPool(const Parameter<word> &param)
-    : base_(), memory_pool_(&base_) {
+    : base_(size_t{64} << 20), memory_pool_(&base_) {
   // Hueristically add bins to save memory and speed-up bootstrapping.
   const int degree = param.degree_;
   const int word_size = param.word_size_;
