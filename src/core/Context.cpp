@@ -743,6 +743,48 @@ void Context<word>::PairPack(Ct &res, const Ct &a, const Ct &b) const {
 }
 
 template <typename word>
+void Context<word>::PairPackSub(Ct &res, const Ct &left, const Ct &right) const {
+  AssertSameNP(left, right);
+  AssertSameScale(left, right);
+  AssertTrue(left.HasRx() == right.HasRx(), "PairPackSub: HasRx mismatch");
+  MatchResultWith(res, left);
+  res.SetNumSlots(Max(left.GetNumSlots(), right.GetNumSlots()));
+  res.SetScale(left.GetScale());
+  const auto np = left.GetNP();
+  auto views = res.ViewVector();
+  elem_handler_.PairPack(views, np, left.ConstViewVector(), right.ConstViewVector(),
+                         ntt_handler_.ImaginaryUnitConstView(np), true);
+}
+
+template <typename word>
+void Context<word>::PairPackSubBatch(const std::vector<Ct *> &dst,
+                                     const std::vector<const Ct *> &left,
+                                     const std::vector<const Ct *> &right) const {
+  const size_t size = dst.size();
+  AssertTrue(size == left.size() && size == right.size(), "PairPackSubBatch: size mismatch");
+  if (!size) return;
+  if (size == 1) return PairPackSub(*dst.front(), *left.front(), *right.front());
+  const auto np = left.front()->GetNP();
+  const bool rx = left.front()->HasRx();
+  std::vector<std::vector<DvView<word>>> outputs(size);
+  std::vector<std::vector<DvConstView<word>>> lhs(size), rhs(size);
+  for (size_t index = 0; index < size; ++index) {
+    AssertSameScale(*left[index], *right[index]);
+    AssertTrue(left[index]->GetNP() == np && right[index]->GetNP() == np &&
+                   left[index]->HasRx() == rx && right[index]->HasRx() == rx,
+               "PairPackSubBatch: incompatible layout");
+    MatchResultWith(*dst[index], *left[index]);
+    dst[index]->SetNumSlots(Max(left[index]->GetNumSlots(), right[index]->GetNumSlots()));
+    dst[index]->SetScale(left[index]->GetScale());
+    outputs[index] = dst[index]->ViewVector();
+    lhs[index] = left[index]->ConstViewVector();
+    rhs[index] = right[index]->ConstViewVector();
+  }
+  elem_handler_.PairPackSubBatch(outputs, np, lhs, rhs,
+                                 ntt_handler_.ImaginaryUnitConstView(np));
+}
+
+template <typename word>
 void Context<word>::UnpackRI(Ct &re, Ct &im, const Ct &z, const Ct &cj) const {
   AssertSameNP(z, cj);
   AssertSameScale(z, cj);
