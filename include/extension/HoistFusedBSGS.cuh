@@ -663,6 +663,7 @@ struct BSGSSeededPack {
   const uint32_t *baby0_b = nullptr;
   const uint32_t *baby0_a = nullptr;
   const uint32_t *pseudo_b = nullptr;
+  const uint32_t *p_prod = nullptr;
   int log_stride = 0;
   int num_bs = 0;
   int num_gs = 0;
@@ -703,6 +704,8 @@ __global__ void __launch_bounds__(128) BSGSFusedSeededKernel(
   const uint32_t q = basic::StreamingLoadConst(primes + limb);
   const int32_t qi = basic::StreamingLoadConst(inv_primes + limb);
   const uint64_t mu = basic::StreamingLoadConst(mu_primes + limb);
+  const uint32_t pp =
+      (limb < pack.num_q) ? basic::StreamingLoadConst(pack.p_prod + limb) : 0u;
   const uint32_t output_x =
       static_cast<uint32_t>(first) & ((1u << log_degree) - 1u);
 
@@ -717,10 +720,10 @@ __global__ void __launch_bounds__(128) BSGSFusedSeededKernel(
       if (sub == 0) {
 #pragma unroll
         for (int v = 0; v < 8; ++v) {
-          tiles[group][0][0][v * 32 + lane] =
-              __ldg(pack.baby0_b + first + v * 32 + lane);
-          tiles[group][0][1][v * 32 + lane] =
-              __ldg(pack.baby0_a + first + v * 32 + lane);
+          tiles[group][0][0][v * 32 + lane] = basic::MultMontgomery(
+              __ldg(pack.baby0_b + first + v * 32 + lane), pp, q, qi);
+          tiles[group][0][1][v * 32 + lane] = basic::MultMontgomery(
+              __ldg(pack.baby0_a + first + v * 32 + lane), pp, q, qi);
         }
       }
     } else {
@@ -752,13 +755,19 @@ __global__ void __launch_bounds__(128) BSGSFusedSeededKernel(
           for (int v = 0; v < 8; ++v) {
             const uint32_t mv = m_ptr[src_base + v * 32];
             const uint32_t kb = basic::StreamingLoad(kb_ptr + v * 32);
-            uint32_t rb = basic::MultMontgomery(mv, kb, q, qi);
-            const uint32_t ra = basic::MultMontgomery(mv, random[v], q, qi);
-            if (sub == 0 && limb < pack.num_q) {
-              rb = basic::Add(rb, pack.pseudo_b[src_base + v * 32], q);
+            tiles[group][sub][0][v * 32 + lane] =
+                basic::MultMontgomery(mv, kb, q, qi);
+            tiles[group][sub][1][v * 32 + lane] =
+                basic::MultMontgomery(mv, random[v], q, qi);
+          }
+          if (sub == 0 && limb < pack.num_q) {
+#pragma unroll
+            for (int v = 0; v < 8; ++v) {
+              const uint32_t pb = basic::MultMontgomery(
+                  __ldg(pack.pseudo_b + src_base + v * 32), pp, q, qi);
+              tiles[group][0][0][v * 32 + lane] =
+                  basic::Add(tiles[group][0][0][v * 32 + lane], pb, q);
             }
-            tiles[group][sub][0][v * 32 + lane] = rb;
-            tiles[group][sub][1][v * 32 + lane] = ra;
           }
         }
       } else {
@@ -789,15 +798,23 @@ __global__ void __launch_bounds__(128) BSGSFusedSeededKernel(
           }
         }
         if (did_any) {
+          if (sub == 0 && limb < pack.num_q) {
+            if (pack.num_accum >= 4) {
+#pragma unroll
+              for (int v = 0; v < 8; ++v) basic::ClampU64Hi(rb_acc[v], q);
+            }
+#pragma unroll
+            for (int v = 0; v < 8; ++v) {
+              rb_acc[v] +=
+                  static_cast<uint64_t>(__ldg(pack.pseudo_b + src_base + v * 32)) * pp;
+            }
+          }
 #pragma unroll
           for (int v = 0; v < 8; ++v) {
-            uint32_t rb = basic::ReduceMontgomeryU64(rb_acc[v], q, qi);
-            const uint32_t ra = basic::ReduceMontgomeryU64(ra_acc[v], q, qi);
-            if (sub == 0 && limb < pack.num_q) {
-              rb = basic::Add(rb, pack.pseudo_b[src_base + v * 32], q);
-            }
-            tiles[group][sub][0][v * 32 + lane] = rb;
-            tiles[group][sub][1][v * 32 + lane] = ra;
+            tiles[group][sub][0][v * 32 + lane] =
+                basic::ReduceMontgomeryU64(rb_acc[v], q, qi);
+            tiles[group][sub][1][v * 32 + lane] =
+                basic::ReduceMontgomeryU64(ra_acc[v], q, qi);
           }
         }
       }
@@ -871,7 +888,7 @@ __global__ void __launch_bounds__(128) BSGSFusedSeededKernel(
 // (zero uint64 accumulators), then split the 8 output values per lane across
 // all 4 warps so every warp holds only 2 or 4 output accumulators (higher SM
 // occupancy than kCoopWarps=2).
-template <int kNumGS, bool kUseOrigSlices>
+template <int kNumGS, bool kUseOrigSlices, int kDigits = 0>
 __global__ void __launch_bounds__(128) BSGSFusedSeededSplitVKernel(
     const __grid_constant__ BSGSSeededPack pack, const uint32_t *primes,
     const int32_t *inv_primes, const uint64_t *mu_primes) {
@@ -889,6 +906,8 @@ __global__ void __launch_bounds__(128) BSGSFusedSeededSplitVKernel(
   const uint32_t q = basic::StreamingLoadConst(primes + limb);
   const int32_t qi = basic::StreamingLoadConst(inv_primes + limb);
   const uint64_t mu = basic::StreamingLoadConst(mu_primes + limb);
+  const uint32_t pp =
+      (limb < pack.num_q) ? basic::StreamingLoadConst(pack.p_prod + limb) : 0u;
   const uint32_t output_x =
       static_cast<uint32_t>(first) & ((1u << log_degree) - 1u);
 
@@ -907,13 +926,15 @@ __global__ void __launch_bounds__(128) BSGSFusedSeededSplitVKernel(
 #pragma unroll
       for (int j = 0; j < 2; ++j) {
         const int v = load_v0 + j;
-        tiles[0][0][v * 32 + lane] =
-            __ldg(pack.baby0_b + first + v * 32 + lane);
-        tiles[0][1][v * 32 + lane] =
-            __ldg(pack.baby0_a + first + v * 32 + lane);
+        tiles[0][0][v * 32 + lane] = basic::MultMontgomery(
+            __ldg(pack.baby0_b + first + v * 32 + lane), pp, q, qi);
+        tiles[0][1][v * 32 + lane] = basic::MultMontgomery(
+            __ldg(pack.baby0_a + first + v * 32 + lane), pp, q, qi);
       }
     } else {
-      if (warp < pack.num_accum) {
+      const bool active_digit =
+          (kDigits > 0) ? (warp < kDigits) : (warp < pack.num_accum);
+      if (active_digit) {
         const uint32_t source_tile =
             hoist_fused::SourceTile(output_x, pack.galois[baby], log_degree);
         const size_t src_base = (static_cast<size_t>(limb) << log_degree) +
@@ -939,13 +960,18 @@ __global__ void __launch_bounds__(128) BSGSFusedSeededSplitVKernel(
         for (int v = 0; v < 8; ++v) {
           const uint32_t mv = m_ptr[src_base + v * 32];
           const uint32_t kb = basic::StreamingLoad(kb_ptr + v * 32);
-          uint32_t rb = basic::MultMontgomery(mv, kb, q, qi);
-          const uint32_t ra = basic::MultMontgomery(mv, random[v], q, qi);
-          if (warp == 0 && limb < pack.num_q) {
-            rb = basic::Add(rb, pack.pseudo_b[src_base + v * 32], q);
+          tiles[warp][0][v * 32 + lane] = basic::MultMontgomery(mv, kb, q, qi);
+          tiles[warp][1][v * 32 + lane] =
+              basic::MultMontgomery(mv, random[v], q, qi);
+        }
+        if (warp == 0 && limb < pack.num_q) {
+#pragma unroll
+          for (int v = 0; v < 8; ++v) {
+            const uint32_t pb = basic::MultMontgomery(
+                __ldg(pack.pseudo_b + src_base + v * 32), pp, q, qi);
+            tiles[0][0][v * 32 + lane] =
+                basic::Add(tiles[0][0][v * 32 + lane], pb, q);
           }
-          tiles[warp][0][v * 32 + lane] = rb;
-          tiles[warp][1][v * 32 + lane] = ra;
         }
       }
     }
@@ -953,33 +979,53 @@ __global__ void __launch_bounds__(128) BSGSFusedSeededSplitVKernel(
 
     const uint32_t *pt = pack.plaintext[baby * pack.num_gs + giant];
     if (pt != nullptr) {
+      if (baby == pack.zero_index) {
 #pragma unroll
-      for (int j = 0; j < kValsPerWarp; ++j) {
-        const int v = v_base + j;
-        const uint32_t source =
-            (baby == pack.zero_index)
-                ? static_cast<uint32_t>(v * 32 + lane)
-                : hoist_fused::SourceWithinTile(
-                      output_x + static_cast<uint32_t>(v * 32 + lane),
-                      pack.galois[baby], log_degree);
-        uint32_t b = tiles[0][0][source];
-        uint32_t a = tiles[0][1][source];
-        if (baby != pack.zero_index) {
+        for (int j = 0; j < kValsPerWarp; ++j) {
+          const int v = v_base + j;
+          const uint32_t source = static_cast<uint32_t>(v * 32 + lane);
+          const uint32_t b = tiles[0][0][source];
+          const uint32_t a = tiles[0][1][source];
+          const size_t output_i = first + static_cast<size_t>(v * 32 + lane);
+          const uint32_t m =
+              LoadHoistPlaintext<uint32_t>(pt, output_i, pack.log_stride);
+          accum_b[j] =
+              basic::Add(accum_b[j], basic::MultMontgomery(b, m, q, qi), q);
+          accum_a[j] =
+              basic::Add(accum_a[j], basic::MultMontgomery(a, m, q, qi), q);
+        }
+      } else {
 #pragma unroll
-          for (int s = 1; s < 4; ++s) {
-            if (s < pack.num_accum) {
+        for (int j = 0; j < kValsPerWarp; ++j) {
+          const int v = v_base + j;
+          const uint32_t source = hoist_fused::SourceWithinTile(
+              output_x + static_cast<uint32_t>(v * 32 + lane),
+              pack.galois[baby], log_degree);
+          uint32_t b = tiles[0][0][source];
+          uint32_t a = tiles[0][1][source];
+          if constexpr (kDigits > 0) {
+#pragma unroll
+            for (int s = 1; s < kDigits; ++s) {
               b = basic::Add(b, tiles[s][0][source], q);
               a = basic::Add(a, tiles[s][1][source], q);
             }
+          } else {
+#pragma unroll
+            for (int s = 1; s < 4; ++s) {
+              if (s < pack.num_accum) {
+                b = basic::Add(b, tiles[s][0][source], q);
+                a = basic::Add(a, tiles[s][1][source], q);
+              }
+            }
           }
+          const size_t output_i = first + static_cast<size_t>(v * 32 + lane);
+          const uint32_t m =
+              LoadHoistPlaintext<uint32_t>(pt, output_i, pack.log_stride);
+          accum_b[j] =
+              basic::Add(accum_b[j], basic::MultMontgomery(b, m, q, qi), q);
+          accum_a[j] =
+              basic::Add(accum_a[j], basic::MultMontgomery(a, m, q, qi), q);
         }
-        const size_t output_i = first + static_cast<size_t>(v * 32 + lane);
-        const uint32_t m =
-            LoadHoistPlaintext<uint32_t>(pt, output_i, pack.log_stride);
-        accum_b[j] =
-            basic::Add(accum_b[j], basic::MultMontgomery(b, m, q, qi), q);
-        accum_a[j] =
-            basic::Add(accum_a[j], basic::MultMontgomery(a, m, q, qi), q);
       }
     }
     __syncthreads();
@@ -991,6 +1037,379 @@ __global__ void __launch_bounds__(128) BSGSFusedSeededSplitVKernel(
     const size_t output_i = first + static_cast<size_t>(v * 32 + lane);
     pack.dst_b[giant][output_i] = accum_b[j];
     pack.dst_a[giant][output_i] = accum_a[j];
+  }
+}
+
+// Keep the shared EVK and plaintext descriptors in the parameter block
+// just once. Only the input slices and output pointers vary by ciphertext.
+template <int kBatch>
+struct BSGSBatchPack {
+  static constexpr int kMaxBS = 16;
+  static constexpr int kMaxGS = 4;
+  struct IO {
+    const uint32_t *modup[kFusedMaxKM]{};
+    uint32_t *dst_b[kMaxGS]{};
+    uint32_t *dst_a[kMaxGS]{};
+    const uint32_t *baby0_b = nullptr;
+    const uint32_t *baby0_a = nullptr;
+    const uint32_t *pseudo_b = nullptr;
+    const uint32_t *original = nullptr;
+  } ct[kBatch];
+
+  const uint32_t *key_b[kMaxBS * kFusedMaxKM]{};
+  uint32_t seeds[kMaxBS][8]{};
+  const uint32_t *key_a[kMaxBS * kFusedMaxKM]{};
+  const uint32_t *plaintext[kMaxBS * kMaxGS]{};
+  const uint32_t *p_prod = nullptr;
+  int key_extra[kMaxBS]{}, ax_extra[kMaxBS]{};
+  uint32_t galois[kMaxBS]{};
+  int orig_start[8]{}, orig_end[8]{};
+  int orig_beta = 0;
+  int log_stride, num_bs, num_gs, num_accum, num_q, num_total;
+  int prime_offset, digit_offset, zero_index;
+
+  __device__ __forceinline__ bool UseOrigSlice(int digit, int limb) const {
+    return digit >= 0 && digit < orig_beta && limb >= orig_start[digit] &&
+           limb < orig_end[digit];
+  }
+};
+static_assert(sizeof(BSGSBatchPack<8>) + 128 < 4096,
+              "BSGSBatchPack<8> exceeds 4 KiB CUDA parameter budget");
+
+// An aligned group of 32 output coefficients always draws one aligned
+// group of 32 source coefficients. In bit-reversed order only the top
+// five bits vary, and multiplication by the odd Galois factor permutes
+// these bits bijectively. Resident keys thus need no shared-memory tile.
+template <int kNumGS, int kBatch, int kDigits>
+__global__ void __launch_bounds__(128) BSGSFusedStoredBatchKernel(
+    const __grid_constant__ BSGSBatchPack<kBatch> pack,
+    const uint32_t *primes, const int32_t *inv_primes) {
+  const int log_degree = cm_log_degree();
+  const int out = blockIdx.x * 128 + threadIdx.x;
+  const int limb = out >> log_degree;
+  const uint32_t q = primes[limb];
+  const int32_t qi = inv_primes[limb];
+  const bool aux = (limb >= pack.num_q);
+  const uint32_t pp =
+      !aux ? basic::StreamingLoadConst(pack.p_prod + limb) : 0u;
+  const uint32_t x = out & ((1u << log_degree) - 1u);
+  const uint32_t rev = hoist_fused::Reverse(x, log_degree + 1) + 1;
+  constexpr bool kLazyGS = (kBatch * kNumGS <= 8);
+  constexpr bool kLazyDigits = (kBatch * kNumGS < 32);
+  uint64_t acc64_b[kLazyGS ? kBatch : 1][kLazyGS ? kNumGS : 1]{};
+  uint64_t acc64_a[kLazyGS ? kBatch : 1][kLazyGS ? kNumGS : 1]{};
+  uint32_t acc_b[kLazyGS ? 1 : kBatch][kLazyGS ? 1 : kNumGS]{};
+  uint32_t acc_a[kLazyGS ? 1 : kBatch][kLazyGS ? 1 : kNumGS]{};
+#pragma unroll 1
+  for (int baby = 0; baby < pack.num_bs; ++baby) {
+    if constexpr (kLazyGS) {
+      if (baby >= 4 && (baby & 1) == 0) {
+#pragma unroll
+        for (int c = 0; c < kBatch; ++c) {
+#pragma unroll
+          for (int g = 0; g < kNumGS; ++g) {
+            basic::ClampU64Hi(acc64_b[c][g], q);
+            basic::ClampU64Hi(acc64_a[c][g], q);
+          }
+        }
+      }
+    }
+    uint32_t b[kBatch]{}, a[kBatch]{};
+    if (baby == pack.zero_index) {
+      if (aux) continue;
+#pragma unroll
+      for (int c = 0; c < kBatch; ++c) {
+        b[c] = basic::MultMontgomery(pack.ct[c].baby0_b[out], pp, q, qi);
+        a[c] = basic::MultMontgomery(pack.ct[c].baby0_a[out], pp, q, qi);
+      }
+    } else {
+      const int src = (limb << log_degree) +
+          hoist_fused::Reverse(rev * pack.galois[baby] - 1, log_degree + 1);
+      const int key_i = src + (aux ? pack.key_extra[baby] : 0);
+      const int ax_i = src + (aux ? pack.ax_extra[baby] : 0);
+      if constexpr (kLazyDigits) {
+        uint64_t b_acc[kBatch]{}, a_acc[kBatch]{};
+#pragma unroll
+        for (int d = 0; d < kDigits; ++d) {
+          const int k = baby * kFusedMaxKM + d;
+          const uint32_t kb = basic::StreamingLoad(pack.key_b[k] + key_i);
+          const uint32_t ka = basic::StreamingLoad(pack.key_a[k] + ax_i);
+          const bool in_orig = pack.UseOrigSlice(pack.digit_offset + d, limb);
+#pragma unroll
+          for (int c = 0; c < kBatch; ++c) {
+            const uint32_t *m_ptr =
+                in_orig ? pack.ct[c].original : pack.ct[c].modup[d];
+            const uint32_t m = m_ptr[src];
+            b_acc[c] += static_cast<uint64_t>(m) * kb;
+            a_acc[c] += static_cast<uint64_t>(m) * ka;
+          }
+        }
+#pragma unroll
+        for (int c = 0; c < kBatch; ++c) {
+          if (!aux) {
+            if constexpr (kDigits >= 4) basic::ClampU64Hi(b_acc[c], q);
+            b_acc[c] += static_cast<uint64_t>(pack.ct[c].pseudo_b[src]) * pp;
+          }
+          b[c] = basic::ReduceMontgomeryU64(b_acc[c], q, qi);
+          a[c] = basic::ReduceMontgomeryU64(a_acc[c], q, qi);
+        }
+      } else {
+#pragma unroll
+        for (int d = 0; d < kDigits; ++d) {
+          const int k = baby * kFusedMaxKM + d;
+          const uint32_t kb = basic::StreamingLoad(pack.key_b[k] + key_i);
+          const uint32_t ka = basic::StreamingLoad(pack.key_a[k] + ax_i);
+          const bool in_orig = pack.UseOrigSlice(pack.digit_offset + d, limb);
+#pragma unroll
+          for (int c = 0; c < kBatch; ++c) {
+            const uint32_t *m_ptr =
+                in_orig ? pack.ct[c].original : pack.ct[c].modup[d];
+            const uint32_t m = m_ptr[src];
+            const uint32_t pb = basic::MultMontgomery(m, kb, q, qi);
+            const uint32_t pa = basic::MultMontgomery(m, ka, q, qi);
+            b[c] = (d == 0) ? pb : basic::Add(b[c], pb, q);
+            a[c] = (d == 0) ? pa : basic::Add(a[c], pa, q);
+          }
+        }
+        if (!aux) {
+#pragma unroll
+          for (int c = 0; c < kBatch; ++c) {
+            const uint32_t pb =
+                basic::MultMontgomery(pack.ct[c].pseudo_b[src], pp, q, qi);
+            b[c] = basic::Add(b[c], pb, q);
+          }
+        }
+      }
+    }
+#pragma unroll
+    for (int g = 0; g < kNumGS; ++g) {
+      const uint32_t *pt = pack.plaintext[baby * kNumGS + g];
+      if (pt == nullptr) continue;
+      const uint32_t m = LoadHoistPlaintext(pt, out, pack.log_stride);
+#pragma unroll
+      for (int c = 0; c < kBatch; ++c) {
+        if constexpr (kLazyGS) {
+          acc64_b[c][g] += static_cast<uint64_t>(b[c]) * m;
+          acc64_a[c][g] += static_cast<uint64_t>(a[c]) * m;
+        } else {
+          acc_b[c][g] = basic::Add(acc_b[c][g], basic::MultMontgomery(b[c], m, q, qi), q);
+          acc_a[c][g] = basic::Add(acc_a[c][g], basic::MultMontgomery(a[c], m, q, qi), q);
+        }
+      }
+    }
+  }
+#pragma unroll
+  for (int c = 0; c < kBatch; ++c) {
+#pragma unroll
+    for (int g = 0; g < kNumGS; ++g) {
+      if constexpr (kLazyGS) {
+        pack.ct[c].dst_b[g][out] = basic::ReduceMontgomeryU64(acc64_b[c][g], q, qi);
+        pack.ct[c].dst_a[g][out] = basic::ReduceMontgomeryU64(acc64_a[c][g], q, qi);
+      } else {
+        pack.ct[c].dst_b[g][out] = acc_b[c][g];
+        pack.ct[c].dst_a[g][out] = acc_a[c][g];
+      }
+    }
+  }
+}
+
+template <int kBatch>
+inline void LaunchStoredBatch(const BSGSBatchPack<kBatch> &pack,
+                              const uint32_t *primes, const int32_t *inv_primes,
+                              int total_size, cudaStream_t stream) {
+  auto launch = [&](auto gs_tag) {
+    constexpr int kGS = decltype(gs_tag)::value;
+    if constexpr (kBatch == 8 && kGS == 4) {
+      BSGSFusedStoredBatchKernel<kGS, kBatch, 2>
+          <<<total_size / 128, 128, 0, stream>>>(pack, primes, inv_primes);
+    } else if (pack.num_accum == 2) {
+      BSGSFusedStoredBatchKernel<kGS, kBatch, 2>
+          <<<total_size / 128, 128, 0, stream>>>(pack, primes, inv_primes);
+    } else {
+      BSGSFusedStoredBatchKernel<kGS, kBatch, 4>
+          <<<total_size / 128, 128, 0, stream>>>(pack, primes, inv_primes);
+    }
+  };
+  if (pack.num_gs == 1) launch(std::integral_constant<int, 1>{});
+  else if (pack.num_gs == 2) launch(std::integral_constant<int, 2>{});
+  else launch(std::integral_constant<int, 4>{});
+}
+
+// One warp per digit generates the seeded EVK and reads bx once for all
+// ciphertexts. After the barrier the four warps split the giant steps
+// and the eight output values, sharing each plaintext across the batch.
+// Four ciphertexts use 32 KiB per block. A three-block launch bound
+// avoids spilling the two-GS variant on sm_120. Keep the original
+// single-CT launch bound separate to preserve its register allocation.
+template <int kNumGS, int kBatch, int kDigits = 0>
+__global__ void __launch_bounds__(128, kBatch == 4 ? 3 : 1)
+BSGSFusedSeededBatchKernel(
+    const __grid_constant__ BSGSBatchPack<kBatch> pack,
+    const uint32_t *primes, const int32_t *inv_primes,
+    const uint64_t *mu_primes) {
+  static_assert(kNumGS == 1 || kNumGS == 2 || kNumGS == 4);
+  constexpr int kValsPerWarp = 2 * kNumGS;
+  __shared__ uint32_t tiles[kBatch][4][2][256];
+
+  const int warp = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int log_degree = cm_log_degree();
+  const size_t first = static_cast<size_t>(blockIdx.x) * 256u;
+  const int limb = static_cast<int>(first >> log_degree);
+  if (limb >= pack.num_total) return;
+
+  const uint32_t q = basic::StreamingLoadConst(primes + limb);
+  const int32_t qi = basic::StreamingLoadConst(inv_primes + limb);
+  const uint64_t mu = basic::StreamingLoadConst(mu_primes + limb);
+  const uint32_t pp =
+      (limb < pack.num_q) ? basic::StreamingLoadConst(pack.p_prod + limb) : 0u;
+  const bool in_orig = pack.UseOrigSlice(pack.digit_offset + warp, limb);
+  const uint32_t output_x =
+      static_cast<uint32_t>(first) & ((1u << log_degree) - 1u);
+
+  const int giant = warp / (4 / kNumGS);
+  const int v_base = (warp * kValsPerWarp) % 8;
+
+  uint32_t accum_b[kBatch][kValsPerWarp]{};
+  uint32_t accum_a[kBatch][kValsPerWarp]{};
+
+#pragma unroll 1
+  for (int baby = 0; baby < pack.num_bs; ++baby) {
+    if (baby == pack.zero_index) {
+      if (limb >= pack.num_q) continue;
+      // Distribute the 8 slices across all 4 warps (2 slices per warp).
+      const int load_v0 = warp << 1;
+#pragma unroll
+      for (int j = 0; j < 2; ++j) {
+        const int v = load_v0 + j;
+#pragma unroll
+        for (int c = 0; c < kBatch; ++c) {
+          const auto &io = pack.ct[c];
+          tiles[c][0][0][v * 32 + lane] = basic::MultMontgomery(
+              __ldg(io.baby0_b + first + v * 32 + lane), pp, q, qi);
+          tiles[c][0][1][v * 32 + lane] = basic::MultMontgomery(
+              __ldg(io.baby0_a + first + v * 32 + lane), pp, q, qi);
+        }
+      }
+    } else {
+      const bool active_digit =
+          (kDigits > 0) ? (warp < kDigits) : (warp < pack.num_accum);
+      if (active_digit) {
+        const uint32_t source_tile =
+            hoist_fused::SourceTile(output_x, pack.galois[baby], log_degree);
+        const size_t src_base = (static_cast<size_t>(limb) << log_degree) +
+                                static_cast<size_t>(source_tile) + lane;
+        const size_t key_i =
+            src_base + (limb >= pack.num_q ? pack.key_extra[baby] : 0);
+        const size_t absolute =
+            key_i + (static_cast<size_t>(pack.prime_offset) << log_degree);
+        const uint32_t counter =
+            static_cast<uint32_t>((absolute >> 8) * 32u + (absolute & 31u));
+        uint32_t random[8];
+        seeded::Random8WithMuFast(
+            random, pack.seeds[baby], counter,
+            static_cast<uint32_t>(pack.digit_offset + warp), q, mu);
+        const uint32_t *kb_ptr = pack.key_b[baby * kFusedMaxKM + warp] + key_i;
+#pragma unroll
+        for (int v = 0; v < 8; ++v) {
+          const uint32_t kb = basic::StreamingLoad(kb_ptr + v * 32);
+#pragma unroll
+          for (int c = 0; c < kBatch; ++c) {
+            const auto &io = pack.ct[c];
+            const uint32_t *m_ptr = in_orig ? io.original : io.modup[warp];
+            const uint32_t mv = m_ptr[src_base + v * 32];
+            tiles[c][warp][0][v * 32 + lane] =
+                basic::MultMontgomery(mv, kb, q, qi);
+            tiles[c][warp][1][v * 32 + lane] =
+                basic::MultMontgomery(mv, random[v], q, qi);
+          }
+        }
+        if (warp == 0 && limb < pack.num_q) {
+#pragma unroll
+          for (int c = 0; c < kBatch; ++c) {
+            const uint32_t *pb_ptr = pack.ct[c].pseudo_b + src_base;
+#pragma unroll
+            for (int v = 0; v < 8; ++v) {
+              const uint32_t pb =
+                  basic::MultMontgomery(__ldg(pb_ptr + v * 32), pp, q, qi);
+              tiles[c][0][0][v * 32 + lane] =
+                  basic::Add(tiles[c][0][0][v * 32 + lane], pb, q);
+            }
+          }
+        }
+      }
+    }
+    __syncthreads();
+
+    const uint32_t *pt = pack.plaintext[baby * pack.num_gs + giant];
+    if (pt != nullptr) {
+      if (baby == pack.zero_index) {
+#pragma unroll
+        for (int j = 0; j < kValsPerWarp; ++j) {
+          const int v = v_base + j;
+          const uint32_t source = static_cast<uint32_t>(v * 32 + lane);
+          const size_t output_i = first + static_cast<size_t>(v * 32 + lane);
+          const uint32_t m =
+              LoadHoistPlaintext<uint32_t>(pt, output_i, pack.log_stride);
+#pragma unroll
+          for (int c = 0; c < kBatch; ++c) {
+            const uint32_t b = tiles[c][0][0][source];
+            const uint32_t a = tiles[c][0][1][source];
+            accum_b[c][j] = basic::Add(accum_b[c][j],
+                                       basic::MultMontgomery(b, m, q, qi), q);
+            accum_a[c][j] = basic::Add(accum_a[c][j],
+                                       basic::MultMontgomery(a, m, q, qi), q);
+          }
+        }
+      } else {
+#pragma unroll
+        for (int j = 0; j < kValsPerWarp; ++j) {
+          const int v = v_base + j;
+          const uint32_t source = hoist_fused::SourceWithinTile(
+              output_x + static_cast<uint32_t>(v * 32 + lane),
+              pack.galois[baby], log_degree);
+          const size_t output_i = first + static_cast<size_t>(v * 32 + lane);
+          const uint32_t m =
+              LoadHoistPlaintext<uint32_t>(pt, output_i, pack.log_stride);
+#pragma unroll
+          for (int c = 0; c < kBatch; ++c) {
+            uint32_t b = tiles[c][0][0][source];
+            uint32_t a = tiles[c][0][1][source];
+            if constexpr (kDigits > 0) {
+#pragma unroll
+              for (int s = 1; s < kDigits; ++s) {
+                b = basic::Add(b, tiles[c][s][0][source], q);
+                a = basic::Add(a, tiles[c][s][1][source], q);
+              }
+            } else {
+#pragma unroll
+              for (int s = 1; s < 4; ++s) {
+                if (s < pack.num_accum) {
+                  b = basic::Add(b, tiles[c][s][0][source], q);
+                  a = basic::Add(a, tiles[c][s][1][source], q);
+                }
+              }
+            }
+            accum_b[c][j] = basic::Add(accum_b[c][j],
+                                       basic::MultMontgomery(b, m, q, qi), q);
+            accum_a[c][j] = basic::Add(accum_a[c][j],
+                                       basic::MultMontgomery(a, m, q, qi), q);
+          }
+        }
+      }
+    }
+    __syncthreads();
+  }
+
+#pragma unroll
+  for (int j = 0; j < kValsPerWarp; ++j) {
+    const int v = v_base + j;
+    const size_t output_i = first + static_cast<size_t>(v * 32 + lane);
+#pragma unroll
+    for (int c = 0; c < kBatch; ++c) {
+      pack.ct[c].dst_b[giant][output_i] = accum_b[c][j];
+      pack.ct[c].dst_a[giant][output_i] = accum_a[c][j];
+    }
   }
 }
 
@@ -1018,13 +1437,18 @@ inline void LaunchBSGSFusedSeeded(const BSGSSeededPack &pack,
   auto launch_splitv = [&](auto num_gs_tag) {
     constexpr int kNumGS = decltype(num_gs_tag)::value;
     const int grid = (total_size + 255) / 256;
-    if (use_original_slices) {
-      BSGSFusedSeededSplitVKernel<kNumGS, true>
-          <<<grid, 128, 0, stream>>>(pack, primes, inv_primes, mu_primes);
-    } else {
-      BSGSFusedSeededSplitVKernel<kNumGS, false>
-          <<<grid, 128, 0, stream>>>(pack, primes, inv_primes, mu_primes);
-    }
+    auto launch_d = [&](auto dig_tag) {
+      constexpr int kD = decltype(dig_tag)::value;
+      if (use_original_slices) {
+        BSGSFusedSeededSplitVKernel<kNumGS, true, kD>
+            <<<grid, 128, 0, stream>>>(pack, primes, inv_primes, mu_primes);
+      } else {
+        BSGSFusedSeededSplitVKernel<kNumGS, false, kD>
+            <<<grid, 128, 0, stream>>>(pack, primes, inv_primes, mu_primes);
+      }
+    };
+    if (pack.num_accum == 4) launch_d(std::integral_constant<int, 4>{});
+    else launch_d(std::integral_constant<int, 0>{});
   };
   if (pack.num_gs <= 1) {
     if (pack.num_accum >= 3) {

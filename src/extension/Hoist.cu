@@ -8,6 +8,7 @@
 #include "GSInlineKernels.cuh"
 #include "extension/HoistFusedBSGS.cuh"
 #include "HoistGiantTail.cuh"
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
 
@@ -45,6 +46,62 @@ bool HoistGsParallelEnabled() {
 namespace cheddar {
 namespace kernel {
 
+// In bit-reversed order the odd Galois multiplier permutes the
+// high five bits within one warp. Both sides of the permutation are
+// therefore coalesced. Keep one accumulator per CT in registers and
+// reuse each key coefficient across the batch without a shared tile.
+template <int kBatch, int kDigits, bool kAccum = true>
+__global__ void GiantStoredBatchPermuteAddKernel(
+    const uint32_t *primes, const int32_t *inv_primes, int num_q,
+    const __grid_constant__ GiantSeededBatchPack<kBatch> pack) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  const int log_degree = cm_log_degree();
+  const int limb = i >> log_degree;
+  const uint32_t q = primes[limb];
+  const int32_t qi = inv_primes[limb];
+  const bool aux = (limb >= num_q);
+  const int k = i + (aux ? pack.key_extra : 0);
+  const int k_a = i + (aux ? pack.ax_extra : 0);
+  const uint32_t x = i & ((1u << log_degree) - 1u);
+  const uint32_t rev = basic::BitReverse(x, log_degree + 1) + 1;
+  const int out = (limb << log_degree) +
+      basic::BitReverse(rev * pack.galois - 1, log_degree + 1);
+  uint64_t rb_acc[kBatch]{}, ra_acc[kBatch]{};
+#pragma unroll
+  for (int d = 0; d < kDigits; ++d) {
+    const uint32_t kb = basic::StreamingLoad(pack.key_b[d] + k);
+    const uint32_t ka = basic::StreamingLoad(pack.key_a[d] + k_a);
+    const int d_abs = pack.digit_offset + d;
+    const bool in_orig =
+        (d_abs < pack.orig_beta && limb >= pack.orig_start[d_abs] &&
+         limb < pack.orig_end[d_abs]);
+#pragma unroll
+    for (int b = 0; b < kBatch; ++b) {
+      const uint32_t *m_ptr =
+          (in_orig && pack.orig_ptr[b] != nullptr) ? pack.orig_ptr[b]
+                                                    : pack.modup[b][d];
+      const uint32_t m = m_ptr[i];
+      rb_acc[b] += static_cast<uint64_t>(m) * kb;
+      ra_acc[b] += static_cast<uint64_t>(m) * ka;
+    }
+  }
+#pragma unroll
+  for (int b = 0; b < kBatch; ++b) {
+    uint32_t rb = basic::ReduceMontgomeryU64(rb_acc[b], q, qi);
+    uint32_t ra = basic::ReduceMontgomeryU64(ra_acc[b], q, qi);
+    if (pack.ct_bx[b] != nullptr) {
+      rb = basic::Add(rb, pack.ct_bx[b][i], q);
+    }
+    if constexpr (kAccum) {
+      pack.dst_b[b][out] = basic::Add(rb, pack.dst_b[b][out], q);
+      pack.dst_a[b][out] = basic::Add(ra, pack.dst_a[b][out], q);
+    } else {
+      pack.dst_b[b][out] = rb;
+      pack.dst_a[b][out] = ra;
+    }
+  }
+}
+
 // Four adjacent coefficients share a limb and use the same digit slice.
 template <bool accumulate>
 __global__ void GiantStoredPermuteAdd4(
@@ -56,6 +113,7 @@ __global__ void GiantStoredPermuteAdd4(
   const int limb = i >> log_degree;
   if (limb >= pack.num_total) return;
   const int key_i = i + (limb >= pack.num_q ? pack.key_extra : 0);
+  const int ax_i = i + (limb >= pack.num_q ? pack.ax_extra : 0);
   const uint32_t q = primes[limb];
   const int32_t qi = inv_primes[limb];
   uint4 rb = {}, ra = {};
@@ -67,7 +125,7 @@ __global__ void GiantStoredPermuteAdd4(
       src = pack.original_slices.Select(pack.digit_offset + d, limb, src);
     const uint4 m = *reinterpret_cast<const uint4 *>(src + i);
     const uint4 kb = *reinterpret_cast<const uint4 *>(pack.key_b[d] + key_i);
-    const uint4 ka = *reinterpret_cast<const uint4 *>(pack.key_a[d] + key_i);
+    const uint4 ka = *reinterpret_cast<const uint4 *>(pack.key_a[d] + ax_i);
 #pragma unroll
     for (int l = 0; l < 4; ++l) {
       const uint32_t mv = l == 0 ? m.x : l == 1 ? m.y : l == 2 ? m.z : m.w;
@@ -1750,6 +1808,64 @@ void HoistHandler<word>::EvaluateMinKSGiantStep(
   context->Rescale(res, accum);
 }
 
+namespace {
+// Single and batched kernels use identical rotation, digit and limb offsets.
+// In particular the seed counter is independent of the ciphertext lane.
+template <class Pack, class Plaintexts>
+void FillSeededBSGS(Pack &pack, const Parameter<uint32_t> &param,
+                    const EvkMap<uint32_t> &evk_map,
+                    const std::set<int> &bs_indices,
+                    const std::vector<int> &gs_indices,
+                    const Plaintexts &plaintexts) {
+  const int degree = param.degree_;
+  const size_t offset = static_cast<size_t>(pack.prime_offset) * degree;
+  int baby = 0;
+  for (int rotation : bs_indices) {
+    if (rotation == 0) {
+      pack.zero_index = baby;
+    } else {
+      AssertTrue(rotation > 0 && rotation < degree / 2,
+                 "Fused BSGS: invalid baby rotation");
+      const auto &key = evk_map.GetRotationKey(rotation);
+      pack.galois[baby] = param.GetGaloisFactor(rotation);
+      pack.key_extra[baby] =
+          (key.GetNP().GetNumQ() - pack.prime_offset - pack.num_q) * degree;
+      if (key.IsSeeded()) std::copy_n(key.Seed(), 8, pack.seeds[baby]);
+      for (int k = 0; k < pack.num_accum; ++k)
+        pack.key_b[baby * kernel::kFusedMaxKM + k] =
+            key.bx_[pack.digit_offset + k].data() + offset;
+    }
+    for (int g = 0; g < pack.num_gs; ++g) {
+      const auto &pts = plaintexts.at(gs_indices[g]);
+      const auto it = pts.find(rotation);
+      if (it != pts.end())
+        pack.plaintext[baby * pack.num_gs + g] = it->second.mx_.data();
+    }
+    ++baby;
+  }
+}
+
+template <int kBatch>
+void FillStoredAx(kernel::BSGSBatchPack<kBatch> &pack,
+                  const EvkMap<uint32_t> &keys, const std::set<int> &rotations,
+                  int degree) {
+  const size_t offset = static_cast<size_t>(pack.prime_offset) * degree;
+  int baby = 0;
+  for (int rot : rotations) {
+    if (rot != 0) {
+      const auto &ax = keys.GetRotationKey(rot).HoistAx();
+      pack.ax_extra[baby] = static_cast<int>(ax.front().size()) -
+                            (pack.prime_offset + pack.num_total) * degree;
+      AssertTrue(pack.ax_extra[baby] >= 0, "Hoist ax basis too small");
+      for (int k = 0; k < pack.num_accum; ++k)
+        pack.key_a[baby * kernel::kFusedMaxKM + k] =
+            ax[pack.digit_offset + k].data() + offset;
+    }
+    ++baby;
+  }
+}
+}  // namespace
+
 template <typename word>
 void HoistHandler<word>::EvaluateFusedBSGS(ConstContextPtr<word> context,
                                            Ct &res, const Ct &input,
@@ -1772,11 +1888,18 @@ void HoistHandler<word>::EvaluateFusedBSGS(ConstContextPtr<word> context,
   AssertTrue(num_digits >= 1 && num_digits <= kernel::kFusedMaxKM,
              "Fused BSGS: unsupported live digit count");
 
+  const bool direct_layout = std::is_same_v<word, uint32_t> &&
+      (num_digits == 2 || num_digits == 4) &&
+      num_bs <= kernel::BSGSBatchPack<1>::kMaxBS &&
+      (num_gs == 1 || num_gs == 2 || num_gs == 4) && degree % 128 == 0;
+  const size_t min_ax_elems =
+      static_cast<size_t>(prime_offset + num_q + num_p) * degree;
   bool all_stored = true;
   for (int rotation : bs_indices_) {
     if (rotation == 0) continue;
     const auto &key = evk_map.GetRotationKey(rotation);
-    if (!key.HasResidentAx()) {
+    if (!key.HasHoistAx(beta, min_ax_elems) ||
+        (!direct_layout && key.HoistAx().front().size() != key.bx_.front().size())) {
       all_stored = false;
       break;
     }
@@ -1793,13 +1916,23 @@ void HoistHandler<word>::EvaluateFusedBSGS(ConstContextPtr<word> context,
     modup_views.push_back(modup.back().View(num_p * degree));
   }
 
+  const bool direct =
+      std::is_same_v<word, uint32_t> && all_stored && direct_layout;
+  const bool fuse_pseudo =
+      std::is_same_v<word, uint32_t> && (!all_stored || direct_layout);
   const bool has_bs_zero = (bs_indices_.count(0) != 0);
   Ct baby_zero;
   Dv pseudo_b_only;
   const word *pseudo_b_ptr = nullptr;
   const word *baby0_b_ptr = nullptr;
   const word *baby0_a_ptr = nullptr;
-  if (has_bs_zero) {
+  if (fuse_pseudo) {
+    pseudo_b_ptr = input.bx_.data();
+    if (has_bs_zero) {
+      baby0_b_ptr = input.bx_.data();
+      baby0_a_ptr = input.ax_.data();
+    }
+  } else if (has_bs_zero) {
     baby_zero.ModifyNP(modup_np);
     baby_zero.SetScale(input.GetScale());
     baby_zero.SetNumSlots(input.GetNumSlots());
@@ -1825,22 +1958,26 @@ void HoistHandler<word>::EvaluateFusedBSGS(ConstContextPtr<word> context,
       mod_switcher.ModUp(modup_views, input.AxConstView());
     }
   };
-  auto run_pseudo = [&]() {
-    if (has_bs_zero) {
-      auto views = baby_zero.ViewVector();
-      context->elem_handler_.PseudoModUpZeroExtend(
-          views, modup_np, input.ConstViewVector(0, true), p_prod_view);
-    } else {
-      std::vector<DvView<word>> views{pseudo_b_only.View(num_p * degree)};
-      context->elem_handler_.PseudoModUpZeroExtend(
-          views, modup_np, {input.BxConstView()}, p_prod_view);
-    }
-  };
-  if (HoistModUpParallelEnabled()) {
-    gpu::parallel(run_modup, run_pseudo);
-  } else {
+  if (fuse_pseudo) {
     run_modup();
-    run_pseudo();
+  } else {
+    auto run_pseudo = [&]() {
+      if (has_bs_zero) {
+        auto views = baby_zero.ViewVector();
+        context->elem_handler_.PseudoModUpZeroExtend(
+            views, modup_np, input.ConstViewVector(0, true), p_prod_view);
+      } else {
+        std::vector<DvView<word>> views{pseudo_b_only.View(num_p * degree)};
+        context->elem_handler_.PseudoModUpZeroExtend(
+            views, modup_np, {input.BxConstView()}, p_prod_view);
+      }
+    };
+    if (HoistModUpParallelEnabled()) {
+      gpu::parallel(run_modup, run_pseudo);
+    } else {
+      run_modup();
+      run_pseudo();
+    }
   }
 
   const Pt &first_pt = hoist_pt_map_.at(gs_indices_.front()).begin()->second;
@@ -1862,7 +1999,40 @@ void HoistHandler<word>::EvaluateFusedBSGS(ConstContextPtr<word> context,
   const int total_size = modup_np.GetNumTotal() * degree;
   const cudaStream_t stream = ActiveStream();
 
-  if (all_stored) {
+  if constexpr (std::is_same_v<word, uint32_t>) {
+    if (direct) {
+      kernel::BSGSBatchPack<1> pack{};
+      pack.log_stride = plaintext_log_stride_;
+      pack.num_bs = num_bs;
+      pack.num_gs = num_gs;
+      pack.num_accum = num_digits;
+      pack.num_q = num_q;
+      pack.num_total = modup_np.GetNumTotal();
+      pack.prime_offset = prime_offset;
+      pack.digit_offset = first_digit;
+      pack.zero_index = -1;
+      pack.p_prod = p_prod_view.data();
+      auto &io = pack.ct[0];
+      io.baby0_b = baby0_b_ptr;
+      io.baby0_a = baby0_a_ptr;
+      io.pseudo_b = pseudo_b_ptr;
+      io.original = original_slices.original;
+      pack.orig_beta = (original_slices.original != nullptr) ? original_slices.beta : 0;
+      for (int d = 0; d < 8; ++d) {
+        pack.orig_start[d] = original_slices.start[d];
+        pack.orig_end[d] = original_slices.end[d];
+      }
+      for (int k = 0; k < num_digits; ++k) io.modup[k] = modup[first_digit + k].data();
+      for (int g = 0; g < num_gs; ++g) {
+        io.dst_b[g] = accum.at(gs_indices_[g]).bx_.data();
+        io.dst_a[g] = accum.at(gs_indices_[g]).ax_.data();
+      }
+      FillSeededBSGS(pack, param, evk_map, bs_indices_, gs_indices_, hoist_pt_map_);
+      FillStoredAx(pack, evk_map, bs_indices_, degree);
+      kernel::LaunchStoredBatch(pack, primes, inv_primes, total_size, stream);
+    }
+  }
+  if (!direct && all_stored) {
     kernel::BSGSWarpStoredPack<word> ptrs{};
     ptrs.log_stride = plaintext_log_stride_;
     ptrs.digit_offset = first_digit;
@@ -1888,7 +2058,7 @@ void HoistHandler<word>::EvaluateFusedBSGS(ConstContextPtr<word> context,
           ptrs.key_b[b * kernel::kFusedMaxKM + k] =
               key.bx_[first_digit + k].data() + key_offset;
           ptrs.key_a[b * kernel::kFusedMaxKM + k] =
-              key.ResidentAx()[first_digit + k].data() + key_offset;
+              key.HoistAx()[first_digit + k].data() + key_offset;
         }
       }
       for (int g = 0; g < num_gs; ++g) {
@@ -1902,7 +2072,7 @@ void HoistHandler<word>::EvaluateFusedBSGS(ConstContextPtr<word> context,
         ptrs, num_bs, num_gs, num_digits, primes, inv_primes, num_q,
         modup_np.GetNumTotal(), degree, pseudo_b_ptr, baby0_a_ptr, total_size,
         use_original_slices, stream);
-  } else {
+  } else if (!direct) {
     if constexpr (std::is_same_v<word, uint32_t>) {
       kernel::BSGSSeededPack pack{};
       pack.log_stride = plaintext_log_stride_;
@@ -1917,6 +2087,7 @@ void HoistHandler<word>::EvaluateFusedBSGS(ConstContextPtr<word> context,
       pack.baby0_b = baby0_b_ptr;
       pack.baby0_a = baby0_a_ptr;
       pack.pseudo_b = pseudo_b_ptr;
+      pack.p_prod = p_prod_view.data();
       if (use_original_slices) pack.original_slices = original_slices;
       for (int k = 0; k < num_digits; ++k) {
         pack.modup[k] = modup[first_digit + k].data();
@@ -1925,31 +2096,8 @@ void HoistHandler<word>::EvaluateFusedBSGS(ConstContextPtr<word> context,
         pack.dst_b[g] = accum.at(gs_indices_[g]).bx_.data();
         pack.dst_a[g] = accum.at(gs_indices_[g]).ax_.data();
       }
-      int b = 0;
-      for (int rotation : bs_indices_) {
-        if (rotation == 0) {
-          pack.zero_index = b;
-        } else {
-          AssertTrue(rotation > 0 && rotation < degree / 2,
-                     "Fused BSGS: invalid baby rotation");
-          const auto &key = evk_map.GetRotationKey(rotation);
-          const size_t key_offset = static_cast<size_t>(prime_offset) * degree;
-          pack.galois[b] = param.GetGaloisFactor(rotation);
-          pack.key_extra[b] =
-              (key.GetNP().GetNumQ() - prime_offset - num_q) * degree;
-          for (int w = 0; w < 8; ++w) pack.seeds[b][w] = key.Seed()[w];
-          for (int k = 0; k < num_digits; ++k) {
-            pack.key_b[b * kernel::kFusedMaxKM + k] =
-                key.bx_[first_digit + k].data() + key_offset;
-          }
-        }
-        for (int g = 0; g < num_gs; ++g) {
-          const auto &pts = hoist_pt_map_.at(gs_indices_[g]);
-          const auto it = pts.find(rotation);
-          if (it != pts.end()) pack.plaintext[b * num_gs + g] = it->second.mx_.data();
-        }
-        ++b;
-      }
+      FillSeededBSGS(pack, param, evk_map, bs_indices_, gs_indices_,
+                     hoist_pt_map_);
       kernel::LaunchBSGSFusedSeeded(pack, primes, inv_primes,
                                     param.GetMuPrimesPtr(modup_np), total_size,
                                     use_original_slices, stream);
@@ -2027,7 +2175,7 @@ void HoistHandler<word>::FinishGiantStep(
     mod_switcher.ModDownBatch(batched_moddown_destinations.data(),
                               moddown_sources.data(),
                               static_cast<int>(nonzero_gs_indices.size()),
-                              stream);
+                              stream, context->BootHoistL2Bytes());
   }
 
   const bool use_original_slices = CanUseHoistOriginalSlices<word>(
@@ -2049,7 +2197,10 @@ void HoistHandler<word>::FinishGiantStep(
       }
       const auto &key = evk_map.GetRotationKey(gs_idx);
       context->MaybePromoteHotEvk(key, /*priority=*/true);
-      if (!((key.IsSeeded() && !key.HasResidentAx()) || key.HasResidentAx())) {
+      // Single-CT giant steps are HBM-limited when reading extra ax_ bytes;
+      // use seeded ChaCha20 unless full resident ax_ is already active.
+      const bool has_ax = key.HasResidentAx();
+      if (!((key.IsSeeded() && !has_ax) || has_ax)) {
         all_tail_eligible = false;
         break;
       }
@@ -2100,7 +2251,8 @@ void HoistHandler<word>::FinishGiantStep(
           } else {
             mod_switcher.ModUp(lane_modup_view[lane], moddown_view);
           }
-          if (key.IsSeeded() && !key.HasResidentAx()) {
+          const bool lane_has_ax = key.HasResidentAx();
+          if (key.IsSeeded() && !lane_has_ax) {
             kernel::GiantTailPack pack{};
             pack.count = beta - offset;
             pack.num_total = np.GetNumTotal();
@@ -2153,6 +2305,7 @@ void HoistHandler<word>::FinishGiantStep(
             pack.prime_offset = prime_offset;
             pack.key_extra =
                 key.BxConstView(0, prime_offset).QSize() - num_q * degree;
+            pack.ax_extra = pack.key_extra;
             pack.ct_bx = ct.BxConstView().data();
             pack.galois = context->param_.GetGaloisFactor(degree / 2 - gs_idx);
             if (use_original_slices) {
@@ -2256,11 +2409,11 @@ void HoistHandler<word>::FinishGiantStep(
           tmp_modup_view, moddown_view, stream);
     else
       mod_switcher.ModUp(tmp_modup_view, moddown_view);
+    const bool seq_has_ax = key.HasResidentAx();
     bool use_tail = false;
     if constexpr (std::is_same_v<word, uint32_t>) {
       use_tail = can_fuse && beta <= 5 && gs_idx > 0 && gs_idx < degree / 2 &&
-                 ((key.IsSeeded() && !key.HasResidentAx()) ||
-                  key.HasResidentAx());
+                 ((key.IsSeeded() && !seq_has_ax) || seq_has_ax);
     }
     if constexpr (std::is_same_v<word, uint32_t>) {
       if (use_tail) {
@@ -2269,7 +2422,7 @@ void HoistHandler<word>::FinishGiantStep(
         const dim3 block(256);
         const dim3 grid4((total + 4 * block.x - 1) / (4 * block.x));
         const dim3 grid8((total + 8 * block.x - 1) / (8 * block.x));
-        if (key.IsSeeded() && !key.HasResidentAx()) {
+        if (key.IsSeeded() && !seq_has_ax) {
           kernel::GiantTailPack pack{};
           pack.count = beta - offset;
           pack.num_total = np.GetNumTotal();
@@ -2330,6 +2483,7 @@ void HoistHandler<word>::FinishGiantStep(
           pack.prime_offset = prime_offset;
           pack.key_extra = key.BxConstView(0, prime_offset).QSize() -
                            num_q * degree;
+          pack.ax_extra = pack.key_extra;
           pack.ct_bx = ct.BxConstView().data();
           pack.galois = context->param_.GetGaloisFactor(degree / 2 - gs_idx);
           if (use_original_slices) {
@@ -2438,14 +2592,10 @@ void HoistHandler<word>::Evaluate(ConstContextPtr<word> context, Ct &res,
       }
       const auto &key = evk_map.GetRotationKey(rotation);
       context->MaybePromoteHotEvk(key, /*priority=*/true);
-      if (key.HasResidentAx()) {
+      if (!key.HasResidentAx()) all_stored = false;
+      // A partially promoted group can still regenerate every dense seed.
+      if (!key.IsSeeded() || key.Seed() == nullptr || key.IsBxPacked())
         all_seeded_dense = false;
-      } else {
-        all_stored = false;
-        if (!key.IsSeeded() || key.Seed() == nullptr || key.IsBxPacked()) {
-          all_seeded_dense = false;
-        }
-      }
     }
     if (valid_rotations && (all_stored || all_seeded_dense)) {
       EvaluateFusedBSGS(context, res, input, evk_map);
@@ -2477,7 +2627,6 @@ void HoistHandler<word>::EvaluateBatch(ConstContextPtr<word> context,
     if (B < 2 || min_ks || !kOptimizeAutomorphism || !kFuseBSKeyMult ||
         !kFuseGSPAccum || context->param_.degree_ % 1024 != 0 ||
         (bs_indices_.size() == 1 && *bs_indices_.begin() == 0) ||
-        (gs_indices_.size() == 1 && gs_indices_.at(0) == 0) ||
         !bs_indices_.count(0) || bs_indices_.size() > 16 ||
         gs_indices_.size() > 16 || bs_indices_.size() > (1u << max_log_bs_)) {
       fallback();
@@ -2526,20 +2675,40 @@ void HoistHandler<word>::EvaluateBatch(ConstContextPtr<word> context,
       return;
     }
 
-    static const int cts_tile_cfg = []() -> int {
-      const char *v = std::getenv("CHEDDAR_BOOT_HOIST_BATCH_CTS");
-      if (!v || v[0] == '\0') return 1;
-      int t = std::atoi(v);
-      return (t == 1 || t == 2 || t == 4) ? t : 1;
-    }();
-    static const int stc_tile_cfg = []() -> int {
-      const char *v = std::getenv("CHEDDAR_BOOT_HOIST_BATCH_STC");
-      if (!v || v[0] == '\0') return 1;
-      int t = std::atoi(v);
-      return (t == 1 || t == 2 || t == 4) ? t : 1;
-    }();
-    const int max_tile = (pt_level_ >= 20) ? cts_tile_cfg : stc_tile_cfg;
-    if (max_tile <= 1) {
+    // An explicit width of one keeps the single-CT fused reference path.
+    // Only enable automatic tiling for layouts supported by split-V.
+    const bool fuse_batch = compact_plaintexts_.empty() &&
+                            CanFuseBSGS(context->param_, input_np) &&
+                            (gs_indices_.size() == 1 || gs_indices_.size() == 2 ||
+                             gs_indices_.size() == 4);
+    const size_t min_bs_ax_elems =
+        static_cast<size_t>(prime_offset + num_q + num_p) * degree;
+    const size_t l2_bytes = fuse_batch ? context->BootHoistL2Bytes() : 0;
+    bool stored = num_accum == 2 || num_accum == 4;
+    bool seeded = true;
+    if (fuse_batch) {
+      for (int rot : bs_indices_) {
+        if (rot == 0) continue;
+        const auto &key = evk_map.GetRotationKey(rot);
+        context->MaybePromoteHotEvk(key, /*priority=*/true);
+        stored &= key.HasHoistAx(beta, min_bs_ax_elems);
+        seeded &= key.IsSeeded() && key.Seed() != nullptr && !key.IsBxPacked();
+      }
+      if (!stored && !seeded) {
+        fallback();
+        return;
+      }
+    } else if (gs_indices_.size() == 1 && gs_indices_.front() == 0) {
+      fallback();
+      return;
+    }
+    const char *tile = std::getenv(pt_level_ >= 20
+                                      ? "CHEDDAR_BOOT_HOIST_BATCH_CTS"
+                                      : "CHEDDAR_BOOT_HOIST_BATCH_STC");
+    const int max_tile = tile && *tile
+                             ? std::atoi(tile)
+                             : (fuse_batch ? (stored ? 8 : 4) : 1);
+    if (max_tile != 2 && max_tile != 4 && max_tile != 8) {
       fallback();
       return;
     }
@@ -2600,150 +2769,223 @@ void HoistHandler<word>::EvaluateBatch(ConstContextPtr<word> context,
       }
       std::vector<ModUpOriginalSlices<word>> slices;
       mod_switcher.ModUpForHoistBatch(tmp_modup_views, src_ax_views, slices,
-                                      stream);
+                                      stream, l2_bytes);
 
-      // 2. Allocate baby-step maps + baby[0] PseudoModUpZeroExtend.
-      std::vector<std::map<int, Ct>> bs(kBatch);
-      for (int b = 0; b < kBatch; ++b) {
-        const Ct &in_ct = *inputs[base + b];
-        Ct &b0 = bs[b].try_emplace(0, q_p_np).first->second;
-        b0.SetScale(input_scale);
-        b0.SetNumSlots(input_num_slots);
-        auto b0_views = b0.ViewVector();
-        context->elem_handler_.PseudoModUpZeroExtend(
-            b0_views, q_p_np, in_ct.ConstViewVector(0, true), p_prod_view);
-        for (int rot : bs_rotations) {
-          Ct &r_ct = bs[b].try_emplace(rot, q_p_np).first->second;
-          r_ct.SetScale(input_scale);
-          r_ct.SetNumSlots(input_num_slots);
-        }
-      }
-
-      // 3. Batched baby-step key-switch (loads EVK bx + ChaCha12 ONCE across kBatch).
-      kernel::SeededBSBatchPack<kBatch> base_bs_pack{};
-      base_bs_pack.digit_offset = num_accum_offset;
-      base_bs_pack.prime_offset = prime_offset;
-      for (int b = 0; b < kBatch; ++b) {
-        base_bs_pack.pseudo_b[b] = bs[b].at(0).bx_.data();
-        base_bs_pack.original_slices[b] = slices[b];
-        for (int j = 0; j < num_accum; ++j)
-          base_bs_pack.modup[b][j] = tmp_modup[b][j + num_accum_offset].data();
-      }
-      const int total_bs_rots = static_cast<int>(bs_rotations.size());
-      for (int rot_off = 0; rot_off < total_bs_rots; rot_off += 8) {
-        const int batch_rots = std::min(8, total_bs_rots - rot_off);
-        kernel::SeededBSBatchPack<kBatch> pack = base_bs_pack;
-        for (int k = 0; k < batch_rots; ++k) {
-          const int rot = bs_rotations[rot_off + k];
-          const Evk &rkey = evk_map.GetRotationKey(rot);
-          context->MaybePromoteHotEvk(rkey, /*priority=*/true);
-          const bool has_ax = rkey.HasResidentAx();
-          pack.key_extra[k] =
-              (rkey.GetNP().GetNumQ() - prime_offset - num_q) * degree;
-          pack.galois[k] = context->param_.GetGaloisFactor(degree / 2 - rot);
-          pack.bx_packed_meta[k] = has_ax ? nullptr : rkey.BxPackedMetaPtr();
-          if (!has_ax && rkey.IsSeeded() && rkey.Seed() != nullptr) {
-            for (int w = 0; w < 8; ++w) pack.seeds[k][w] = rkey.Seed()[w];
-          }
-          for (int j = 0; j < num_accum; ++j) {
-            pack.key_b[k][j] =
-                (!has_ax && rkey.IsBxPacked())
-                    ? rkey.bx_packed_[j + num_accum_offset].data()
-                    : (rkey.bx_[j + num_accum_offset].data() +
-                       static_cast<size_t>(prime_offset) * degree);
-            pack.key_a[k][j] =
-                has_ax ? (rkey.ResidentAx()[j + num_accum_offset].data() +
-                          static_cast<size_t>(prime_offset) * degree)
-                       : nullptr;
-          }
-          for (int b = 0; b < kBatch; ++b) {
-            pack.dst_bx[b][k] = bs[b].at(rot).bx_.data();
-            pack.dst_ax[b][k] = bs[b].at(rot).ax_.data();
+      // 2. Allocate baby-step maps + baby[0] PseudoModUpZeroExtend only for
+      //    the unfused fallback path; fused BSGS multiplies p_prod on the fly.
+      std::vector<std::map<int, Ct>> bs;
+      if (!fuse_batch) {
+        bs.resize(kBatch);
+        for (int b = 0; b < kBatch; ++b) {
+          const Ct &in_ct = *inputs[base + b];
+          Ct &b0 = bs[b].try_emplace(0, q_p_np).first->second;
+          b0.SetScale(input_scale);
+          b0.SetNumSlots(input_num_slots);
+          auto b0_views = b0.ViewVector();
+          context->elem_handler_.PseudoModUpZeroExtend(
+              b0_views, q_p_np, in_ct.ConstViewVector(0, true), p_prod_view);
+          for (int rot : bs_rotations) {
+            Ct &r_ct = bs[b].try_emplace(rot, q_p_np).first->second;
+            r_ct.SetScale(input_scale);
+            r_ct.SetNumSlots(input_num_slots);
           }
         }
-        auto launch_bs = [&](auto pad_tag) {
-          constexpr int kPad = decltype(pad_tag)::value;
-          kernel::BSSeededBatchKernel<kBatch, kPad, true, kWarps>
-              <<<bs_blocks, kThreads, bs_smem, stream>>>(
-                  num_accum, batch_rots, primes, inv_primes, mu_primes, num_q,
-                  pack);
-        };
-        if (num_accum == 1) launch_bs(std::integral_constant<int, 1>{});
-        else if (num_accum <= 2) launch_bs(std::integral_constant<int, 2>{});
-        else if (num_accum <= 4) launch_bs(std::integral_constant<int, 4>{});
-        else launch_bs(std::integral_constant<int, 5>{});
       }
 
-      // Free baby ModUp scratch before allocating GS accumulators.
-      tmp_modup_views.clear();
-      tmp_modup.clear();
-      slices.clear();
-
-      // 4. Batched GS plaintext multiplication & accumulation (1 launch for kBatch).
       std::vector<std::map<int, Ct>> accum(kBatch);
       const Pt &first_pt = hoist_pt_map_.at(gs_indices_.front()).begin()->second;
       const double gs_scale = input_scale * first_pt.GetScale();
-      for (int b = 0; b < kBatch; ++b) {
-        for (int gs_idx : gs_indices_) {
-          Ct &a = accum[b].try_emplace(gs_idx, q_p_np).first->second;
-          a.SetScale(gs_scale);
-          a.SetNumSlots(out_num_slots);
-        }
-      }
-      auto launch_gs_chunk = [&](auto bs_pad_tag) {
-        constexpr int kMaxBs = decltype(bs_pad_tag)::value;
-        constexpr int kMaxGs = 8;
-        const dim3 gs_block(128);
-        const dim3 gs_grid((num_primes * degree + gs_block.x - 1) / gs_block.x,
-                           1, kBatch);
-        for (int gs_off = 0; gs_off < num_gs; gs_off += kMaxGs) {
-          const int gs_chunk = std::min(kMaxGs, num_gs - gs_off);
-          kernel::GSInlineBatchPointers<word, kBatch, kMaxBs, kMaxGs> ptrs{};
-          int b_idx = 0;
-          for (int bs_idx : bs_indices_) {
-            for (int b = 0; b < kBatch; ++b) {
-              ptrs.bx[b][b_idx] = bs[b].at(bs_idx).bx_.data();
-              ptrs.ax[b][b_idx] = bs[b].at(bs_idx).ax_.data();
-            }
-            ++b_idx;
+      auto allocate_accum = [&] {
+        for (auto &by_gs : accum) {
+          for (int gs_idx : gs_indices_) {
+            Ct &a = by_gs.try_emplace(gs_idx, q_p_np).first->second;
+            a.SetScale(gs_scale);
+            a.SetNumSlots(out_num_slots);
           }
-          for (int k = 0; k < gs_chunk; ++k) {
-            const int gs_idx = gs_indices_[gs_off + k];
-            const auto &pt_map = hoist_pt_map_.at(gs_idx);
-            int j = 0;
-            for (int bs_idx : bs_indices_) {
-              const int entry = k * num_bs + j;
-              if (plaintext_log_stride_ > 0) {
-                auto it = pt_map.find(bs_idx);
-                ptrs.mx[entry] = (it == pt_map.end()) ? nullptr : it->second.mx_.data();
-                ptrs.mx_shifts[entry] = static_cast<uint8_t>(plaintext_log_stride_);
-              } else {
-                const auto compact = compact_plaintexts_.find({gs_idx, bs_idx});
-                if (compact != compact_plaintexts_.end()) {
-                  ptrs.mx[entry] = compact->second.values.data();
-                  ptrs.mx_shifts[entry] = static_cast<uint8_t>(compact->second.shift);
-                } else {
-                  auto it = pt_map.find(bs_idx);
-                  ptrs.mx[entry] = (it == pt_map.end()) ? nullptr : it->second.mx_.data();
-                  ptrs.mx_shifts[entry] = 0;
-                }
-              }
-              ++j;
-            }
-            for (int b = 0; b < kBatch; ++b) {
-              ptrs.dst_bx[b][k] = accum[b].at(gs_idx).bx_.data();
-              ptrs.dst_ax[b][k] = accum[b].at(gs_idx).ax_.data();
-            }
-          }
-          kernel::GSFusedPipelineBatchKernel<word, kBatch, kMaxBs, 1, 2, kMaxGs>
-              <<<gs_grid, gs_block, 0, stream>>>(ptrs, num_bs, gs_chunk, primes,
-                                                 inv_primes);
         }
       };
-      if (num_bs <= 8) {
-        launch_gs_chunk(std::integral_constant<int, 8>{});
-      } else {
-        launch_gs_chunk(std::integral_constant<int, 16>{});
+      // The fused path produces the GS accumulators directly. No rotated
+      // baby ciphertexts are materialized or read back from global memory.
+      if (fuse_batch) {
+        allocate_accum();
+        kernel::BSGSBatchPack<kBatch> pack{};
+        pack.log_stride = plaintext_log_stride_;
+        pack.num_bs = num_bs;
+        pack.num_gs = num_gs;
+        pack.num_accum = num_accum;
+        pack.num_q = num_q;
+        pack.num_total = num_primes;
+        pack.prime_offset = prime_offset;
+        pack.digit_offset = num_accum_offset;
+        pack.p_prod = p_prod_view.data();
+        pack.orig_beta = (slices[0].original != nullptr) ? slices[0].beta : 0;
+        for (int d = 0; d < 8; ++d) {
+          pack.orig_start[d] = slices[0].start[d];
+          pack.orig_end[d] = slices[0].end[d];
+        }
+        for (int c = 0; c < kBatch; ++c) {
+          auto &io = pack.ct[c];
+          const Ct &in_ct = *inputs[base + c];
+          io.baby0_b = io.pseudo_b = in_ct.bx_.data();
+          io.baby0_a = in_ct.ax_.data();
+          io.original = slices[c].original;
+          for (int k = 0; k < num_accum; ++k)
+            io.modup[k] = tmp_modup[c][num_accum_offset + k].data();
+          for (int g = 0; g < num_gs; ++g) {
+            Ct &out = accum[c].at(gs_indices_[g]);
+            io.dst_b[g] = out.bx_.data();
+            io.dst_a[g] = out.ax_.data();
+          }
+        }
+        FillSeededBSGS(pack, context->param_, evk_map, bs_indices_,
+                       gs_indices_, hoist_pt_map_);
+        if (stored) {
+          FillStoredAx(pack, evk_map, bs_indices_, degree);
+          kernel::LaunchStoredBatch(pack, primes, inv_primes, num_primes * degree, stream);
+        } else if constexpr (kBatch <= 4) {
+          auto launch = [&](auto gs_tag) {
+            constexpr int kGS = decltype(gs_tag)::value;
+            if (num_accum == 2)
+              kernel::BSGSFusedSeededBatchKernel<kGS, kBatch, 2>
+                  <<<num_primes * degree / 256, 128, 0, stream>>>(
+                      pack, primes, inv_primes, mu_primes);
+            else if (num_accum == 4)
+              kernel::BSGSFusedSeededBatchKernel<kGS, kBatch, 4>
+                  <<<num_primes * degree / 256, 128, 0, stream>>>(
+                      pack, primes, inv_primes, mu_primes);
+            else
+              kernel::BSGSFusedSeededBatchKernel<kGS, kBatch, 0>
+                  <<<num_primes * degree / 256, 128, 0, stream>>>(
+                      pack, primes, inv_primes, mu_primes);
+          };
+          if (num_gs == 1) launch(std::integral_constant<int, 1>{});
+          else if (num_gs == 2) launch(std::integral_constant<int, 2>{});
+          else launch(std::integral_constant<int, 4>{});
+        }
+        AssertTrue(cudaPeekAtLastError() == cudaSuccess,
+                   "Batched fused BSGS launch failed");
+        tmp_modup_views.clear();
+        tmp_modup.clear();
+        slices.clear();
+      } else if constexpr (kBatch <= 4) {
+        // 3. Batched baby-step key-switch for unfused transforms.
+        kernel::SeededBSBatchPack<kBatch> base_bs_pack{};
+        base_bs_pack.digit_offset = num_accum_offset;
+        base_bs_pack.prime_offset = prime_offset;
+        for (int b = 0; b < kBatch; ++b) {
+          base_bs_pack.pseudo_b[b] = bs[b].at(0).bx_.data();
+          base_bs_pack.original_slices[b] = slices[b];
+          for (int j = 0; j < num_accum; ++j)
+            base_bs_pack.modup[b][j] = tmp_modup[b][j + num_accum_offset].data();
+        }
+        const int total_bs_rots = static_cast<int>(bs_rotations.size());
+        for (int rot_off = 0; rot_off < total_bs_rots; rot_off += 8) {
+          const int batch_rots = std::min(8, total_bs_rots - rot_off);
+          kernel::SeededBSBatchPack<kBatch> pack = base_bs_pack;
+          for (int k = 0; k < batch_rots; ++k) {
+            const int rot = bs_rotations[rot_off + k];
+            const Evk &rkey = evk_map.GetRotationKey(rot);
+            context->MaybePromoteHotEvk(rkey, /*priority=*/true);
+            const bool has_ax = rkey.HasResidentAx();
+            pack.key_extra[k] =
+                (rkey.GetNP().GetNumQ() - prime_offset - num_q) * degree;
+            pack.galois[k] = context->param_.GetGaloisFactor(degree / 2 - rot);
+            pack.bx_packed_meta[k] = has_ax ? nullptr : rkey.BxPackedMetaPtr();
+            if (!has_ax && rkey.IsSeeded() && rkey.Seed() != nullptr) {
+              for (int w = 0; w < 8; ++w) pack.seeds[k][w] = rkey.Seed()[w];
+            }
+            for (int j = 0; j < num_accum; ++j) {
+              pack.key_b[k][j] =
+                  (!has_ax && rkey.IsBxPacked())
+                      ? rkey.bx_packed_[j + num_accum_offset].data()
+                      : (rkey.bx_[j + num_accum_offset].data() +
+                         static_cast<size_t>(prime_offset) * degree);
+              pack.key_a[k][j] =
+                  has_ax ? (rkey.ResidentAx()[j + num_accum_offset].data() +
+                            static_cast<size_t>(prime_offset) * degree)
+                         : nullptr;
+            }
+            for (int b = 0; b < kBatch; ++b) {
+              pack.dst_bx[b][k] = bs[b].at(rot).bx_.data();
+              pack.dst_ax[b][k] = bs[b].at(rot).ax_.data();
+            }
+          }
+          auto launch_bs = [&](auto pad_tag) {
+            constexpr int kPad = decltype(pad_tag)::value;
+            kernel::BSSeededBatchKernel<kBatch, kPad, true, kWarps>
+                <<<bs_blocks, kThreads, bs_smem, stream>>>(
+                    num_accum, batch_rots, primes, inv_primes, mu_primes, num_q,
+                    pack);
+          };
+          if (num_accum == 1) launch_bs(std::integral_constant<int, 1>{});
+          else if (num_accum <= 2) launch_bs(std::integral_constant<int, 2>{});
+          else if (num_accum <= 4) launch_bs(std::integral_constant<int, 4>{});
+          else launch_bs(std::integral_constant<int, 5>{});
+        }
+
+        // Release ModUp scratch before the giant steps.
+        tmp_modup_views.clear();
+        tmp_modup.clear();
+        slices.clear();
+
+        // 4. Batched GS plaintext multiplication and accumulation.
+        allocate_accum();
+        auto launch_gs_chunk = [&](auto bs_pad_tag) {
+          constexpr int kMaxBs = decltype(bs_pad_tag)::value;
+          constexpr int kMaxGs = 8;
+          const dim3 gs_block(128);
+          const dim3 gs_grid((num_primes * degree + gs_block.x - 1) / gs_block.x,
+                             1, kBatch);
+          for (int gs_off = 0; gs_off < num_gs; gs_off += kMaxGs) {
+            const int gs_chunk = std::min(kMaxGs, num_gs - gs_off);
+            kernel::GSInlineBatchPointers<word, kBatch, kMaxBs, kMaxGs> ptrs{};
+            int b_idx = 0;
+            for (int bs_idx : bs_indices_) {
+              for (int b = 0; b < kBatch; ++b) {
+                ptrs.bx[b][b_idx] = bs[b].at(bs_idx).bx_.data();
+                ptrs.ax[b][b_idx] = bs[b].at(bs_idx).ax_.data();
+              }
+              ++b_idx;
+            }
+            for (int k = 0; k < gs_chunk; ++k) {
+              const int gs_idx = gs_indices_[gs_off + k];
+              const auto &pt_map = hoist_pt_map_.at(gs_idx);
+              int j = 0;
+              for (int bs_idx : bs_indices_) {
+                const int entry = k * num_bs + j;
+                if (plaintext_log_stride_ > 0) {
+                  auto it = pt_map.find(bs_idx);
+                  ptrs.mx[entry] = (it == pt_map.end()) ? nullptr : it->second.mx_.data();
+                  ptrs.mx_shifts[entry] = static_cast<uint8_t>(plaintext_log_stride_);
+                } else {
+                  const auto compact = compact_plaintexts_.find({gs_idx, bs_idx});
+                  if (compact != compact_plaintexts_.end()) {
+                    ptrs.mx[entry] = compact->second.values.data();
+                    ptrs.mx_shifts[entry] = static_cast<uint8_t>(compact->second.shift);
+                  } else {
+                    auto it = pt_map.find(bs_idx);
+                    ptrs.mx[entry] = (it == pt_map.end()) ? nullptr : it->second.mx_.data();
+                    ptrs.mx_shifts[entry] = 0;
+                  }
+                }
+                ++j;
+              }
+              for (int b = 0; b < kBatch; ++b) {
+                ptrs.dst_bx[b][k] = accum[b].at(gs_idx).bx_.data();
+                ptrs.dst_ax[b][k] = accum[b].at(gs_idx).ax_.data();
+              }
+            }
+            kernel::GSFusedPipelineBatchKernel<word, kBatch, kMaxBs, 1, 2, kMaxGs>
+                <<<gs_grid, gs_block, 0, stream>>>(ptrs, num_bs, gs_chunk, primes,
+                                                   inv_primes);
+          }
+        };
+        if (num_bs <= 8) {
+          launch_gs_chunk(std::integral_constant<int, 8>{});
+        } else {
+          launch_gs_chunk(std::integral_constant<int, 16>{});
+        }
+
       }
 
       // Free baby steps before giant-step ModDown/ModUp.
@@ -2779,7 +3021,7 @@ void HoistHandler<word>::EvaluateBatch(ConstContextPtr<word> context,
           }
         }
         mod_switcher.ModDownBatch(md_dst.data(), md_src.data(),
-                                  static_cast<int>(total_md), stream);
+                                  static_cast<int>(total_md), stream, l2_bytes);
 
         std::vector<std::vector<Dv>> gs_modup(kBatch);
         std::vector<std::vector<DvView<word>>> gs_modup_views(kBatch);
@@ -2802,51 +3044,123 @@ void HoistHandler<word>::EvaluateBatch(ConstContextPtr<word> context,
           }
           std::vector<ModUpOriginalSlices<word>> gs_slices;
           mod_switcher.ModUpForHoistBatch(gs_modup_views, md_views, gs_slices,
-                                          stream);
+                                          stream, l2_bytes);
 
           const Evk &gkey = evk_map.GetRotationKey(gs_idx);
           context->MaybePromoteHotEvk(gkey, /*priority=*/true);
-          const bool has_ax = gkey.HasResidentAx();
-          kernel::GiantSeededBatchPack<kBatch> gpack{};
-          gpack.count = num_accum;
-          gpack.num_total = num_primes;
-          gpack.prime_offset = prime_offset;
-          gpack.polynomial_offset = num_accum_offset;
-          gpack.digit_offset = num_accum_offset;
-          gpack.key_extra =
-              (gkey.GetNP().GetNumQ() - prime_offset - num_q) * degree;
-          gpack.bx_packed_meta = has_ax ? nullptr : gkey.BxPackedMetaPtr();
-          gpack.galois = context->param_.GetGaloisFactor(degree / 2 - gs_idx);
-          if (!has_ax && gkey.IsSeeded() && gkey.Seed() != nullptr) {
-            for (int w = 0; w < 8; ++w) gpack.seed.words[w] = gkey.Seed()[w];
-          }
-          for (int d = 0; d < num_accum; ++d) {
-            gpack.key_b[d] =
-                (!has_ax && gkey.IsBxPacked())
-                    ? gkey.bx_packed_[d + num_accum_offset].data()
-                    : (gkey.bx_[d + num_accum_offset].data() +
-                       static_cast<size_t>(prime_offset) * degree);
-            gpack.key_a[d] =
-                has_ax ? (gkey.ResidentAx()[d + num_accum_offset].data() +
-                          static_cast<size_t>(prime_offset) * degree)
-                       : nullptr;
-          }
-          for (int b = 0; b < kBatch; ++b) {
-            gpack.ct_bx[b] = accum[b].at(gs_idx).bx_.data();
-            gpack.dst_b[b] = final_accum[b]->bx_.data();
-            gpack.dst_a[b] = final_accum[b]->ax_.data();
-            gpack.original_slices[b] = gs_slices[b];
-            for (int d = 0; d < num_accum; ++d)
-              gpack.modup[b][d] = gs_modup[b][d + num_accum_offset].data();
-          }
-          if (first_gs) {
-            kernel::GiantSeededBatchPermuteAddKernel<kBatch, false, true, kWarps>
-                <<<bs_blocks, kThreads, bs_smem, stream>>>(
-                    primes, inv_primes, mu_primes, num_q, gpack);
+          // Support both full resident ax and compact Q-prefix/P-tail boot_ax_
+          // via separate ax_extra offset.
+          const size_t min_g_ax_elems =
+              static_cast<size_t>(prime_offset + num_primes) * degree;
+          const bool has_ax = gkey.HasHoistAx(beta, min_g_ax_elems);
+          if (has_ax && (num_accum == 2 || num_accum == 4)) {
+            kernel::GiantSeededBatchPack<kBatch> gpack{};
+            gpack.count = num_accum;
+            gpack.num_total = num_primes;
+            gpack.prime_offset = prime_offset;
+            gpack.polynomial_offset = num_accum_offset;
+            gpack.digit_offset = num_accum_offset;
+            gpack.key_extra =
+                (gkey.GetNP().GetNumQ() - prime_offset - num_q) * degree;
+            gpack.ax_extra =
+                static_cast<int>(gkey.HoistAx().front().size()) -
+                static_cast<int>(min_g_ax_elems);
+            gpack.galois = context->param_.GetGaloisFactor(degree / 2 - gs_idx);
+            gpack.orig_beta = gs_slices[0].beta;
+            for (int d = 0; d < 8; ++d) {
+              gpack.orig_start[d] = gs_slices[0].start[d];
+              gpack.orig_end[d] = gs_slices[0].end[d];
+            }
+            for (int d = 0; d < num_accum; ++d) {
+              gpack.key_b[d] = gkey.bx_[d + num_accum_offset].data() +
+                               static_cast<size_t>(prime_offset) * degree;
+              gpack.key_a[d] = gkey.HoistAx()[d + num_accum_offset].data() +
+                               static_cast<size_t>(prime_offset) * degree;
+            }
+            for (int b = 0; b < kBatch; ++b) {
+              gpack.ct_bx[b] = accum[b].at(gs_idx).bx_.data();
+              gpack.dst_b[b] = final_accum[b]->bx_.data();
+              gpack.dst_a[b] = final_accum[b]->ax_.data();
+              gpack.orig_ptr[b] = gs_slices[b].original;
+              for (int d = 0; d < num_accum; ++d)
+                gpack.modup[b][d] = gs_modup[b][d + num_accum_offset].data();
+            }
+            const int blocks = num_primes * degree / 128;
+            if (first_gs) {
+              if (num_accum == 2)
+                kernel::GiantStoredBatchPermuteAddKernel<kBatch, 2, false>
+                    <<<blocks, 128, 0, stream>>>(primes, inv_primes, num_q, gpack);
+              else
+                kernel::GiantStoredBatchPermuteAddKernel<kBatch, 4, false>
+                    <<<blocks, 128, 0, stream>>>(primes, inv_primes, num_q, gpack);
+            } else {
+              if (num_accum == 2)
+                kernel::GiantStoredBatchPermuteAddKernel<kBatch, 2, true>
+                    <<<blocks, 128, 0, stream>>>(primes, inv_primes, num_q, gpack);
+              else
+                kernel::GiantStoredBatchPermuteAddKernel<kBatch, 4, true>
+                    <<<blocks, 128, 0, stream>>>(primes, inv_primes, num_q, gpack);
+            }
           } else {
-            kernel::GiantSeededBatchPermuteAddKernel<kBatch, true, true, kWarps>
-                <<<bs_blocks, kThreads, bs_smem, stream>>>(
-                    primes, inv_primes, mu_primes, num_q, gpack);
+            // For kBatch == 8, split uncached seeded giant steps into two
+            // 4-CT launches so SMEM stays at 32 KiB.
+            constexpr int kSub = (kBatch == 8 ? 4 : kBatch);
+            constexpr int kSubWarps = (kSub == 4 ? 2 : 4);
+            constexpr int kSubThreads = kSubWarps * 32;
+            const int sub_blocks = num_primes * degree / (kSubThreads * 8);
+            const size_t sub_smem =
+                static_cast<size_t>(kSubWarps) * static_cast<size_t>(kSub) *
+                512u * sizeof(uint32_t);
+            for (int off = 0; off < kBatch; off += kSub) {
+              kernel::GiantSeededBatchPack<kSub> gpack{};
+              gpack.count = num_accum;
+              gpack.num_total = num_primes;
+              gpack.prime_offset = prime_offset;
+              gpack.polynomial_offset = num_accum_offset;
+              gpack.digit_offset = num_accum_offset;
+              gpack.key_extra =
+                  (gkey.GetNP().GetNumQ() - prime_offset - num_q) * degree;
+              gpack.ax_extra = 0;
+              gpack.bx_packed_meta = has_ax ? nullptr : gkey.BxPackedMetaPtr();
+              gpack.galois = context->param_.GetGaloisFactor(degree / 2 - gs_idx);
+              if (!has_ax && gkey.IsSeeded() && gkey.Seed() != nullptr) {
+                for (int w = 0; w < 8; ++w) gpack.seed.words[w] = gkey.Seed()[w];
+              }
+              gpack.orig_beta = gs_slices[off].beta;
+              for (int d = 0; d < 8; ++d) {
+                gpack.orig_start[d] = gs_slices[off].start[d];
+                gpack.orig_end[d] = gs_slices[off].end[d];
+              }
+              for (int d = 0; d < num_accum; ++d) {
+                gpack.key_b[d] =
+                    (!has_ax && gkey.IsBxPacked())
+                        ? gkey.bx_packed_[d + num_accum_offset].data()
+                        : (gkey.bx_[d + num_accum_offset].data() +
+                           static_cast<size_t>(prime_offset) * degree);
+                gpack.key_a[d] =
+                    has_ax ? (gkey.HoistAx()[d + num_accum_offset].data() +
+                              static_cast<size_t>(prime_offset) * degree)
+                           : nullptr;
+              }
+              for (int b = 0; b < kSub; ++b) {
+                gpack.ct_bx[b] = accum[off + b].at(gs_idx).bx_.data();
+                gpack.dst_b[b] = final_accum[off + b]->bx_.data();
+                gpack.dst_a[b] = final_accum[off + b]->ax_.data();
+                gpack.orig_ptr[b] = gs_slices[off + b].original;
+                for (int d = 0; d < num_accum; ++d)
+                  gpack.modup[b][d] =
+                      gs_modup[off + b][d + num_accum_offset].data();
+              }
+              if (first_gs) {
+                kernel::GiantSeededBatchPermuteAddKernel<kSub, false, true, kSubWarps>
+                    <<<sub_blocks, kSubThreads, sub_smem, stream>>>(
+                        primes, inv_primes, mu_primes, num_q, gpack);
+              } else {
+                kernel::GiantSeededBatchPermuteAddKernel<kSub, true, true, kSubWarps>
+                    <<<sub_blocks, kSubThreads, sub_smem, stream>>>(
+                        primes, inv_primes, mu_primes, num_q, gpack);
+              }
+            }
           }
           first_gs = false;
         }
@@ -2876,10 +3190,15 @@ void HoistHandler<word>::EvaluateBatch(ConstContextPtr<word> context,
       }
       mod_switcher.ModDownAndRescaleBatch(
           out_views.data(), out_ptrs.data(), src_ptrs.data(), nullptr, nullptr,
-          2 * kBatch, q_p_np, stream);
+          2 * kBatch, q_p_np, stream, l2_bytes);
     };
 
     size_t base = 0;
+    if (max_tile >= 8 && fuse_batch && stored &&
+        !(num_gs == 4 && num_accum == 4)) {
+      for (; base + 8 <= B; base += 8)
+        run_chunk(base, std::integral_constant<int, 8>{});
+    }
     if (max_tile >= 4) {
       for (; base + 4 <= B; base += 4)
         run_chunk(base, std::integral_constant<int, 4>{});

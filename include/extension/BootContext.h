@@ -42,6 +42,9 @@ class BootContext : public Context<word>,
   using Pt = Plaintext<word>;
   using Evk = EvaluationKey<word>;
 
+  void PromoteBootRotations(const EvkMap<word> &keys,
+                            const std::vector<std::pair<int, int>> &rotations) const;
+
   int log_scaleup_;
   Constant<word> scaleup_const_;
 
@@ -55,6 +58,11 @@ class BootContext : public Context<word>,
   std::map<int, BootVariant> boot_variant_;
   std::unique_ptr<EvalMod<word>> eval_mod_;
   BootExecutionPlan execution_plan_;
+  std::unique_ptr<EvalMod<word>> sparse_eval_mod_;
+  std::map<int, Pt> sparse_recombine_;
+
+  void FinishSparse(std::vector<Ct *> &res, std::vector<const Ct *> inputs,
+                    int num_slots, const EvkMap<word> &keys) const;
 
   struct BootGraphCache;
   mutable std::unique_ptr<BootGraphCache> graph_cache_;
@@ -132,6 +140,9 @@ class BootContext : public Context<word>,
    */
   void PrepareEvalMod();
 
+  // Configure before the first bootstrap. A zero budget disables promotion.
+  void SetBootCacheBudget(size_t bytes) { this->boot_cache_bytes_ = bytes; }
+
   /**
    * @brief Prepares homomorphic special FFT and IFFT evaluations in a
    * BootContext.
@@ -178,6 +189,12 @@ class BootContext : public Context<word>,
   void BootBatch(std::vector<Ct *> &res,
                  const std::vector<const Ct *> &inputs,
                  const EvkMap<word> &evk_map, bool min_ks = false) const;
+
+  // Refine 1..8 first-pass StC-first outputs in place. Inputs are the
+  // original (unmodified) ciphertexts. One application level is consumed.
+  void RefineStCFirst(std::vector<Ct *> &first,
+                      const std::vector<const Ct *> &inputs,
+                      const EvkMap<word> &keys, int precision) const;
 
   // Explicit coefficient-domain boundaries for StC-first matrix operators.
   // Cheddar stores polynomial data in NTT form at normal operator boundaries.

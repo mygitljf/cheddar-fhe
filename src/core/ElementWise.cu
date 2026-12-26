@@ -339,8 +339,9 @@ __global__ void MultKeyFusedSumBatchKernel(
 template <typename word, int kBatch, bool has_rx, bool do_permute,
           bool add_orig, bool kAccum = false, bool kIdentity = false>
 __global__ void MultKeyFusedStoredBatchKernel(
-    MultKeyStoredBatchParams<word, kBatch> params, const word *primes,
-    const make_signed_t<word> *inv_primes, int num_q_primes) {
+    const __grid_constant__ MultKeyStoredBatchParams<word, kBatch> params,
+    const word *primes, const make_signed_t<word> *inv_primes,
+    int num_q_primes) {
   using signed_word = make_signed_t<word>;
   const int log_degree = cm_log_degree();
   using Vec = Coefficients<word, key_width<word>>;
@@ -353,40 +354,119 @@ __global__ void MultKeyFusedStoredBatchKernel(
   Vec result_b[kBatch]{};
   Vec result_a[kBatch]{};
 
+  if constexpr (std::is_same_v<word, uint32_t> && kBatch <= 2 && !do_permute) {
+    uint64_t b_acc[kBatch][key_width<word>]{};
+    uint64_t a_acc[kBatch][key_width<word>]{};
+#pragma unroll 1
+    for (int d = 0; d < params.num_digits; ++d) {
+      if (d >= 4) {
 #pragma unroll
-  for (int d = 0; d < 5; ++d) {
-    if (d >= params.num_digits) break;
-    const auto digit = params.digits[d];
-    const int key_idx = aux_part ? i + digit.key_extra : i;
-    const Vec kb = Vec::Load(digit.bx + key_idx);
-    const Vec ka = Vec::Load(digit.ax + key_idx);
+        for (int b = 0; b < kBatch; ++b) {
 #pragma unroll
-    for (int b = 0; b < kBatch; ++b) {
-      int mod_idx = aux_part ? i + params.modup_extra[b][d] : i;
-      const word *m_ptr = params.modup[b][d];
-      if (params.orig_ptr[b][d] != nullptr &&
-          prime_index >= params.orig_start[b][d] &&
-          prime_index < params.orig_end[b][d]) {
-        m_ptr = params.orig_ptr[b][d];
-        mod_idx = i;
+          for (int l = 0; l < key_width<word>; ++l) {
+            basic::ClampU64Hi(b_acc[b][l], prime);
+            basic::ClampU64Hi(a_acc[b][l], prime);
+          }
+        }
       }
-      const Vec m = Vec::Load(m_ptr + mod_idx);
-      MultiplyAdd(result_b[b], m, kb, prime, inv_prime);
-      MultiplyAdd(result_a[b], m, ka, prime, inv_prime);
-    }
-  }
-
-  if constexpr (add_orig) {
-    if (!aux_part && params.p_prod != nullptr) {
-      const word pp = basic::StreamingLoadConst(params.p_prod + prime_index);
+      const auto &digit = params.digits[d];
+      const int key_idx = aux_part ? i + digit.key_extra : i;
+      const Vec kb = Vec::Load(digit.bx + key_idx);
+      const Vec ka = Vec::Load(digit.ax + key_idx);
 #pragma unroll
       for (int b = 0; b < kBatch; ++b) {
-        if (params.add_bx[b] != nullptr) {
-          AddOriginal(result_b[b], params.add_bx[b] + i, pp, prime, inv_prime);
+        int mod_idx = aux_part ? i + params.modup_extra[b][d] : i;
+        const word *m_ptr = params.modup[b][d];
+        if (params.orig_ptr[b][d] != nullptr &&
+            prime_index >= params.orig_start[b][d] &&
+            prime_index < params.orig_end[b][d]) {
+          m_ptr = params.orig_ptr[b][d];
+          mod_idx = i;
         }
-        if constexpr (has_rx) {
-          if (params.add_ax[b] != nullptr) {
-            AddOriginal(result_a[b], params.add_ax[b] + i, pp, prime, inv_prime);
+        const Vec m = Vec::Load(m_ptr + mod_idx);
+#pragma unroll
+        for (int l = 0; l < key_width<word>; ++l) {
+          b_acc[b][l] += static_cast<uint64_t>(m.lane[l]) * kb.lane[l];
+          a_acc[b][l] += static_cast<uint64_t>(m.lane[l]) * ka.lane[l];
+        }
+      }
+    }
+    if constexpr (add_orig) {
+      if (!aux_part && params.p_prod != nullptr) {
+        const word pp = basic::StreamingLoadConst(params.p_prod + prime_index);
+#pragma unroll
+        for (int b = 0; b < kBatch; ++b) {
+          if (params.add_bx[b] != nullptr) {
+            const Vec ob = Vec::Load(params.add_bx[b] + i);
+            if (params.num_digits >= 4) {
+#pragma unroll
+              for (int l = 0; l < key_width<word>; ++l)
+                basic::ClampU64Hi(b_acc[b][l], prime);
+            }
+#pragma unroll
+            for (int l = 0; l < key_width<word>; ++l)
+              b_acc[b][l] += static_cast<uint64_t>(ob.lane[l]) * pp;
+          }
+          if constexpr (has_rx) {
+            if (params.add_ax[b] != nullptr) {
+              const Vec oa = Vec::Load(params.add_ax[b] + i);
+              if (params.num_digits >= 4) {
+#pragma unroll
+                for (int l = 0; l < key_width<word>; ++l)
+                  basic::ClampU64Hi(a_acc[b][l], prime);
+              }
+#pragma unroll
+              for (int l = 0; l < key_width<word>; ++l)
+                a_acc[b][l] += static_cast<uint64_t>(oa.lane[l]) * pp;
+            }
+          }
+        }
+      }
+    }
+#pragma unroll
+    for (int b = 0; b < kBatch; ++b) {
+#pragma unroll
+      for (int l = 0; l < key_width<word>; ++l) {
+        result_b[b].lane[l] = basic::ReduceMontgomeryU64(b_acc[b][l], prime, inv_prime);
+        result_a[b].lane[l] = basic::ReduceMontgomeryU64(a_acc[b][l], prime, inv_prime);
+      }
+    }
+  } else {
+#pragma unroll
+    for (int d = 0; d < 5; ++d) {
+      if (d >= params.num_digits) break;
+      const auto digit = params.digits[d];
+      const int key_idx = aux_part ? i + digit.key_extra : i;
+      const Vec kb = Vec::Load(digit.bx + key_idx);
+      const Vec ka = Vec::Load(digit.ax + key_idx);
+#pragma unroll
+      for (int b = 0; b < kBatch; ++b) {
+        int mod_idx = aux_part ? i + params.modup_extra[b][d] : i;
+        const word *m_ptr = params.modup[b][d];
+        if (params.orig_ptr[b][d] != nullptr &&
+            prime_index >= params.orig_start[b][d] &&
+            prime_index < params.orig_end[b][d]) {
+          m_ptr = params.orig_ptr[b][d];
+          mod_idx = i;
+        }
+        const Vec m = Vec::Load(m_ptr + mod_idx);
+        MultiplyAdd(result_b[b], m, kb, prime, inv_prime);
+        MultiplyAdd(result_a[b], m, ka, prime, inv_prime);
+      }
+    }
+
+    if constexpr (add_orig) {
+      if (!aux_part && params.p_prod != nullptr) {
+        const word pp = basic::StreamingLoadConst(params.p_prod + prime_index);
+#pragma unroll
+        for (int b = 0; b < kBatch; ++b) {
+          if (params.add_bx[b] != nullptr) {
+            AddOriginal(result_b[b], params.add_bx[b] + i, pp, prime, inv_prime);
+          }
+          if constexpr (has_rx) {
+            if (params.add_ax[b] != nullptr) {
+              AddOriginal(result_a[b], params.add_ax[b] + i, pp, prime, inv_prime);
+            }
           }
         }
       }
@@ -894,7 +974,6 @@ __global__ void PAccumSeededBatchKernel(
   const uint32_t pk_tile_word_off =
       kPackedBx ? (pk_limb_off + (src_x0 >> 5) * pk_bw) : 0u;
 
-  const uint64_t q_shift = static_cast<uint64_t>(q) << 32;
   uint32_t dl_pack0 = 0u, dl_pack1 = 0u;
   if constexpr (do_permute) {
 #pragma unroll
@@ -921,8 +1000,8 @@ __global__ void PAccumSeededBatchKernel(
         if (d >= 4) {
 #pragma unroll
           for (int v = 0; v < 8; ++v) {
-            if (rb_acc[0][v] >= q_shift) rb_acc[0][v] -= q_shift;
-            if (ra_acc[0][v] >= q_shift) ra_acc[0][v] -= q_shift;
+            basic::ClampU64Hi(rb_acc[0][v], q);
+            basic::ClampU64Hi(ra_acc[0][v], q);
           }
         }
         const auto &digit = params.digits[d];
@@ -951,14 +1030,49 @@ __global__ void PAccumSeededBatchKernel(
           ra_acc[0][v] += static_cast<uint64_t>(m) * random[v];
         }
       }
+      if (!aux && params.p_prod != nullptr) {
+        if (params.add_bx[0] != nullptr) {
+          if (params.num_digits >= 4) {
+#pragma unroll
+            for (int v = 0; v < 8; ++v) basic::ClampU64Hi(rb_acc[0][v], q);
+          }
+#pragma unroll
+          for (int v = 0; v < 8; ++v)
+            rb_acc[0][v] +=
+                static_cast<uint64_t>(__ldg(params.add_bx[0] + i + v * 32)) * pp;
+        }
+        if constexpr (has_rx) {
+          if (params.add_ax[0] != nullptr) {
+            if (params.num_digits >= 4) {
+#pragma unroll
+              for (int v = 0; v < 8; ++v) basic::ClampU64Hi(ra_acc[0][v], q);
+            }
+#pragma unroll
+            for (int v = 0; v < 8; ++v)
+              ra_acc[0][v] +=
+                  static_cast<uint64_t>(__ldg(params.add_ax[0] + i + v * 32)) * pp;
+          }
+        }
+      }
 #pragma unroll
       for (int v = 0; v < 8; ++v) {
         rb[0][v] = basic::ReduceMontgomeryU64(rb_acc[0][v], q, qi);
         ra[0][v] = basic::ReduceMontgomeryU64(ra_acc[0][v], q, qi);
       }
     } else {
+      uint64_t rb_acc[kBatch][8]{}, ra_acc[kBatch][8]{};
 #pragma unroll 1
       for (int d = 0; d < params.num_digits; ++d) {
+        if (d >= 4) {
+#pragma unroll
+          for (int b = 0; b < kBatch; ++b) {
+#pragma unroll
+            for (int v = 0; v < 8; ++v) {
+              basic::ClampU64Hi(rb_acc[b][v], q);
+              basic::ClampU64Hi(ra_acc[b][v], q);
+            }
+          }
+        }
         const auto &digit = params.digits[d];
         const int key_i = i + (aux ? digit.key_extra : 0);
         const uint32_t absolute = static_cast<uint32_t>(key_i + key.front_offset);
@@ -987,30 +1101,44 @@ __global__ void PAccumSeededBatchKernel(
 #pragma unroll
           for (int b = 0; b < kBatch; ++b) {
             const uint32_t m = __ldg(m_base_ptr[b] + v * 32);
-            const uint32_t pb = basic::MultMontgomery(m, kb, q, qi);
-            const uint32_t pa = basic::MultMontgomery(m, random[v], q, qi);
-            rb[b][v] = (d == 0) ? pb : basic::Add(rb[b][v], pb, q);
-            ra[b][v] = (d == 0) ? pa : basic::Add(ra[b][v], pa, q);
+            rb_acc[b][v] += static_cast<uint64_t>(m) * kb;
+            ra_acc[b][v] += static_cast<uint64_t>(m) * random[v];
           }
         }
       }
-    }
-    if (!aux && params.p_prod != nullptr) {
+      if (!aux && params.p_prod != nullptr) {
 #pragma unroll
-      for (int b = 0; b < kBatch; ++b) {
-        if (params.add_bx[b] != nullptr) {
+        for (int b = 0; b < kBatch; ++b) {
+          if (params.add_bx[b] != nullptr) {
+            if (params.num_digits >= 4) {
 #pragma unroll
-          for (int v = 0; v < 8; ++v)
-            rb[b][v] = basic::Add(
-                rb[b][v], basic::MultMontgomery(__ldg(params.add_bx[b] + i + v * 32), pp, q, qi), q);
-        }
-        if constexpr (has_rx) {
-          if (params.add_ax[b] != nullptr) {
+              for (int v = 0; v < 8; ++v) basic::ClampU64Hi(rb_acc[b][v], q);
+            }
 #pragma unroll
             for (int v = 0; v < 8; ++v)
-              ra[b][v] = basic::Add(
-                  ra[b][v], basic::MultMontgomery(__ldg(params.add_ax[b] + i + v * 32), pp, q, qi), q);
+              rb_acc[b][v] +=
+                  static_cast<uint64_t>(__ldg(params.add_bx[b] + i + v * 32)) * pp;
           }
+          if constexpr (has_rx) {
+            if (params.add_ax[b] != nullptr) {
+              if (params.num_digits >= 4) {
+#pragma unroll
+                for (int v = 0; v < 8; ++v) basic::ClampU64Hi(ra_acc[b][v], q);
+              }
+#pragma unroll
+              for (int v = 0; v < 8; ++v)
+                ra_acc[b][v] +=
+                    static_cast<uint64_t>(__ldg(params.add_ax[b] + i + v * 32)) * pp;
+            }
+          }
+        }
+      }
+#pragma unroll
+      for (int b = 0; b < kBatch; ++b) {
+#pragma unroll
+        for (int v = 0; v < 8; ++v) {
+          rb[b][v] = basic::ReduceMontgomeryU64(rb_acc[b][v], q, qi);
+          ra[b][v] = basic::ReduceMontgomeryU64(ra_acc[b][v], q, qi);
         }
       }
     }
@@ -1091,8 +1219,8 @@ __global__ void PAccumSeededBatchKernel(
           for (int sub = 0; sub < 2; ++sub) {
 #pragma unroll
             for (int v = 0; v < 8; ++v) {
-              if (rb_acc[sub][v] >= q_shift) rb_acc[sub][v] -= q_shift;
-              if (ra_acc[sub][v] >= q_shift) ra_acc[sub][v] -= q_shift;
+              basic::ClampU64Hi(rb_acc[sub][v], q);
+              basic::ClampU64Hi(ra_acc[sub][v], q);
             }
           }
         }
@@ -1116,6 +1244,34 @@ __global__ void PAccumSeededBatchKernel(
           ra_acc[1][v] += static_cast<uint64_t>(m1) * ka;
         }
       }
+      if (!aux && params.p_prod != nullptr) {
+#pragma unroll
+        for (int sub = 0; sub < 2; ++sub) {
+          const int b = b0 + sub;
+          if (params.add_bx[b] != nullptr) {
+            if (n_dig >= 4) {
+#pragma unroll
+              for (int v = 0; v < 8; ++v) basic::ClampU64Hi(rb_acc[sub][v], q);
+            }
+#pragma unroll
+            for (int v = 0; v < 8; ++v)
+              rb_acc[sub][v] +=
+                  static_cast<uint64_t>(__ldg(params.add_bx[b] + i + v * 32)) * pp;
+          }
+          if constexpr (has_rx) {
+            if (params.add_ax[b] != nullptr) {
+              if (n_dig >= 4) {
+#pragma unroll
+                for (int v = 0; v < 8; ++v) basic::ClampU64Hi(ra_acc[sub][v], q);
+              }
+#pragma unroll
+              for (int v = 0; v < 8; ++v)
+                ra_acc[sub][v] +=
+                    static_cast<uint64_t>(__ldg(params.add_ax[b] + i + v * 32)) * pp;
+            }
+          }
+        }
+      }
       uint32_t rb[2][8], ra[2][8];
 #pragma unroll
       for (int sub = 0; sub < 2; ++sub) {
@@ -1123,28 +1279,6 @@ __global__ void PAccumSeededBatchKernel(
         for (int v = 0; v < 8; ++v) {
           rb[sub][v] = basic::ReduceMontgomeryU64(rb_acc[sub][v], q, qi);
           ra[sub][v] = basic::ReduceMontgomeryU64(ra_acc[sub][v], q, qi);
-        }
-      }
-      if (!aux && params.p_prod != nullptr) {
-#pragma unroll
-        for (int sub = 0; sub < 2; ++sub) {
-          const int b = b0 + sub;
-          if (params.add_bx[b] != nullptr) {
-#pragma unroll
-            for (int v = 0; v < 8; ++v)
-              rb[sub][v] = basic::Add(
-                  rb[sub][v],
-                  basic::MultMontgomery(__ldg(params.add_bx[b] + i + v * 32), pp, q, qi), q);
-          }
-          if constexpr (has_rx) {
-            if (params.add_ax[b] != nullptr) {
-#pragma unroll
-              for (int v = 0; v < 8; ++v)
-                ra[sub][v] = basic::Add(
-                    ra[sub][v],
-                    basic::MultMontgomery(__ldg(params.add_ax[b] + i + v * 32), pp, q, qi), q);
-            }
-          }
         }
       }
       if constexpr (do_permute) {
@@ -1992,7 +2126,7 @@ __global__ void FillSeededUniformKernel(word *dst, const word *primes,
                                         const uint64_t *mu_primes,
                                         int count, int degree,
                                         const __grid_constant__ SeededKey seed_val,
-                                        int digit) {
+                                        int digit, int cached_q, int num_q) {
   const int thread = blockIdx.x * blockDim.x + threadIdx.x;
   const int tile = thread >> 5;
   const int lane = thread & 31;
@@ -2000,6 +2134,10 @@ __global__ void FillSeededUniformKernel(word *dst, const word *primes,
   if (first >= count) return;
   if constexpr (std::is_same_v<word, uint32_t>) {
     const int limb = first / degree;
+    // Use the full EVK limb and ChaCha counter even when writing a
+    // compact prefix. Only the destination of the P limbs moves.
+    if (limb >= cached_q && limb < num_q) return;
+    const int gap = limb >= num_q ? (num_q - cached_q) * degree : 0;
     const uint32_t prime = basic::StreamingLoadConst(primes + limb);
     const uint64_t mu = mu_primes
                             ? basic::StreamingLoadConst(mu_primes + limb)
@@ -2010,7 +2148,7 @@ __global__ void FillSeededUniformKernel(word *dst, const word *primes,
           random, seed_val.words, static_cast<uint32_t>(tile * 32 + lane),
           static_cast<uint32_t>(digit), prime, mu);
 #pragma unroll
-      for (int v = 0; v < 8; ++v) dst[first + v * 32] = random[v];
+      for (int v = 0; v < 8; ++v) dst[first - gap + v * 32] = random[v];
     } else {
 #pragma unroll
       for (int v = 0; v < 8; ++v) {
@@ -2026,7 +2164,7 @@ __global__ void FillSeededUniformKernel(word *dst, const word *primes,
             random, seed_val.words,
             static_cast<uint32_t>((element >> 8) * 32 + (element & 31)),
             static_cast<uint32_t>(digit), q, el_mu);
-        dst[element] = random[(element >> 5) & 7];
+        dst[element - gap] = random[(element >> 5) & 7];
       }
     }
   }
@@ -2708,32 +2846,46 @@ __device__ __forceinline__ void TensorProduct(OutputPtrList<word, 3> dst, const 
     src2_index += src2.extra_;
   }
 
-  // Load everything first
+  // Load everything first (uniform fast path when squaring a single ciphertext).
   const Vec b1 = Vec::Load(src1.ptrs_[0] + src1_index);
   const Vec a1 = Vec::Load(src1.ptrs_[1] + src1_index);
-  const Vec b2 = Vec::Load(src2.ptrs_[0] + src2_index);
-  const Vec a2 = Vec::Load(src2.ptrs_[1] + src2_index);
-
+  const bool is_square =
+      (src1.ptrs_[0] == src2.ptrs_[0] && src1.ptrs_[1] == src2.ptrs_[1] &&
+       src1_index == src2_index);
   Vec rb, ra, rr;
+  if (is_square) {
 #pragma unroll
-  for (int l = 0; l < width; ++l) {
-    // karatsuba multiplication
-    signed_word b1_plus_a1 = (b1.lane[l] - prime) + a1.lane[l];  // [-q, q - 2] range
-    signed_word b2_plus_a2 = (b2.lane[l] - prime) + a2.lane[l];  // [-q, q - 2] range
-    // [-q(q-2), q^2] range for the multiplication
-    auto a_mult = basic::detail::__mult_wide<signed_word>(b1_plus_a1, b2_plus_a2);
-    word new_ax = basic::ReduceMontgomery(a_mult, prime, inv_prime);
+    for (int l = 0; l < width; ++l) {
+      const word bb = basic::MultMontgomery<word>(b1.lane[l], b1.lane[l], prime, inv_prime);
+      const word aa = basic::MultMontgomery<word>(a1.lane[l], a1.lane[l], prime, inv_prime);
+      const word ba = basic::MultMontgomery<word>(b1.lane[l], a1.lane[l], prime, inv_prime);
+      rb.lane[l] = bb;
+      ra.lane[l] = basic::Add(ba, ba, prime);
+      rr.lane[l] = aa;
+    }
+  } else {
+    const Vec b2 = Vec::Load(src2.ptrs_[0] + src2_index);
+    const Vec a2 = Vec::Load(src2.ptrs_[1] + src2_index);
+#pragma unroll
+    for (int l = 0; l < width; ++l) {
+      // karatsuba multiplication
+      signed_word b1_plus_a1 = (b1.lane[l] - prime) + a1.lane[l];  // [-q, q - 2] range
+      signed_word b2_plus_a2 = (b2.lane[l] - prime) + a2.lane[l];  // [-q, q - 2] range
+      // [-q(q-2), q^2] range for the multiplication
+      auto a_mult = basic::detail::__mult_wide<signed_word>(b1_plus_a1, b2_plus_a2);
+      word new_ax = basic::ReduceMontgomery(a_mult, prime, inv_prime);
 
-    word b1_times_b2 = basic::MultMontgomery<word>(b1.lane[l], b2.lane[l], prime, inv_prime);
-    word a1_times_a2 = basic::MultMontgomery<word>(a1.lane[l], a2.lane[l], prime, inv_prime);
-    // [-q^2 + 2, q^2] range
-    new_ax = basic::Sub(new_ax, b1_times_b2, prime);
-    new_ax = basic::Sub(new_ax, a1_times_a2, prime);
+      word b1_times_b2 = basic::MultMontgomery<word>(b1.lane[l], b2.lane[l], prime, inv_prime);
+      word a1_times_a2 = basic::MultMontgomery<word>(a1.lane[l], a2.lane[l], prime, inv_prime);
+      // [-q^2 + 2, q^2] range
+      new_ax = basic::Sub(new_ax, b1_times_b2, prime);
+      new_ax = basic::Sub(new_ax, a1_times_a2, prime);
 
-    // bx, ax, rx
-    rb.lane[l] = b1_times_b2;
-    ra.lane[l] = new_ax;
-    rr.lane[l] = a1_times_a2;
+      // bx, ax, rx
+      rb.lane[l] = b1_times_b2;
+      ra.lane[l] = new_ax;
+      rr.lane[l] = a1_times_a2;
+    }
   }
   rb.Store(dst.ptrs_[0] + i);
   ra.Store(dst.ptrs_[1] + i);
@@ -2785,8 +2937,12 @@ __device__ __forceinline__ void TensorAffineImpl(
 
   const Vec xb = Vec::Load(x.ptrs_[0] + i);
   const Vec xa = Vec::Load(x.ptrs_[1] + i);
-  const Vec yb = Vec::Load(y.ptrs_[0] + i);
-  const Vec ya = Vec::Load(y.ptrs_[1] + i);
+  const bool is_square = (x.ptrs_[0] == y.ptrs_[0] && x.ptrs_[1] == y.ptrs_[1]);
+  Vec yb{}, ya{};
+  if (!is_square) {
+    yb = Vec::Load(y.ptrs_[0] + i);
+    ya = Vec::Load(y.ptrs_[1] + i);
+  }
   Vec zb{}, za{};
   if constexpr (kHasZ && kHasB) {
     zb = Vec::Load(z.ptrs_[0] + i);
@@ -2794,37 +2950,64 @@ __device__ __forceinline__ void TensorAffineImpl(
   }
 
   Vec rb, ra, rr;
+  if (is_square) {
 #pragma unroll
-  for (int l = 0; l < width; ++l) {
-    const word b1_u = kHasA
-                          ? basic::MultMontgomery(factor, xb.lane[l], prime, inv_prime)
-                          : xb.lane[l];
-    const word a1_u = kHasA
-                          ? basic::MultMontgomery(factor, xa.lane[l], prime, inv_prime)
-                          : xa.lane[l];
-    const signed_word b1 = static_cast<signed_word>(b1_u);
-    const signed_word a1 = static_cast<signed_word>(a1_u);
-    const signed_word ybl = static_cast<signed_word>(yb.lane[l]);
-    const signed_word yal = static_cast<signed_word>(ya.lane[l]);
-    const signed_word b1_plus_a1 = (b1 - static_cast<signed_word>(prime)) + a1;
-    const signed_word yb_plus_ya = (ybl - static_cast<signed_word>(prime)) + yal;
-    auto wide = basic::detail::__mult_wide<signed_word>(b1_plus_a1, yb_plus_ya);
-    word ax = basic::ReduceMontgomery(wide, prime, inv_prime);
-    word bx = basic::MultMontgomery<word>(b1_u, yb.lane[l], prime, inv_prime);
-    const word rx = basic::MultMontgomery<word>(a1_u, ya.lane[l], prime, inv_prime);
-    ax = basic::Sub(ax, bx, prime);
-    ax = basic::Sub(ax, rx, prime);
-    if constexpr (kHasB) {
-      if constexpr (kHasZ) {
-        bx = basic::Add(bx, basic::MultMontgomery(addend, zb.lane[l], prime, inv_prime), prime);
-        ax = basic::Add(ax, basic::MultMontgomery(addend, za.lane[l], prime, inv_prime), prime);
-      } else {
-        bx = basic::Add(bx, addend, prime);
+    for (int l = 0; l < width; ++l) {
+      const word b1_u = kHasA
+                            ? basic::MultMontgomery(factor, xb.lane[l], prime, inv_prime)
+                            : xb.lane[l];
+      const word a1_u = kHasA
+                            ? basic::MultMontgomery(factor, xa.lane[l], prime, inv_prime)
+                            : xa.lane[l];
+      word bx = basic::MultMontgomery<word>(b1_u, xb.lane[l], prime, inv_prime);
+      const word rx = basic::MultMontgomery<word>(a1_u, xa.lane[l], prime, inv_prime);
+      const word ba = basic::MultMontgomery<word>(b1_u, xa.lane[l], prime, inv_prime);
+      word ax = basic::Add(ba, ba, prime);
+      if constexpr (kHasB) {
+        if constexpr (kHasZ) {
+          bx = basic::Add(bx, basic::MultMontgomery(addend, zb.lane[l], prime, inv_prime), prime);
+          ax = basic::Add(ax, basic::MultMontgomery(addend, za.lane[l], prime, inv_prime), prime);
+        } else {
+          bx = basic::Add(bx, addend, prime);
+        }
       }
+      rb.lane[l] = bx;
+      ra.lane[l] = ax;
+      rr.lane[l] = rx;
     }
-    rb.lane[l] = bx;
-    ra.lane[l] = ax;
-    rr.lane[l] = rx;
+  } else {
+#pragma unroll
+    for (int l = 0; l < width; ++l) {
+      const word b1_u = kHasA
+                            ? basic::MultMontgomery(factor, xb.lane[l], prime, inv_prime)
+                            : xb.lane[l];
+      const word a1_u = kHasA
+                            ? basic::MultMontgomery(factor, xa.lane[l], prime, inv_prime)
+                            : xa.lane[l];
+      const signed_word b1 = static_cast<signed_word>(b1_u);
+      const signed_word a1 = static_cast<signed_word>(a1_u);
+      const signed_word ybl = static_cast<signed_word>(yb.lane[l]);
+      const signed_word yal = static_cast<signed_word>(ya.lane[l]);
+      const signed_word b1_plus_a1 = (b1 - static_cast<signed_word>(prime)) + a1;
+      const signed_word yb_plus_ya = (ybl - static_cast<signed_word>(prime)) + yal;
+      auto wide = basic::detail::__mult_wide<signed_word>(b1_plus_a1, yb_plus_ya);
+      word ax = basic::ReduceMontgomery(wide, prime, inv_prime);
+      word bx = basic::MultMontgomery<word>(b1_u, yb.lane[l], prime, inv_prime);
+      const word rx = basic::MultMontgomery<word>(a1_u, ya.lane[l], prime, inv_prime);
+      ax = basic::Sub(ax, bx, prime);
+      ax = basic::Sub(ax, rx, prime);
+      if constexpr (kHasB) {
+        if constexpr (kHasZ) {
+          bx = basic::Add(bx, basic::MultMontgomery(addend, zb.lane[l], prime, inv_prime), prime);
+          ax = basic::Add(ax, basic::MultMontgomery(addend, za.lane[l], prime, inv_prime), prime);
+        } else {
+          bx = basic::Add(bx, addend, prime);
+        }
+      }
+      rb.lane[l] = bx;
+      ra.lane[l] = ax;
+      rr.lane[l] = rx;
+    }
   }
   rb.Store(dst.ptrs_[0] + i);
   ra.Store(dst.ptrs_[1] + i);
@@ -4541,10 +4724,13 @@ template <typename word>
 void ElementWiseHandler<word>::FillSeededAx(DeviceVector<word> &dst,
                                              const NPInfo &np,
                                              const uint32_t seed[8],
-                                             int digit) const {
+                                             int digit, int cached_q) const {
   const int degree = param_.degree_;
   const int count = np.GetNumTotal() * degree;
-  AssertTrue(static_cast<int>(dst.size()) == count,
+  if (cached_q == -1) cached_q = np.GetNumQ();
+  AssertTrue(cached_q >= 0 && cached_q <= np.GetNumQ() &&
+                 (cached_q == np.GetNumQ() || degree % 256 == 0) &&
+                 static_cast<int>(dst.size()) == (cached_q + np.num_aux_) * degree,
              "FillSeededAx: destination size mismatch");
   const int threads = (count + 255) / 256 * 32;
   const int blocks = (threads + kernel_block_dim_ - 1) / kernel_block_dim_;
@@ -4554,7 +4740,7 @@ void ElementWiseHandler<word>::FillSeededAx(DeviceVector<word> &dst,
   kernel::FillSeededUniformKernel<word>
       <<<blocks, kernel_block_dim_, 0, ActiveStream()>>>(
           dst.data(), param_.GetPrimesPtr(np), param_.GetMuPrimesPtr(np), count,
-          degree, seed_val, digit);
+          degree, seed_val, digit, cached_q, np.GetNumQ());
 }
 
 template <typename word>

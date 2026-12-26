@@ -1388,7 +1388,8 @@ void Context<word>::MultKeyBatch(std::vector<Ct *> &res,
     src.push_back(accum_views[i][1].data());
   }
   switcher.ModDownBatch(views.data(), dst.data(), src.data(),
-                        static_cast<int>(dst.size()), np_accum);
+                        static_cast<int>(dst.size()), np_accum,
+                        cudaStreamLegacy, boot_hoist_l2_bytes_);
 }
 
 template <typename word>
@@ -1688,7 +1689,7 @@ void Context<word>::HoistRotateSumBatch(
                                             cudaStreamLegacy);
       } else {
         switcher.ModUpForHoistBatch(mod_up_views, src_views, slices,
-                                    cudaStreamLegacy);
+                                    cudaStreamLegacy, boot_hoist_l2_bytes_);
       }
     } else {
       for (size_t b = 0; b < chunk; ++b)
@@ -1865,7 +1866,8 @@ void Context<word>::HoistRotateSumBatch(
       md_src.push_back(accum_views[b][1].data());
     }
     switcher.ModDownBatch(md_views.data(), md_dst.data(), md_src.data(),
-                          static_cast<int>(md_dst.size()), np_accum);
+                          static_cast<int>(md_dst.size()), np_accum,
+                          cudaStreamLegacy, boot_hoist_l2_bytes_);
     if (identity_count > (seed_identity ? 1u : 0u)) {
       const size_t remaining = identity_count - (seed_identity ? 1u : 0u);
       for (size_t b = 0; b < chunk; ++b)
@@ -2257,7 +2259,7 @@ void Context<word>::MultKeyNoModDownBatchToViews(
 
   std::vector<ModUpOriginalSlices<word>> slices;
   mod_switcher.ModUpForHoistBatch(mod_up_views, src_views, slices,
-                                  cudaStreamLegacy);
+                                  cudaStreamLegacy, boot_hoist_l2_bytes_);
 
   MaybePromoteHotEvk(key);
   const auto key_views =
@@ -2370,7 +2372,7 @@ void Context<word>::RelinearizeRescaleBatchViews(
 
   std::vector<ModUpOriginalSlices<word>> slices;
   mod_switcher.ModUpForHoistBatch(mod_up_views, src_views, slices,
-                                  cudaStreamLegacy);
+                                  cudaStreamLegacy, boot_hoist_l2_bytes_);
 
   MaybePromoteHotEvk(key);
   const auto key_views =
@@ -2432,7 +2434,8 @@ void Context<word>::RelinearizeRescaleBatchViews(
   }
   switcher.ModDownAndRescaleBatch(views.data(), dst.data(), src.data(),
                                   nullptr, nullptr,
-                                  static_cast<int>(dst.size()), np_accum);
+                                  static_cast<int>(dst.size()), np_accum,
+                                  cudaStreamLegacy, boot_hoist_l2_bytes_);
 }
 
 template <typename word>
@@ -2529,7 +2532,7 @@ void Context<word>::MultKeyNoModDownBatch(
 
   std::vector<ModUpOriginalSlices<word>> slices;
   mod_switcher.ModUpForHoistBatch(mod_up_views, src_views, slices,
-                                  cudaStreamLegacy);
+                                  cudaStreamLegacy, boot_hoist_l2_bytes_);
 
   MaybePromoteHotEvk(key);
   const auto key_views = BatchKeyViews(key, active_digits, prime_offset, param_.degree_);
@@ -2566,27 +2569,82 @@ void Context<word>::MultKeyNoModDownBatch(
 }
 
 template <typename word>
-bool Context<word>::MaybePromoteHotEvk(const Evk &key, bool priority) const {
+bool Context<word>::MaybePromoteHotEvk(const Evk &key, bool priority,
+                                      int boot_digits,
+                                      int boot_q_limbs) const {
+  if (boot_only_cache_ && !boot_digits) return key.HasResidentAx();
   if (key.HasResidentAx()) return true;
   if constexpr (!std::is_same_v<word, uint32_t>) {
     (void)priority;
+    (void)boot_q_limbs;
     return false;
   } else {
     if (!key.IsSeeded() || key.Seed() == nullptr || key.IsBxPacked()) {
       return false;
     }
+    const bool use_boot_ax = (boot_digits > 0);
+    const int beta =
+        use_boot_ax ? std::min(boot_digits, key.GetBeta()) : key.GetBeta();
+    const NPInfo knp = key.GetNP();
+    const int total_limbs = knp.GetNumTotal();
+    if (beta <= 0 || total_limbs <= 0) return false;
+    // An N-digit hoist can access at most N * alpha Q limbs (or an exact
+    // caller-supplied Q prefix boot_q_limbs), plus all P limbs with their
+    // original counters.
+    const int cached_q =
+        use_boot_ax
+            ? (boot_q_limbs > 0 ? std::min(knp.GetNumQ(), boot_q_limbs)
+                                : std::min(knp.GetNumQ(), beta * knp.num_aux_))
+            : knp.GetNumQ();
+    const size_t poly_elems =
+        static_cast<size_t>(cached_q + knp.num_aux_) * param_.degree_;
+    if (!key.boot_ax_.empty()) {
+      if (!use_boot_ax) return false;
+      if (key.HasHoistAx(beta, poly_elems)) return true;
+      // Upgrade an existing smaller boot_ax_ only when outside stream capture.
+      if (UseActiveStream()) return false;
+      const int up_beta =
+          std::max(beta, static_cast<int>(key.boot_ax_.size()));
+      const size_t up_elems =
+          std::max(poly_elems, key.boot_ax_.front().size());
+      const int up_q = static_cast<int>(up_elems / param_.degree_) - knp.num_aux_;
+      const size_t new_bytes =
+          static_cast<size_t>(up_beta) * up_elems * sizeof(word);
+      const size_t old_bytes = key.hot_bytes_;
+      const size_t delta_bytes =
+          new_bytes > old_bytes ? (new_bytes - old_bytes) : 0u;
+      const size_t budget = boot_cache_bytes_;
+      if (budget == 0) return false;
+      size_t free_bytes = 0, total_bytes = 0;
+      if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return false;
+      }
+      if (free_bytes < new_bytes + HotEvkMinFreeHeadroomBytes()) return false;
+      if (delta_bytes > 0 && !HotEvkTryReserveBytes(delta_bytes, budget))
+        return false;
+      try {
+        std::vector<DeviceVector<word>> tmp;
+        tmp.reserve(static_cast<size_t>(up_beta));
+        for (int d = 0; d < up_beta; ++d) {
+          tmp.emplace_back(static_cast<int>(up_elems));
+          elem_handler_.FillSeededAx(tmp.back(), knp, key.Seed(), d, up_q);
+        }
+        key.boot_ax_ = std::move(tmp);
+        key.hot_bytes_ = new_bytes;
+        return true;
+      } catch (...) {
+        if (delta_bytes > 0) HotEvkReleaseBytes(delta_bytes);
+        return false;
+      }
+    }
     if (UseActiveStream()) return false;
-    const size_t budget = HotEvkBudgetBytes();
+    const size_t budget =
+        (boot_digits != 0) ? boot_cache_bytes_ : HotEvkBudgetBytes();
     if (budget == 0) return false;
     const uint32_t hits = ++key.hot_hits_;
     const uint32_t thresh = priority ? 1u : HotEvkPromoteHitThreshold();
     if (hits < thresh) return false;
-    const int beta = key.GetBeta();
-    const NPInfo knp = key.GetNP();
-    const int total_limbs = knp.GetNumTotal();
-    if (beta <= 0 || total_limbs <= 0) return false;
-    const size_t poly_elems =
-        static_cast<size_t>(total_limbs) * static_cast<size_t>(param_.degree_);
     const size_t need_bytes =
         static_cast<size_t>(beta) * poly_elems * sizeof(word);
     size_t free_bytes = 0, total_bytes = 0;
@@ -2596,15 +2654,15 @@ bool Context<word>::MaybePromoteHotEvk(const Evk &key, bool priority) const {
     }
     const size_t min_free = HotEvkMinFreeHeadroomBytes();
     if (free_bytes < need_bytes + min_free) return false;
-    if (!HotEvkTryReserveBytes(need_bytes)) return false;
+    if (!HotEvkTryReserveBytes(need_bytes, budget)) return false;
     try {
       std::vector<DeviceVector<word>> tmp;
       tmp.reserve(static_cast<size_t>(beta));
       for (int d = 0; d < beta; ++d) {
         tmp.emplace_back(static_cast<int>(poly_elems));
-        elem_handler_.FillSeededAx(tmp.back(), knp, key.Seed(), d);
+        elem_handler_.FillSeededAx(tmp.back(), knp, key.Seed(), d, cached_q);
       }
-      key.hot_ax_ = std::move(tmp);
+      (use_boot_ax ? key.boot_ax_ : key.hot_ax_) = std::move(tmp);
       key.hot_bytes_ = need_bytes;
       return true;
     } catch (...) {
@@ -2795,7 +2853,8 @@ void Context<word>::RelinearizeRescaleBatch(
   }
   switcher.ModDownAndRescaleBatch(
       views.data(), dst.data(), src.data(), nullptr, nullptr,
-      static_cast<int>(dst.size()), np_accum);
+      static_cast<int>(dst.size()), np_accum, cudaStreamLegacy,
+      boot_hoist_l2_bytes_);
 }
 
 template <typename word>
@@ -3021,7 +3080,7 @@ void Context<word>::HoistedRotBatch(
   }
   std::vector<ModUpOriginalSlices<word>> slices;
   mod_switcher.ModUpForHoistBatch(mod_up_views, src_views, slices,
-                                  cudaStreamLegacy);
+                                  cudaStreamLegacy, boot_hoist_l2_bytes_);
 
   std::vector<std::vector<DvConstView<word>>> modup_const_views(B);
   std::vector<const word *> orig_bxs(B);
@@ -3112,7 +3171,8 @@ void Context<word>::HoistedRotBatch(
         }
       }
       mod_switcher.ModDownBatch(md_views.data(), md_dst.data(), md_src.data(),
-                                static_cast<int>(md_dst.size()), np_accum);
+                                static_cast<int>(md_dst.size()), np_accum,
+                                cudaStreamLegacy, boot_hoist_l2_bytes_);
       pending_s.clear();
       pending_dists.clear();
       pending_k_bxs.clear();
@@ -3193,7 +3253,8 @@ void Context<word>::HoistedRotBatch(
   auto flush = [&] {
     if (!pending) return;
     mod_switcher.ModDownBatch(md_views.data(), md_dst.data(), md_src.data(),
-                              static_cast<int>(md_dst.size()), np_accum);
+                              static_cast<int>(md_dst.size()), np_accum,
+                              cudaStreamLegacy, boot_hoist_l2_bytes_);
     md_views.clear();
     md_dst.clear();
     md_src.clear();

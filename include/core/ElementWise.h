@@ -327,8 +327,8 @@ class ElementWiseHandler {
 
   // PERSEUS-T2: regenerate one seeded EVK polynomial on the device.
   void FillSeededAx(DeviceVector<word> &dst, const NPInfo &np,
-                    const uint32_t seed[8],
-                    int digit) const;
+                    const uint32_t seed[8], int digit,
+                    int cached_q = -1) const;
 
   // SMEM+Register double-reuse multi-step hoisted rotation (INN-W2B-4B):
   // stages mod_up once in SMEM across up to 4 rotations and amortizes

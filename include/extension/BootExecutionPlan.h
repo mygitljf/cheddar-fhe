@@ -42,6 +42,11 @@ class BootExecutionPlan {
         cts_bs_(std::move(cts_bs)), stc_bs_(std::move(stc_bs)),
         pair_evalmod_(pair_evalmod) {}
 
+  bool HasFFTOverrides() const {
+    return !cts_groups_.empty() || !stc_groups_.empty() ||
+           !cts_bs_.empty() || !stc_bs_.empty();
+  }
+
   bool PairEvalMod() const { return pair_evalmod_; }
 
   bool HasExplicitBS(bool cts, size_t phase_index) const {

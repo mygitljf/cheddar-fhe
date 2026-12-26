@@ -24,6 +24,14 @@
 #define kMaxNumAccum 4
 namespace cheddar {
 namespace {
+// An explicit value (including zero) overrides the per-call tuning.
+size_t ModSwitchL2Budget(size_t fallback) {
+  static const char *const env = std::getenv("CHEDDAR_MODSWITCH_L2_MB");
+  if (!env || !*env) return fallback;
+  static const long long mb = std::atoll(env);
+  return mb > 0 ? static_cast<size_t>(mb) << 20 : 0;
+}
+
 bool ModDownBatchEnabled() {
   const char *value = std::getenv("CHEDDAR_MODDOWN_BATCH");
   return value == nullptr || std::strcmp(value, "0") != 0;
@@ -847,7 +855,7 @@ void ModSwitchHandler<word>::ModUpForHoistBatch(
     std::vector<std::vector<DvView<word>>> &dsts,
     const std::vector<DvConstView<word>> &srcs,
     std::vector<ModUpOriginalSlices<word>> &slices_out,
-    cudaStream_t stream) const {
+    cudaStream_t stream, size_t l2_bytes) const {
   stream = ResolveStream(stream);
   AssertTrue(dsts.size() == srcs.size(), "ModUpForHoistBatch: size mismatch");
   const int total_cts = static_cast<int>(srcs.size());
@@ -882,17 +890,7 @@ void ModSwitchHandler<word>::ModUpForHoistBatch(
   if (active_digits_per_ct == 0) return;
   int max_cts_per_chunk =
       Max(1, ModUpDigitBatch<word>::kMaxDigits / active_digits_per_ct);
-  static const size_t modup_l2_budget = []() -> size_t {
-    const char *env = std::getenv("CHEDDAR_MODSWITCH_L2_MB");
-    if (env && env[0] != '\0') {
-      const long long mb = std::atoll(env);
-      return mb > 0 ? (static_cast<size_t>(mb) << 20) : 0u;
-    }
-    // Default 0: L2 chunking inside ModUpForHoistBatch splits B=8 batches into
-    // 1-2 CT chunks and multiplies tiny NTT/ModUp launches (+51..114 ms/L on 4090).
-    // Opt-in via CHEDDAR_MODSWITCH_L2_MB=<MB> if VRAM-constrained.
-    return 0u;
-  }();
+  const size_t modup_l2_budget = ModSwitchL2Budget(l2_bytes);
   if (modup_l2_budget > 0) {
     const size_t per_ct_bytes =
         static_cast<size_t>(num_q_primes +
@@ -1081,7 +1079,7 @@ template <typename word>
 void ModSwitchHandler<word>::ModDownBatch(
     const DvView<word>* dst_views, word* const* dst_ptrs,
     const word* const* src_ptrs, int batch_size, const NPInfo& np_src,
-    cudaStream_t stream) const {
+    cudaStream_t stream, size_t l2_bytes) const {
   AssertTrue(dst_views != nullptr && dst_ptrs != nullptr &&
                  src_ptrs != nullptr && batch_size > 0,
              "ModDownBatch: invalid batch");
@@ -1093,7 +1091,7 @@ void ModSwitchHandler<word>::ModDownBatch(
   }
   if (ModDownBatchEnabled()) {
     ModDownBatchWorker(dst_views, dst_ptrs, src_ptrs, batch_size,
-                       ModDownType::ModDown, stream);
+                       ModDownType::ModDown, stream, l2_bytes);
   } else {
     const int degree = param_.degree_;
     const int src_size = np_src.GetNumTotal() * degree;
@@ -1109,14 +1107,15 @@ void ModSwitchHandler<word>::ModDownBatch(
 template <typename word>
 void ModSwitchHandler<word>::ModDownBatch(
     word* const* dst_ptrs, const word* const* src_ptrs, int batch_size,
-    cudaStream_t stream) const {
+    cudaStream_t stream, size_t l2_bytes) const {
   const NPInfo np = param_.LevelToNP(level_, num_aux_);
   const int degree = param_.degree_;
   std::vector<DvView<word>> views;
   views.reserve(batch_size);
   for (int i = 0; i < batch_size; ++i)
     views.emplace_back(dst_ptrs[i], np.GetNumQ() * degree, 0);
-  ModDownBatch(views.data(), dst_ptrs, src_ptrs, batch_size, np, stream);
+  ModDownBatch(views.data(), dst_ptrs, src_ptrs, batch_size, np, stream,
+               l2_bytes);
 }
 
 template <typename word>
@@ -1152,7 +1151,7 @@ void ModSwitchHandler<word>::ModDownAndRescaleBatch(
     const DvView<word>* dst_views, word* const* dst_ptrs,
     const word* const* src_ptrs, const word* const* /*src2_ptrs*/,
     word* const* /*scratch_ptrs*/, int batch_size, const NPInfo& np_src,
-    cudaStream_t stream) const {
+    cudaStream_t stream, size_t l2_bytes) const {
   AssertTrue(dst_views != nullptr && dst_ptrs != nullptr &&
                  src_ptrs != nullptr && batch_size > 0,
              "ModDownAndRescaleBatch: invalid batch");
@@ -1171,7 +1170,7 @@ void ModSwitchHandler<word>::ModDownAndRescaleBatch(
   }
   if (ModDownBatchEnabled()) {
     ModDownBatchWorker(dst_views, dst_ptrs, src_ptrs, batch_size,
-                       ModDownType::ModDownAndRescale, stream);
+                       ModDownType::ModDownAndRescale, stream, l2_bytes);
   } else {
     const int src_size = np_src.GetNumTotal() * degree;
     const int src_aux_size = np_src.num_aux_ * degree;
@@ -1187,7 +1186,7 @@ template <typename word>
 void ModSwitchHandler<word>::ModDownBatchWorker(
     const DvView<word>* dst_views, word* const* dst_ptrs,
     const word* const* src_ptrs, int batch_size, ModDownType type,
-    cudaStream_t stream) const {
+    cudaStream_t stream, size_t l2_bytes) const {
   if (batch_size == 2 && ParallelModDownPairEnabled() && !IsInParallelStreams() &&
       (stream == cudaStreamLegacy || stream == ActiveStream())) {
     gpu::parallel(
@@ -1228,14 +1227,7 @@ void ModSwitchHandler<word>::ModDownBatchWorker(
   // L2-resident tiling for ModDown/Rescale batches (INN-W2B-2B): keeps INTT
   // scratch and FusedModDown -> NTTPhase2 dst tiles hot in L2 cache while
   // bounding batch_src_intt_scratch_ VRAM.
-  static const size_t moddown_l2_budget = []() -> size_t {
-    const char *env = std::getenv("CHEDDAR_MODSWITCH_L2_MB");
-    if (env && env[0] != '\0') {
-      const long long mb = std::atoll(env);
-      return mb > 0 ? (static_cast<size_t>(mb) << 20) : 0u;
-    }
-    return 0u;
-  }();
+  const size_t moddown_l2_budget = ModSwitchL2Budget(l2_bytes);
   int tile_polys = batch_size;
   if (moddown_l2_budget > 0 && batch_size > 2) {
     const size_t per_poly_bytes =

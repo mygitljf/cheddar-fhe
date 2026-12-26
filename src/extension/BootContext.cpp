@@ -13,6 +13,7 @@
 #include "common/CommonUtils.h"
 #include "common/PrimeUtils.h"
 #include "common/StreamContext.h"
+#include "common/SeededKey.h"
 #include "core/Execution.h"
 #include "extension/BootScale.h"
 
@@ -59,29 +60,39 @@ uint64_t FingerprintEvk(const cheddar::EvaluationKey<word> &evk) {
     MixHash(h, reinterpret_cast<uintptr_t>(v.data()));
     MixHash(h, static_cast<uint64_t>(v.size()));
   }
+  for (const auto &v : evk.boot_ax_) {
+    MixHash(h, reinterpret_cast<uintptr_t>(v.data()));
+    MixHash(h, static_cast<uint64_t>(v.size()));
+  }
   if (evk.IsSeeded() && evk.Seed() != nullptr) {
     for (int i = 0; i < 8; ++i) MixHash(h, static_cast<uint64_t>(evk.Seed()[i]));
   }
   return h;
 }
 
-int BootEvalModBatchWidth() {
-  static const int w = []() -> int {
-    const char *v = std::getenv("CHEDDAR_BOOT_EVALMOD_BATCH");
-    if (!v || v[0] == '\0') return 1;
-    const int n = std::atoi(v);
-    return n >= 1 ? n : 1;
-  }();
-  return w;
+// The 4/3 CtS-first schedule with dense seeded keys was measured on
+// sm_80 and sm_120. Keep other presets on their previous defaults.
+template <typename word>
+bool PreferBatchedBoot(const cheddar::Parameter<word> &param,
+                       const cheddar::BootParameter &boot,
+                       const cheddar::EvkMap<word> &keys) {
+  if constexpr (!std::is_same_v<word, uint32_t>) return false;
+  const char *fused = std::getenv("CHEDDAR_BSGS_FUSED");
+  return param.degree_ == 65536 && param.dnum_ == 4 &&
+         boot.num_cts_levels_ == 4 && boot.num_stc_levels_ == 3 &&
+         (!fused || *fused != '0') &&
+         keys.GetMultiplicationKey().IsSeeded();
 }
 
-bool BootBatchGraphEnabled() {
-  static const bool enabled = []() -> bool {
-    const char *v = std::getenv("CHEDDAR_BOOT_BATCH_GRAPH");
-    if (!v || v[0] == '\0') return false;
-    return std::atoi(v) != 0;
-  }();
-  return enabled;
+int BootEvalModBatchWidth(bool prefer_batch) {
+  const char *v = std::getenv("CHEDDAR_BOOT_EVALMOD_BATCH");
+  if (v && *v) return std::max(1, std::atoi(v));
+  return prefer_batch ? 2 : 1;
+}
+
+bool BootBatchGraphEnabled(bool prefer_batch) {
+  const char *v = std::getenv("CHEDDAR_BOOT_BATCH_GRAPH");
+  return v && *v ? std::atoi(v) != 0 : prefer_batch;
 }
 
 bool BootEvalModParallelEnabled() {
@@ -145,7 +156,7 @@ struct BootContext<word>::BootGraphCache {
   NPInfo shared_out_np{0, 0, 0};
   bool shared_stage_ready = false;
   std::vector<std::unique_ptr<Entry>> entries;
-  std::map<std::pair<int, bool>, std::vector<int>> required_rot_cache;
+  std::map<std::pair<int, bool>, std::vector<std::pair<int, int>>> required_rot_cache;
   bool disabled = false;
 
   void EnsureSharedStage(const NPInfo &in_np, const NPInfo &out_np) {
@@ -274,6 +285,18 @@ BootContext<word>::BootContext(const Parameter<word> &param,
                                const BootParameter &boot_param,
                                const BootExecutionPlan &execution_plan)
     : Base(param), execution_plan_{execution_plan}, boot_param_{boot_param} {
+  this->boot_only_cache_ = std::is_same_v<word, uint32_t> &&
+      !boot_param.stc_first_ && param.degree_ == 65536 && param.dnum_ == 4 &&
+      param.max_level_ == 29 && boot_param.num_cts_levels_ == 4 &&
+      boot_param.num_stc_levels_ == 3;
+  if (this->boot_only_cache_) {
+    this->boot_cache_bytes_ = HotEvkBudgetBytes();
+    int dev = 0, major = 0;
+    if (cudaGetDevice(&dev) == cudaSuccess &&
+        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) ==
+            cudaSuccess && major == 12)
+      this->boot_hoist_l2_bytes_ = 56ULL << 20;
+  }
   // Check if param and boot_param is consistent
   AssertTrue(param.max_level_ == boot_param.max_level_,
              "Parameter mismatch for BootContext");
@@ -404,9 +427,50 @@ void BootContext<word>::PrepareEvalSpecialFFT(int num_slots,
   AssertTrue(IsPowOfTwo(num_slots), "Only power-of-two slots are supported");
   AssertTrue(!boot_param_.stc_first_ || variant == BootVariant::kNormal,
              "StC-first bootstrapping requires the normal variant");
-  // TODO: Implement PrepareBootConversionMatrices
-  eval_fft_.try_emplace(num_slots, GetContext(), boot_param_, num_slots,
-                        GetCtSConst(), GetStCConst(variant), execution_plan_);
+  if (eval_fft_.count(num_slots)) return;
+  const auto &bp = boot_param_;
+  const auto &param = this->param_;
+  // In the short StC-first chain, group sparse IFFT stages into three
+  // phases instead of four. The saved level pays for the [1, i] plaintext
+  // after EvalMod. The application still sees exactly levels 17 through 3.
+  const bool packed = sizeof(word) == 4 && bp.stc_first_ &&
+      param.degree_ == 65536 && param.dnum_ == 4 && num_slots <= 8192 &&
+      bp.max_level_ == 29 && bp.num_cts_levels_ == 4 && bp.num_stc_levels_ == 3 &&
+      bp.GetEndLevel() == 17 && bp.log_message_ratio_ == 11 &&
+      !execution_plan_.HasFFTOverrides();
+  if (packed) {
+    BootParameter sparse(bp.max_level_, bp.num_cts_levels_ - 1,
+                         bp.num_stc_levels_, bp.mod_coefficients_,
+                         bp.log_message_ratio_, bp.num_double_angle_,
+                         bp.initial_K_, true);
+    const int merge_level = sparse.GetEndLevel();
+    if (!sparse_eval_mod_) {
+      // The extra top prime pair is 60 bits. Reverse the scale recurrence
+      // to keep the output near 2^58 over the eight polynomial levels.
+      std::vector<double> products;
+      for (int l = sparse.GetEvalModStartLevel(); l > merge_level; --l)
+        products.push_back(param.GetRescalePrimeProd(l));
+      double start = SelectBootEvalModStartScale(products, std::ldexp(1., 58), false);
+      sparse_eval_mod_ = std::make_unique<EvalMod<word>>(GetContext(), sparse, 1., start);
+    }
+    const double cts = GetCtSConst() * sparse_eval_mod_->start_scale_ /
+                       GetBootEvalModStartScale(param, bp);
+    std::vector<Complex> phases(2 * num_slots, Complex(0, 1));
+    std::fill_n(phases.begin(), num_slots, Complex(1, 0));
+    // With unit EvalMod gain, the effective message scale is S_end / R.
+    const double scale = std::ldexp(param.GetScale(bp.GetEndLevel()),
+                                    bp.log_message_ratio_) *
+                         param.GetRescalePrimeProd(merge_level) /
+                         sparse_eval_mod_->end_scale_;
+    Pt merge;
+    this->encoder_.Encode(merge, merge_level, scale, phases);
+    eval_fft_.try_emplace(num_slots, GetContext(), sparse, num_slots, cts,
+                          GetStCConst(variant), execution_plan_, true);
+    sparse_recombine_.emplace(num_slots, std::move(merge));
+  } else {
+    eval_fft_.try_emplace(num_slots, GetContext(), bp, num_slots,
+                          GetCtSConst(), GetStCConst(variant), execution_plan_);
+  }
   boot_variant_.try_emplace(num_slots, variant);
 }
 
@@ -624,7 +688,7 @@ void BootContext<word>::ModUpToMaxBatch(std::vector<Ct *> &res,
     }
     std_mod_switcher.ModDownBatch(md_views.data(), md_dst.data(), md_src.data(),
                                   static_cast<int>(2 * B), max_level_np_qp,
-                                  ActiveStream());
+                                  ActiveStream(), this->boot_hoist_l2_bytes_);
   } else {
     for (size_t b = 0; b < B; ++b) {
       res[b]->bx_ = std::move(tmp_bx[b]);
@@ -691,6 +755,38 @@ void BootContext<word>::EvaluateModBatch(const std::vector<Ct *> &res,
   }
 }
 
+// The packed CtS output repeats [z, -iz]. Adding its conjugate extracts
+// [2 Re z, 2 Im z] with exactly the same normalization as UnpackRI.
+template <typename word>
+void BootContext<word>::FinishSparse(std::vector<Ct *> &res,
+                                     std::vector<const Ct *> inputs,
+                                     int num_slots,
+                                     const EvkMap<word> &keys) const {
+  const size_t width = BootEvalModBatchWidth(
+      PreferBatchedBoot(this->param_, boot_param_, keys));
+  if (res.size() == 1)
+    this->HConjAdd(*res[0], *inputs[0], *inputs[0], keys.GetConjugationKey());
+  else
+    this->HConjAddBatch(res, inputs, keys.GetConjugationKey());
+  for (size_t off = 0; off < res.size(); off += width) {
+    auto end = res.begin() + std::min(off + width, res.size());
+    std::vector<Ct *> part(res.begin() + off, end);
+    std::vector<const Ct *> src(part.begin(), part.end());
+    sparse_eval_mod_->EvaluateBatch(GetContext(), part, src, keys.GetMultiplicationKey());
+  }
+  const auto &merge = sparse_recombine_.at(num_slots);
+  for (auto *ct : res) {
+    Ct product;
+    this->Mult(product, *ct, merge);
+    this->Rescale(*ct, product);
+  }
+  inputs.assign(res.begin(), res.end());
+  if (res.size() == 1)
+    this->HRotAdd(*res[0], *res[0], *res[0], keys.GetRotationKey(num_slots), num_slots);
+  else
+    this->HRotAddBatch(res, inputs, keys.GetRotationKey(num_slots), num_slots);
+}
+
 template <typename word>
 void BootContext<word>::BootLevelZeroImpl(Ct &res, const Ct &input,
                                           const EvkMap<word> &evk_map,
@@ -733,8 +829,12 @@ void BootContext<word>::BootLevelZeroImpl(Ct &res, const Ct &input,
   CoeffToSlot(main_ct, num_slots, main_ct, evk_map, min_ks);
 
   // 3. Extract real/imag part and perform EvalMod
-  main_ct.SetScale(eval_mod_->start_scale_);
-  if (separate_real_imag) {
+  const bool packed = sparse_recombine_.count(num_slots);
+  main_ct.SetScale(packed ? sparse_eval_mod_->start_scale_ : eval_mod_->start_scale_);
+  if (packed) {
+    std::vector<Ct *> dst{&res};
+    FinishSparse(dst, {&main_ct}, num_slots, evk_map);
+  } else if (separate_real_imag) {
     const bool remove_imaginary =
         boot_variant_.at(num_slots) == BootVariant::kImaginaryRemoving;
     if (remove_imaginary) {
@@ -744,7 +844,8 @@ void BootContext<word>::BootLevelZeroImpl(Ct &res, const Ct &input,
       Ct ct_conj;
       this->HConj(ct_conj, main_ct, evk_map.GetConjugationKey());
       this->UnpackRI(res, ct_conj, main_ct, ct_conj);
-      if (BootEvalModBatchWidth() >= 2) {
+      if (BootEvalModBatchWidth(PreferBatchedBoot(
+              this->param_, boot_param_, evk_map)) >= 2) {
         std::vector<Ct *> em_dst{&res, &ct_conj};
         std::vector<const Ct *> em_src{&res, &ct_conj};
         EvaluateModBatch(em_dst, em_src, evk_map.GetMultiplicationKey());
@@ -848,9 +949,14 @@ void BootContext<word>::BootBatchLevelZeroImpl(
   CoeffToSlotBatch(main_ptrs, num_slots, main_cptrs, evk_map, min_ks);
 
   // 4. Batched HConj + UnpackRI + EvalModBatch + PairPack.
-  for (size_t b = 0; b < B; ++b) main_cts[b].SetScale(eval_mod_->start_scale_);
-  const size_t em_chunk = static_cast<size_t>(BootEvalModBatchWidth());
-  if (separate_real_imag) {
+  const bool packed = sparse_recombine_.count(num_slots);
+  for (Ct &ct : main_cts)
+    ct.SetScale(packed ? sparse_eval_mod_->start_scale_ : eval_mod_->start_scale_);
+  const size_t em_chunk = BootEvalModBatchWidth(
+      PreferBatchedBoot(this->param_, boot_param_, evk_map));
+  if (packed) {
+    FinishSparse(res, main_cptrs, num_slots, evk_map);
+  } else if (separate_real_imag) {
     const bool remove_imaginary =
         boot_variant_.at(num_slots) == BootVariant::kImaginaryRemoving;
     if (remove_imaginary) {
@@ -918,6 +1024,108 @@ void BootContext<word>::BootBatchLevelZeroImpl(
 }
 
 template <typename word>
+void BootContext<word>::PromoteBootRotations(
+    const EvkMap<word> &keys,
+    const std::vector<std::pair<int, int>> &rotations) const {
+  if (!this->boot_only_cache_) {
+    this->MaybePromoteHotEvk(keys.GetMultiplicationKey(), true);
+    this->MaybePromoteHotEvk(keys.GetConjugationKey(), true);
+    if (this->param_.IsUsingSparseSecretEncapsulation()) {
+      this->MaybePromoteHotEvk(keys.GetDenseToSparseKey(), true);
+      this->MaybePromoteHotEvk(keys.GetSparseToDenseKey(), true);
+    }
+    for (const auto &[rot, _lvl] : rotations)
+      this->MaybePromoteHotEvk(keys.GetRotationKey(rot), true);
+    return;
+  }
+  if (!this->boot_cache_bytes_) return;
+  // When 32K full-slot bootstrapping is prepared (PRISMMOE default and
+  // multi-slot benchmarks), promote 32K's exact rotation set & levels directly
+  // so sparse slots (256/2048/8192) running earlier never starve 32K's budget.
+  std::vector<std::pair<int, int>> pinned_32k;
+  const std::vector<std::pair<int, int>> *active_rots = &rotations;
+  if (eval_fft_.count(32768) != 0) {
+    EvkRequest req32k;
+    AddRequiredRotations(req32k, 32768, /*min_ks=*/false);
+    pinned_32k.reserve(req32k.size());
+    for (const auto &[rot, lvl] : req32k) {
+      if (rot > 0 && keys.find(rot) != keys.end()) {
+        pinned_32k.emplace_back(rot, lvl);
+      }
+    }
+    std::sort(pinned_32k.begin(), pinned_32k.end());
+    if (!pinned_32k.empty()) active_rots = &pinned_32k;
+  }
+  auto find_level = [&](int rot) -> int {
+    auto it = std::lower_bound(
+        active_rots->begin(), active_rots->end(), rot,
+        [](const std::pair<int, int> &p, int r) { return p.first < r; });
+    return (it != active_rots->end() && it->first == rot) ? it->second : -1;
+  };
+  auto promote_exact = [&](int rot, int level) {
+    if (level < 0) return;
+    const NPInfo np = this->param_.LevelToNP(level);
+    const int po = this->param_.GetMaxNumTer() - np.num_ter_;
+    const int need_q = po + np.GetNumQ();
+    const int digits = DivCeil(need_q, this->param_.alpha_);
+    this->MaybePromoteHotEvk(keys.GetRotationKey(rot), true, digits, need_q);
+  };
+  // Promote complete baby-step groups in ROI order using exact per-rotation
+  // Q-limb counts from EvkRequest so no VRAM is wasted on unused Q limbs:
+  // 1) rot 1..15 (shared by CtS L26 [42Q, 4d] and StC L17 [24Q, 2d], 810 MiB)
+  // 2) CtS L28 (256..1792, 46Q, 4d, 406 MiB)
+  // 3) CtS L29 (2048..14336, 46Q, 4d, 406 MiB)
+  // 4) CtS L27 (16..240, 44Q, 4d, 840 MiB, when cap >= 2680 MiB; also covers
+  //    7 of StC L16 baby steps and CtS L26 / StC L17 giant steps)
+  // 5) Remaining StC L16 (32..480, 22Q, 2d) and StC L15 (1024..15360, 20Q, 2d)
+  // 6) Remaining requested rotations (giant steps), lowest level first.
+  for (int i = 1; i <= 15; ++i) {
+    promote_exact(i, find_level(i));
+  }
+  if (this->boot_cache_bytes_ >= (1980ULL << 20)) {
+    for (int rot = 256; rot < 2048; rot += 256) {
+      promote_exact(rot, find_level(rot));
+    }
+  }
+  if (this->boot_cache_bytes_ >= (1650ULL << 20)) {
+    for (int rot = 2048; rot < 16384; rot += 2048) {
+      promote_exact(rot, find_level(rot));
+    }
+  }
+  if (this->boot_cache_bytes_ >= (2680ULL << 20)) {
+    for (int rot = 16; rot < 256; rot += 16) {
+      promote_exact(rot, find_level(rot));
+    }
+  }
+  for (int stride : {32, 1024}) {
+    for (int i = 1; i <= 15; ++i) {
+      const int rot = i * stride;
+      const int lvl = find_level(rot);
+      if (lvl < 0) continue;
+      if (keys.GetRotationKey(rot).boot_ax_.empty()) {
+        const NPInfo np = this->param_.LevelToNP(std::min(lvl, 17));
+        const int po = this->param_.GetMaxNumTer() - np.num_ter_;
+        const int need_q = po + np.GetNumQ();
+        const int digits = DivCeil(need_q, this->param_.alpha_);
+        this->MaybePromoteHotEvk(keys.GetRotationKey(rot), true, digits,
+                                 need_q);
+      }
+    }
+  }
+  std::vector<std::pair<int, int>> rem;
+  rem.reserve(active_rots->size());
+  for (const auto &[rot, lvl] : *active_rots) {
+    if (lvl >= 0 && keys.GetRotationKey(rot).boot_ax_.empty()) {
+      rem.emplace_back(lvl, rot);
+    }
+  }
+  std::sort(rem.begin(), rem.end());
+  for (const auto &[lvl, rot] : rem) {
+    promote_exact(rot, lvl);
+  }
+}
+
+template <typename word>
 void BootContext<word>::Boot(Ct &res, const Ct &input,
                              const EvkMap<word> &evk_map, bool min_ks) const {
   int input_num_slots = input.GetNumSlots();
@@ -953,27 +1161,11 @@ void BootContext<word>::Boot(Ct &res, const Ct &input,
         if (rot_indices.empty()) {
           EvkRequest req;
           AddRequiredRotations(req, num_slots, min_ks);
-          for (const auto &[rot_idx, _lvl] : req) {
-            rot_indices.push_back(rot_idx);
+          for (const auto &[rot_idx, lvl] : req) {
+            rot_indices.emplace_back(rot_idx, lvl);
           }
         }
-        // Proactively promote Boot EVKs into the Hybrid Hot-EVK cache before
-        // fingerprinting / CUDA Graph capture so the captured graph executes
-        // zero-ChaCha coalesced Hot kernels (BSHotKernel, GiantHot, PAccumHot).
-        this->MaybePromoteHotEvk(evk_map.GetMultiplicationKey(),
-                                 /*priority=*/true);
-        this->MaybePromoteHotEvk(evk_map.GetConjugationKey(),
-                                 /*priority=*/true);
-        if (this->param_.IsUsingSparseSecretEncapsulation()) {
-          this->MaybePromoteHotEvk(evk_map.GetDenseToSparseKey(),
-                                   /*priority=*/true);
-          this->MaybePromoteHotEvk(evk_map.GetSparseToDenseKey(),
-                                   /*priority=*/true);
-        }
-        for (int rot_idx : rot_indices) {
-          this->MaybePromoteHotEvk(evk_map.GetRotationKey(rot_idx),
-                                   /*priority=*/true);
-        }
+        PromoteBootRotations(evk_map, rot_indices);
         uint64_t evk_fp = 0xcbf29ce484222325ULL;
         MixHash(evk_fp, FingerprintEvk(evk_map.GetMultiplicationKey()));
         MixHash(evk_fp, FingerprintEvk(evk_map.GetConjugationKey()));
@@ -981,7 +1173,7 @@ void BootContext<word>::Boot(Ct &res, const Ct &input,
           MixHash(evk_fp, FingerprintEvk(evk_map.GetDenseToSparseKey()));
           MixHash(evk_fp, FingerprintEvk(evk_map.GetSparseToDenseKey()));
         }
-        for (int rot_idx : rot_indices) {
+        for (const auto &[rot_idx, _lvl] : rot_indices) {
           MixHash(evk_fp, static_cast<uint64_t>(rot_idx));
           MixHash(evk_fp, FingerprintEvk(evk_map.GetRotationKey(rot_idx)));
         }
@@ -1195,7 +1387,8 @@ void BootContext<word>::BootBatch(std::vector<Ct *> &res,
     serial_fallback();
     return;
   } else {
-    if (!BootBatchGraphEnabled()) {
+    if (!BootBatchGraphEnabled(
+            !min_ks && PreferBatchedBoot(this->param_, boot_param_, evk_map))) {
       serial_fallback();
       return;
     }
@@ -1243,19 +1436,11 @@ void BootContext<word>::BootBatch(std::vector<Ct *> &res,
         if (rot_indices.empty()) {
           EvkRequest req;
           AddRequiredRotations(req, num_slots, min_ks);
-          for (const auto &[rot_idx, _lvl] : req) {
-            rot_indices.push_back(rot_idx);
+          for (const auto &[rot_idx, lvl] : req) {
+            rot_indices.emplace_back(rot_idx, lvl);
           }
         }
-        this->MaybePromoteHotEvk(evk_map.GetMultiplicationKey(), true);
-        this->MaybePromoteHotEvk(evk_map.GetConjugationKey(), true);
-        if (this->param_.IsUsingSparseSecretEncapsulation()) {
-          this->MaybePromoteHotEvk(evk_map.GetDenseToSparseKey(), true);
-          this->MaybePromoteHotEvk(evk_map.GetSparseToDenseKey(), true);
-        }
-        for (int rot_idx : rot_indices) {
-          this->MaybePromoteHotEvk(evk_map.GetRotationKey(rot_idx), true);
-        }
+        PromoteBootRotations(evk_map, rot_indices);
         uint64_t evk_fp = 0xcbf29ce484222325ULL;
         MixHash(evk_fp, FingerprintEvk(evk_map.GetMultiplicationKey()));
         MixHash(evk_fp, FingerprintEvk(evk_map.GetConjugationKey()));
@@ -1263,7 +1448,7 @@ void BootContext<word>::BootBatch(std::vector<Ct *> &res,
           MixHash(evk_fp, FingerprintEvk(evk_map.GetDenseToSparseKey()));
           MixHash(evk_fp, FingerprintEvk(evk_map.GetSparseToDenseKey()));
         }
-        for (int rot_idx : rot_indices) {
+        for (const auto &[rot_idx, _lvl] : rot_indices) {
           MixHash(evk_fp, static_cast<uint64_t>(rot_idx));
           MixHash(evk_fp, FingerprintEvk(evk_map.GetRotationKey(rot_idx)));
         }
@@ -1481,6 +1666,49 @@ void BootContext<word>::BootBatch(std::vector<Ct *> &res,
 }
 
 template <typename word>
+void BootContext<word>::RefineStCFirst(std::vector<Ct *> &first,
+                                       const std::vector<const Ct *> &inputs,
+                                       const EvkMap<word> &keys,
+                                       int precision) const {
+  const size_t n = inputs.size();
+  AssertTrue(boot_param_.stc_first_ && first.size() == n && n > 0 && n <= 8,
+             "Invalid StC-first refinement batch");
+  const int end = boot_param_.GetEndLevel();
+  const double gain = std::ldexp(1., precision);
+  std::vector<Ct> residual(n), second(n), sum(n);
+  std::vector<Ct *> dst(n);
+  std::vector<const Ct *> src(n);
+  for (size_t i = 0; i < n; ++i) {
+    const int level = this->param_.NPToLevel(inputs[i]->GetNP());
+    AssertTrue(level >= boot_param_.GetInputLevel() && level <= end,
+               "Invalid StC-first refinement level");
+    // Amplify *before* LevelDown. Its rounding error is now divided by
+    // gain in the correction instead of being amplified along with it.
+    Ct high, down, original;
+    this->MultInlineConst(high, *first[i], gain, 1.);
+    this->LevelDown(down, high, level);
+    this->MultInlineConst(original, *inputs[i], gain, 1.);
+    this->Sub(residual[i], original, down);
+    src[i] = &residual[i];
+    dst[i] = &second[i];
+  }
+  if (n == 1)
+    Boot(*dst[0], *src[0], keys);
+  else
+    BootBatch(dst, src, keys);
+  // Align both terms at degree two, then round their sum only once.
+  const double scale = this->param_.GetScale(end);
+  for (size_t i = 0; i < n; ++i) {
+    Ct base, correction;
+    this->MultInlineConst(base, *first[i], 1., scale);
+    this->MultInlineConst(correction, second[i], 1. / gain, scale);
+    this->Add(sum[i], base, correction);
+    src[i] = &sum[i];
+  }
+  this->RescaleBatch(first, src);
+}
+
+template <typename word>
 double BootContext<word>::GetEvalModEndScale() const {
   AssertTrue(eval_mod_ != nullptr, "EvalMod not prepared");
   return eval_mod_->end_scale_;
@@ -1558,8 +1786,17 @@ void BootContext<word>::BootFromCoeffDomain(
 
   CoeffToSlot(main_ct, num_slots, main_ct, evk_map, min_ks);
 
+  if (sparse_recombine_.count(num_slots)) {
+    main_ct.SetScale(sparse_eval_mod_->start_scale_);
+    std::vector<Ct *> dst{&res};
+    FinishSparse(dst, {&main_ct}, num_slots, evk_map);
+    res.SetNumSlots(input_num_slots);
+    res.SetScale(this->param_.GetScale(boot_param_.GetEndLevel()));
+    return;
+  }
+
   main_ct.SetScale(eval_mod_->start_scale_);
-  if (full_slot) {
+  if (full_slot || boot_param_.stc_first_) {
     const bool remove_imaginary =
         boot_variant_.at(num_slots) == BootVariant::kImaginaryRemoving;
     if (remove_imaginary) {
@@ -1577,7 +1814,12 @@ void BootContext<word>::BootFromCoeffDomain(
     this->HConjAdd(res, main_ct, main_ct, evk_map.GetConjugationKey());
     EvaluateMod(res, res, evk_map.GetMultiplicationKey());
   }
-  res.SetNumSlots(full_slot ? half_degree : num_slots * 2);
+  if (boot_param_.stc_first_) {
+    res.SetNumSlots(input_num_slots);
+    res.SetScale(this->param_.GetScale(boot_param_.GetEndLevel()));
+  } else {
+    res.SetNumSlots(full_slot ? half_degree : num_slots * 2);
+  }
 }
 
 template <typename word>

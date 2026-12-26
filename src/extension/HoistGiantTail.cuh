@@ -53,7 +53,8 @@ struct GiantStoredTailPack {
   const uint32_t *modup[5]{};
   const uint32_t *key_b[5]{}, *key_a[5]{};
   const uint32_t *ct_bx = nullptr;
-  int key_extra = 0, prime_offset = 0, num_q = 0, num_total = 0, count = 0;
+  int key_extra = 0, ax_extra = 0, prime_offset = 0, num_q = 0, num_total = 0,
+      count = 0;
   uint32_t galois = 1;
   ModUpOriginalSlices<uint32_t> original_slices{};
   int digit_offset = 0;
@@ -127,25 +128,40 @@ __global__ void GiantHotPermuteAddKernel(
   const uint32_t q = basic::StreamingLoadConst(primes + limb);
   const int32_t qi = basic::StreamingLoadConst(inv_primes + limb);
   const size_t key_i = i + (limb >= num_q ? pack.key_extra : 0);
+  const size_t ax_i = i + (limb >= num_q ? pack.ax_extra : 0);
   const uint32_t mask = (1u << log_degree) - 1u;
   const uint32_t src_x0 = static_cast<uint32_t>(i & ~size_t(255)) & mask;
-  uint32_t rb[8] = {}, ra[8] = {};
+  uint64_t rb_acc[8] = {}, ra_acc[8] = {};
+  const uint64_t q_shift = static_cast<uint64_t>(q) << 32;
 #pragma unroll 1
   for (int j = 0; j < 5; ++j) {
     if (j >= count) break;
+    if (j == 4) {
+#pragma unroll
+      for (int v = 0; v < 8; ++v) {
+        if (rb_acc[v] >= q_shift) rb_acc[v] -= q_shift;
+        if (ra_acc[v] >= q_shift) ra_acc[v] -= q_shift;
+      }
+    }
     const uint32_t *digit = pack.modup[j];
     if constexpr (use_original_slices)
       digit = pack.original_slices.Select(pack.digit_offset + j, limb, digit);
     const uint32_t *kb_ptr = pack.key_b[j] + key_i;
-    const uint32_t *ka_ptr = pack.key_a[j] + key_i;
+    const uint32_t *ka_ptr = pack.key_a[j] + ax_i;
 #pragma unroll
     for (int v = 0; v < 8; ++v) {
       const uint32_t m = __ldg(digit + i + v * 32);
       const uint32_t b = __ldg(kb_ptr + v * 32);
       const uint32_t a = __ldg(ka_ptr + v * 32);
-      rb[v] = basic::Add(rb[v], basic::MultMontgomery(m, b, q, qi), q);
-      ra[v] = basic::Add(ra[v], basic::MultMontgomery(m, a, q, qi), q);
+      rb_acc[v] += static_cast<uint64_t>(m) * b;
+      ra_acc[v] += static_cast<uint64_t>(m) * a;
     }
+  }
+  uint32_t rb[8], ra[8];
+#pragma unroll
+  for (int v = 0; v < 8; ++v) {
+    rb[v] = basic::ReduceMontgomeryU64(rb_acc[v], q, qi);
+    ra[v] = basic::ReduceMontgomeryU64(ra_acc[v], q, qi);
   }
   if (pack.ct_bx != nullptr) {
 #pragma unroll
@@ -344,13 +360,25 @@ struct GiantSeededBatchPack {
   const uint32_t *ct_bx[kBatch]{};
   uint32_t *dst_b[kBatch]{};
   uint32_t *dst_a[kBatch]{};
-  int prime_offset = 0, polynomial_offset = 0, key_extra = 0, num_total = 0,
-      count = 0, digit_offset = 0;
+  const uint32_t *orig_ptr[kBatch]{};
+  int orig_start[8]{}, orig_end[8]{};
+  int orig_beta = 0;
+  int prime_offset = 0, polynomial_offset = 0, key_extra = 0, ax_extra = 0,
+      num_total = 0, count = 0, digit_offset = 0;
   uint32_t galois = 1;
-  ModUpOriginalSlices<uint32_t> original_slices[kBatch]{};
+
+  __device__ __forceinline__ const uint32_t *SelectModUp(
+      int b, int digit, int limb, const uint32_t *materialized) const {
+    const uint32_t *orig = orig_ptr[b];
+    if (orig != nullptr && digit >= 0 && digit < orig_beta &&
+        limb >= orig_start[digit] && limb < orig_end[digit]) {
+      return orig;
+    }
+    return materialized;
+  }
 };
-static_assert(sizeof(GiantSeededBatchPack<4>) + 5 * sizeof(void *) < 4096,
-              "batched giant tail launch pack exceeds 4 KiB");
+static_assert(sizeof(GiantSeededBatchPack<8>) + 5 * sizeof(void *) < 4096,
+              "batched giant tail launch pack<8> exceeds 4 KiB");
 
 template <int kBatch, bool accumulate, bool use_original_slices,
           int kWarps = (kBatch == 4 ? 2 : 4)>
@@ -418,7 +446,8 @@ __global__ void GiantSeededBatchPermuteAddKernel(
     uint32_t ka[8];
     const uint32_t *ka_base = pack.key_a[j];
     if (ka_base != nullptr) {
-      const uint32_t *ka_ptr = ka_base + key_i;
+      const size_t ax_i = i + (limb >= num_q ? pack.ax_extra : 0);
+      const uint32_t *ka_ptr = ka_base + ax_i;
 #pragma unroll
       for (int v = 0; v < 8; ++v) ka[v] = __ldg(ka_ptr + v * 32);
     } else {
@@ -443,7 +472,7 @@ __global__ void GiantSeededBatchPermuteAddKernel(
       uint32_t *sa_tile = sb_tile + 256;
       const uint32_t *digit = pack.modup[b][j];
       if constexpr (use_original_slices)
-        digit = pack.original_slices[b].Select(pack.digit_offset + j, limb, digit);
+        digit = pack.SelectModUp(b, pack.digit_offset + j, limb, digit);
       const bool add_ct = (j == 0 && pack.ct_bx[b] != nullptr);
 #pragma unroll
       for (int v = 0; v < 4; ++v) {

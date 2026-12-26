@@ -51,7 +51,7 @@ class EvalMod {
    * @param output_gain Multiplier for the value computed by EvalMod
    */
   EvalMod(ConstContextPtr<word> context, const BootParameter &boot_param,
-          double output_gain);
+          double output_gain, double start_scale = 0.0);
 
   EvalMod(const EvalMod &) = delete;
   EvalMod &operator=(const EvalMod &) = delete;

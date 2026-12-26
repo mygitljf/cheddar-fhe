@@ -602,6 +602,11 @@ __device__ __inline__ void MultConst(make_signed_t<word> &result,
                                      const make_signed_t<word> montgomery) {
   auto temp = basic::detail::__mult_montgomery_lazy<word>(
       a, static_cast<make_signed_t<word>>(b), prime, montgomery);
+  if constexpr (std::is_same_v<word, uint32_t>) {
+    const uint32_t u = static_cast<uint32_t>(temp);
+    result = static_cast<int32_t>(min(u, u + prime));
+    return;
+  }
   basic::AddIfNegative<word>(temp, prime);
   result = temp;
 }
@@ -612,6 +617,13 @@ __device__ __inline__ void MultConstNormalize(
     const word prime, const make_signed_t<word> montgomery) {
   auto temp = basic::detail::__mult_montgomery_lazy<word>(
       a, static_cast<make_signed_t<word>>(b), prime, montgomery);
+  if constexpr (std::is_same_v<word, uint32_t>) {
+    uint32_t u = static_cast<uint32_t>(temp);
+    u = min(u, u + prime);
+    result = (u > (prime >> 1)) ? static_cast<int32_t>(u - prime)
+                                : static_cast<int32_t>(u);
+    return;
+  }
   basic::AddIfNegative<word>(temp, prime);
   if (temp > (prime >> 1)) temp -= prime;
   result = temp;
