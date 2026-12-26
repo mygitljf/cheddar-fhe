@@ -51,7 +51,8 @@ class EvalSpecialFFT {
                  int num_slots, double cts_const, double stc_const);
   EvalSpecialFFT(ConstContextPtr<word> context, const BootParameter &boot_param,
                  int num_slots, double cts_const, double stc_const,
-                 const BootExecutionPlan &execution_plan);
+                 const BootExecutionPlan &execution_plan,
+                 bool pack_cts_output = false);
 
   EvalSpecialFFT(const EvalSpecialFFT &) = delete;
   EvalSpecialFFT &operator=(const EvalSpecialFFT &) = delete;

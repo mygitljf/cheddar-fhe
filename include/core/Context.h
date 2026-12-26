@@ -33,6 +33,10 @@ class Context {
 
   Context(const Parameter<word> &param);
 
+  bool boot_only_cache_ = false;
+  size_t boot_cache_bytes_ = 0;
+  size_t boot_hoist_l2_bytes_ = 0;
+
   void MatchResultWith(Ct &res, const Ct &a) const;
   void MatchResultWith(Ct &res, const Ct &a, const Ct &b) const;
   void AdjustLevelForMultKey(int &level, const int num_q,
@@ -555,10 +559,13 @@ class Context {
       const NPInfo &r_np, const std::vector<double> &scales,
       const std::vector<int> &num_slots, const Evk &key) const;
 
-  // Hybrid Hot-EVK cache promotion (INN-W2B-1A): lazily materializes ax_ for
-  // frequently reused seeded EVKs within CHEDDAR_HOT_EVK_BUDGET_MB while
-  // preserving strict VRAM headroom and 100% bit-exactness with ChaCha12.
-  bool MaybePromoteHotEvk(const Evk &key, bool priority = false) const;
+  size_t BootHoistL2Bytes() const { return boot_hoist_l2_bytes_; }
+
+  // A positive boot_digits reserves a digit prefix (optionally trimmed to
+  // boot_q_limbs Q limbs + all P limbs) for fused hoisting only.
+  // Ordinary promotion exposes the complete key to all consumers.
+  bool MaybePromoteHotEvk(const Evk &key, bool priority = false,
+                          int boot_digits = 0, int boot_q_limbs = 0) const;
 };
 
 template <typename word>

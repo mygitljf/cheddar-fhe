@@ -52,11 +52,10 @@ size_t HotEvkUsedBytes() {
   return g_hot_evk_used_bytes.load(std::memory_order_relaxed);
 }
 
-bool HotEvkTryReserveBytes(size_t bytes) {
-  const size_t budget = HotEvkBudgetBytes();
+bool HotEvkTryReserveBytes(size_t bytes, size_t budget) {
   if (budget == 0 || bytes == 0) return false;
   size_t cur = g_hot_evk_used_bytes.load(std::memory_order_relaxed);
-  while (cur + bytes <= budget) {
+  while (cur <= budget && bytes <= budget - cur) {
     if (g_hot_evk_used_bytes.compare_exchange_weak(
             cur, cur + bytes, std::memory_order_acq_rel,
             std::memory_order_relaxed)) {
@@ -318,6 +317,7 @@ EvaluationKey<word>::EvaluationKey(EvaluationKey &&other) noexcept
       bx_packed_meta_dv_(std::move(other.bx_packed_meta_dv_)),
       bx_packed_enabled_(other.bx_packed_enabled_),
       hot_ax_(std::move(other.hot_ax_)),
+      boot_ax_(std::move(other.boot_ax_)),
       hot_hits_(other.hot_hits_),
       hot_bytes_(other.hot_bytes_) {
   for (int i = 0; i < 8; ++i) seed_[i] = other.seed_[i];
@@ -341,6 +341,7 @@ EvaluationKey<word> &EvaluationKey<word>::operator=(
   bx_packed_meta_dv_ = std::move(other.bx_packed_meta_dv_);
   bx_packed_enabled_ = other.bx_packed_enabled_;
   hot_ax_ = std::move(other.hot_ax_);
+  boot_ax_ = std::move(other.boot_ax_);
   hot_hits_ = other.hot_hits_;
   hot_bytes_ = other.hot_bytes_;
   other.hot_bytes_ = 0;
@@ -361,6 +362,7 @@ void EvaluationKey<word>::ClearHotAx() const {
     hot_bytes_ = 0;
   }
   hot_ax_.clear();
+  boot_ax_.clear();
 }
 
 template <typename word>

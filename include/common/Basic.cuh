@@ -171,6 +171,10 @@ __inline__ __device__ word
 ReduceMontgomery(const make_signed_double_word_t<word> a, const word q,
                  const make_signed_t<word> q_inv) {
   auto res = detail::__montgomery_reduction_lazy<word>(a, q, q_inv);
+  if constexpr (std::is_same_v<word, uint32_t>) {
+    const uint32_t u = static_cast<uint32_t>(res);
+    return min(u, u + q);
+  }
   AddIfNegative<word>(res, q);
   return static_cast<word>(res);
 }
@@ -189,12 +193,20 @@ __inline__ __device__ uint32_t ReduceMontgomeryU64(const uint64_t acc,
                                                    const int32_t q_inv) {
   uint32_t lo_u, hi_u;
   asm("mov.b64 {%0, %1}, %2;" : "=r"(lo_u), "=r"(hi_u) : "l"(acc));
-  if (hi_u >= q) hi_u -= q;
+  hi_u = min(hi_u, hi_u - q);
   const uint32_t t_u = lo_u * static_cast<uint32_t>(q_inv);
   const uint32_t hi_tq = __umulhi(t_u, q);
-  int32_t res = static_cast<int32_t>(hi_u) - static_cast<int32_t>(hi_tq);
-  AddIfNegative<uint32_t>(res, q);
-  return static_cast<uint32_t>(res);
+  const uint32_t diff = hi_u - hi_tq;
+  return min(diff, diff + q);
+}
+
+// Branchless reduction of an unsigned 64-bit accumulator from [0, 2*q*2^32)
+// into [0, q*2^32) modulo q*2^32, preserving (acc * 2^-32) mod q.
+__inline__ __device__ void ClampU64Hi(uint64_t &acc, const uint32_t q) {
+  uint32_t lo, hi;
+  asm("mov.b64 {%0, %1}, %2;" : "=r"(lo), "=r"(hi) : "l"(acc));
+  hi = min(hi, hi - q);
+  asm("mov.b64 %0, {%1, %2};" : "=l"(acc) : "r"(lo), "r"(hi));
 }
 
 // Exact lazy Montgomery reduction for signed 64-bit accumulator
@@ -203,15 +215,13 @@ __inline__ __device__ uint32_t ReduceMontgomeryU64(const uint64_t acc,
 __inline__ __device__ uint32_t ReduceMontgomeryS64Wide(const int64_t acc,
                                                        const uint32_t q,
                                                        const int32_t q_inv) {
-  uint32_t lo_u;
-  int32_t hi_s;
-  asm("mov.b64 {%0, %1}, %2;" : "=r"(lo_u), "=r"(hi_s) : "l"(acc));
-  AddIfNegative<uint32_t>(hi_s, q);
+  uint32_t lo_u, hi_u;
+  asm("mov.b64 {%0, %1}, %2;" : "=r"(lo_u), "=r"(hi_u) : "l"(acc));
+  hi_u = min(hi_u, hi_u + q);
   const uint32_t t_u = lo_u * static_cast<uint32_t>(q_inv);
   const uint32_t hi_tq = __umulhi(t_u, q);
-  int32_t res = hi_s - static_cast<int32_t>(hi_tq);
-  AddIfNegative<uint32_t>(res, q);
-  return static_cast<uint32_t>(res);
+  const uint32_t diff = hi_u - hi_tq;
+  return min(diff, diff + q);
 }
 
 // Exact Montgomery reduction for signed 64-bit accumulator bounded by
@@ -230,9 +240,8 @@ __inline__ __device__ uint32_t ReduceMontgomeryS64Bound2Q(const int64_t acc,
   if (hi_s >= qs) hi_s -= qs;
   const uint32_t t_u = lo_u * static_cast<uint32_t>(q_inv);
   const uint32_t hi_tq = __umulhi(t_u, q);
-  int32_t res = hi_s - static_cast<int32_t>(hi_tq);
-  AddIfNegative<uint32_t>(res, q);
-  return static_cast<uint32_t>(res);
+  const uint32_t diff = static_cast<uint32_t>(hi_s) - hi_tq;
+  return min(diff, diff + q);
 }
 
 /**
@@ -247,6 +256,12 @@ __inline__ __device__ uint32_t ReduceMontgomeryS64Bound2Q(const int64_t acc,
 template <typename word>
 __inline__ __host__ __device__ word Add(const word a, const word b,
                                         const word q) {
+#if defined(__CUDA_ARCH__)
+  if constexpr (std::is_same_v<word, uint32_t>) {
+    const uint32_t s = a + b;
+    return min(s, s - q);
+  }
+#endif
   word res = a + b;
   if (res >= q) res -= q;
   return res;
@@ -264,6 +279,12 @@ __inline__ __host__ __device__ word Add(const word a, const word b,
 template <typename word>
 __inline__ __host__ __device__ word Sub(const word a, const word b,
                                         const word q) {
+#if defined(__CUDA_ARCH__)
+  if constexpr (std::is_same_v<word, uint32_t>) {
+    const uint32_t d = a - b;
+    return min(d, d + q);
+  }
+#endif
   using signed_word = make_signed_t<word>;
   signed_word res = static_cast<signed_word>(a) - static_cast<signed_word>(b);
   AddIfNegative<word>(res, q);

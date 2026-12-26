@@ -1544,20 +1544,22 @@ __device__ __forceinline__ void NTTPhase2ForModDownShoupImpl(
     for (int i = 0; i < kPerThreadElems; ++i) {
       int32_t v = basic::detail::__mult_montgomery_lazy<uint32_t>(
           static_cast<int32_t>(original[i]), padding, prime, inv_prime);
-      if (v < 0) v += static_cast<int32_t>(prime);
+      uint32_t u = static_cast<uint32_t>(v);
+      u = min(u, u + prime);
       v = basic::detail::__mult_montgomery_lazy<uint32_t>(
-          v - static_cast<int32_t>(local[i]), scale, prime, inv_prime);
-      local[i] =
-          static_cast<uint32_t>(v < 0 ? v + static_cast<int32_t>(prime) : v);
+          static_cast<int32_t>(u) - static_cast<int32_t>(local[i]), scale,
+          prime, inv_prime);
+      const uint32_t r = static_cast<uint32_t>(v);
+      local[i] = min(r, r + prime);
     }
   } else {
 #pragma unroll
     for (int i = 0; i < kPerThreadElems; ++i) {
-      int32_t v = basic::detail::__mult_montgomery_lazy<uint32_t>(
+      const int32_t v = basic::detail::__mult_montgomery_lazy<uint32_t>(
           static_cast<int32_t>(original[i]) - static_cast<int32_t>(local[i]),
           scale, prime, inv_prime);
-      local[i] =
-          static_cast<uint32_t>(v < 0 ? v + static_cast<int32_t>(prime) : v);
+      const uint32_t r = static_cast<uint32_t>(v);
+      local[i] = min(r, r + prime);
     }
   }
   basic::VectorizedMove<uint32_t, kPerThreadElems>(dst_limb + coeff, local);
@@ -2270,15 +2272,20 @@ void NTTHandler<word>::NTTForModUpDigits(const ModUpDigitBatch<word> &batch,
     if (log_degree != j) return;
     if constexpr (std::is_same_v<word, uint32_t> && j == 16 && kFuseMontgomery) {
       if (fuse_conversion) {
-        static const int modup_tile = []() -> int {
+        static const int tile_override = []() -> int {
           const char *v = std::getenv("CHEDDAR_FUSED_MODUP_TILE");
           if (v && v[0] != '\0') {
             const int t = std::atoi(v);
             if (t == 2 || t == 3 || t == 4) return t;
           }
-          return IsSm120OrNewer() ? 3 : 4;
+          return 0;
         }();
         const bool is_sm120 = IsSm120OrNewer();
+        // Four output limbs per tile amortize conversion reads on the
+        // short d4 chain. Preserve explicit overrides and other chains.
+        const bool short_d4 = param_.dnum_ == 4 && param_.max_level_ == 29;
+        const int modup_tile = tile_override ? tile_override
+                                             : (is_sm120 && !short_d4 ? 3 : 4);
         // Zero-parameter-overhead LPT order: place heavy digits (src_len >= 12)
         // first in batch so light digits (e.g. src_len == 1) fill the wave tail.
         ModUpDigitBatch<word> ordered_batch = batch;

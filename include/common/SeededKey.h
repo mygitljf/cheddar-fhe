@@ -20,14 +20,12 @@ inline bool SeededPackedEvkEnabled() {
   return env != nullptr && std::atoi(env) != 0;
 }
 
-// Hybrid Resident Hot-EVK Cache (INN-W2B-1A): materializes ax_ on GPU from the
-// exact ChaCha12 seeded generator (differing_words=0) for hot EVKs up to a
-// VRAM-safe budget (CHEDDAR_HOT_EVK_BUDGET_MB; 0 = pure seeded, unset = auto:
-// 2800 MiB on 24GB GPUs, 8000 MiB on 48GB GPUs, 14000 MiB on >=60GB GPUs).
+// The optional budget counts the extra ChaCha-generated ax storage.
+// The client may supply a profile cap for a bootstrap-only cache.
 size_t HotEvkBudgetBytes();
 size_t HotEvkMinFreeHeadroomBytes();
 size_t HotEvkUsedBytes();
-bool HotEvkTryReserveBytes(size_t bytes);
+bool HotEvkTryReserveBytes(size_t bytes, size_t budget = HotEvkBudgetBytes());
 void HotEvkReleaseBytes(size_t bytes);
 
 namespace seeded {

@@ -65,7 +65,7 @@ class ModSwitchHandler {
       std::vector<std::vector<DvView<word>>> &dsts,
       const std::vector<DvConstView<word>> &srcs,
       std::vector<ModUpOriginalSlices<word>> &slices_out,
-      cudaStream_t stream = cudaStreamLegacy) const;
+      cudaStream_t stream = cudaStreamLegacy, size_t l2_bytes = 0) const;
   ModUpOriginalSlices<word> ModUpWithOriginalSlices(
       std::vector<DvView<word>> &dst, const DvConstView<word> &src) const;
   void ModDown(DvView<word> &dst, const DvConstView<word> &src) const;
@@ -74,10 +74,12 @@ class ModSwitchHandler {
   void ModDownBatch(const DvView<word>* dst_views, word* const* dst_ptrs,
                     const word* const* src_ptrs, int batch_size,
                     const NPInfo& np_src,
-                    cudaStream_t stream = cudaStreamLegacy) const;
+                    cudaStream_t stream = cudaStreamLegacy,
+                    size_t l2_bytes = 0) const;
   void ModDownBatch(word* const* dst_ptrs, const word* const* src_ptrs,
                     int batch_size,
-                    cudaStream_t stream = cudaStreamLegacy) const;
+                    cudaStream_t stream = cudaStreamLegacy,
+                    size_t l2_bytes = 0) const;
   void RescaleBatch(const DvView<word>* dst_views, word* const* dst_ptrs,
                     const word* const* src_ptrs, int batch_size,
                     const NPInfo& np_src,
@@ -89,7 +91,7 @@ class ModSwitchHandler {
       const DvView<word>* dst_views, word* const* dst_ptrs,
       const word* const* src_ptrs, const word* const* src2_ptrs,
       word* const* scratch_ptrs, int batch_size, const NPInfo& np_src,
-      cudaStream_t stream = cudaStreamLegacy) const;
+      cudaStream_t stream = cudaStreamLegacy, size_t l2_bytes = 0) const;
 
  private:
   // ModUp constants
@@ -156,7 +158,7 @@ class ModSwitchHandler {
   void ModDownBatchWorker(const DvView<word>* dst_views,
                           word* const* dst_ptrs,
                           const word* const* src_ptrs, int batch_size,
-                          ModDownType type, cudaStream_t stream) const;
+                          ModDownType type, cudaStream_t stream, size_t l2_bytes = 0) const;
 };
 
 }  // namespace cheddar

@@ -323,9 +323,21 @@ class EvaluationKey : public Container<word> {
   bool bx_packed_enabled_ = false;
 
   // Hybrid Resident Hot-EVK Cache (INN-W2B-1A): lazily materialized ax_
-  // generated from seed_ via exact ChaCha12 (bit-identical to seeded regen).
+  // generated from seed_ via the configured ChaCha rounds (bit-identical to seeded regen).
   // Owned via RAII so eviction/destruction automatically returns budget.
   mutable std::vector<DeviceVector<word>> hot_ax_;
+  // A bootstrap can use just the first two digits of a four-digit
+  // rotation. Keep that prefix separate from general key-switch views.
+  mutable std::vector<DeviceVector<word>> boot_ax_;
+  bool HasHoistAx(int end_digit, size_t min_elems = 0) const {
+    if (HasResidentAx()) return true;
+    if (static_cast<int>(boot_ax_.size()) < end_digit) return false;
+    return min_elems == 0 ||
+           (!boot_ax_.empty() && boot_ax_.front().size() >= min_elems);
+  }
+  const std::vector<DeviceVector<word>> &HoistAx() const {
+    return HasResidentAx() ? ResidentAx() : boot_ax_;
+  }
   mutable uint32_t hot_hits_ = 0;
   mutable size_t hot_bytes_ = 0;
 

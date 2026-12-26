@@ -38,11 +38,12 @@ EvalSpecialFFT<word>::EvalSpecialFFT(ConstContextPtr<word> context,
                                      const BootParameter &boot_param,
                                      int num_slots, double cts_const,
                                      double stc_const,
-                                     const BootExecutionPlan &execution_plan)
+                                     const BootExecutionPlan &execution_plan,
+                                     bool pack_cts_output)
     : num_slots_{num_slots}, boot_param_{boot_param},
       cts_const_{cts_const}, stc_const_{stc_const},
       full_slot_{num_slots == context->param_.degree_ / 2},
-      pack_real_imag_{!full_slot_ && !boot_param.stc_first_},
+      pack_real_imag_{!full_slot_ && (!boot_param.stc_first_ || pack_cts_output)},
       bs16_plan_{([](int degree) {
         const char *v = std::getenv("CHEDDAR_BOOT_BS16_PLAN");
         return v ? std::atoi(v) != 0 : degree == 65536;
@@ -89,10 +90,8 @@ std::pair<int, int> EvalSpecialFFT<word>::BSGSSplit(int num_diag,
       num_slots_ == (1 << 15) && boot_param_.num_stc_levels_ == 3;
 
   if (std::strcmp(policy, "sm120") == 0) {
-    if (stc_first_wide_candidate && fused_on) {
-      constexpr int bs = 32;
-      return {bs, DivCeil(num_diag, bs)};
-    }
+    // A 16-baby split keeps the low-level StC phases eligible for
+    // four-CT fusion (32 babies exceed the shared descriptor limit).
     // Measured sm_120 fused BSGS split:
     // - <=8 diagonals (sparse decode phases): single giant step (zero giant KS)
     // - <=16 diagonals: bs=8, gs=2
@@ -413,7 +412,7 @@ void EvalSpecialFFT<word>::PreparePlaintexts(ConstContextPtr<word> context) {
       phase_matrix = StripedMatrix::Mult(plain_fft_stages_[j], phase_matrix);
     }
 
-    if (i == 0 && pack_real_imag_) {
+    if (i == 0 && pack_real_imag_ && !boot_param_.stc_first_) {
       StripedMatrix extended(num_slots_ * 2, num_slots_ * 2);
       for (auto &[i, diag] : phase_matrix) {
         int dst_idx = i;
@@ -515,7 +514,7 @@ void EvalSpecialFFT<word>::EvaluateStC(ConstContextPtr<word> context, Ct &res,
   }
 
   Ct tmp;
-  if (pack_real_imag_) {
+  if (pack_real_imag_ && !boot_param_.stc_first_) {
     res.SetNumSlots(num_slots_ * 2);
     // res += HRot(res, num_slots_)
     context->HRotAdd(res, res, res, evk_map.GetRotationKey(num_slots_),
@@ -563,7 +562,7 @@ void EvalSpecialFFT<word>::EvaluateStCBatch(
   for (int i = 1; i < num_stc_phases; ++i) {
     stc_phases_.at(i).EvaluateBatch(context, res, cur, evk_map, min_ks);
   }
-  if (pack_real_imag_) {
+  if (pack_real_imag_ && !boot_param_.stc_first_) {
     for (Ct *ct : res) ct->SetNumSlots(num_slots_ * 2);
     cur.assign(res.begin(), res.end());
     context->HRotAddBatch(res, cur, evk_map.GetRotationKey(num_slots_),

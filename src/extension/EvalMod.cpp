@@ -13,14 +13,16 @@ EvalMod<word>::EvalMod(ConstContextPtr<word> context,
 
 template <typename word>
 EvalMod<word>::EvalMod(ConstContextPtr<word> context,
-                       const BootParameter &boot_param, double output_gain) {
+                       const BootParameter &boot_param, double output_gain,
+                       double start_scale) {
   AssertTrue(std::isfinite(output_gain) && output_gain > 0.,
              "Invalid EvalMod output gain");
   // Do not check here, checking handled by the BootContext
   int start_level = boot_param.GetEvalModStartLevel();
   int num_double_angle = boot_param.num_double_angle_;
   int double_angle_ratio = 1 << num_double_angle;
-  start_scale_ = GetBootEvalModStartScale(context->param_, boot_param);
+  start_scale_ = start_scale > 0. ? start_scale
+                                  : GetBootEvalModStartScale(context->param_, boot_param);
 
   // See the development notes for details
   int actual_K = (1 << boot_param.num_double_angle_) * boot_param.initial_K_;

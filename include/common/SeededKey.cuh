@@ -18,6 +18,8 @@ static_assert(CHEDDAR_SEEDED_CHACHA_ROUNDS == 8 ||
 
 __host__ __device__ __forceinline__ uint32_t Rotl(uint32_t x, int n) {
 #if defined(__CUDA_ARCH__)
+  if (n == 16) return __byte_perm(x, 0u, 0x1032u);
+  if (n == 8) return __byte_perm(x, 0u, 0x2103u);
   return __funnelshift_l(x, x, n);
 #else
   return (x << n) | (x >> (32 - n));
@@ -110,9 +112,8 @@ __device__ __forceinline__ uint32_t ReduceRaw64Fast(uint32_t lo, uint32_t hi,
                                                     uint32_t q, uint64_t mu) {
   const uint64_t raw = (uint64_t(hi) << 32) | lo;
   const uint64_t quot = __umul64hi(raw, mu);
-  uint32_t rem = lo - static_cast<uint32_t>(quot) * q;
-  if (rem >= q) rem -= q;
-  return rem;
+  const uint32_t rem = lo - static_cast<uint32_t>(quot) * q;
+  return min(rem, rem - q);
 }
 
 __device__ __forceinline__ uint32_t ReduceRaw64(uint64_t raw, uint32_t q,
@@ -145,7 +146,7 @@ __host__ __device__ __forceinline__ void BlockZeroRetry(
 #if CHEDDAR_SEEDED_CHACHA_ROUNDS == 8
 #pragma unroll
 #else
-#pragma unroll 1
+#pragma unroll 2
 #endif
 #endif
   for (int r = 0; r < CHEDDAR_SEEDED_CHACHA_ROUNDS / 2; ++r) {

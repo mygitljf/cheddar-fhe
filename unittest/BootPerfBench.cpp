@@ -1,4 +1,5 @@
 #include <cuda_runtime.h>
+#include <cuda_profiler_api.h>
 
 #include <algorithm>
 #include <cmath>
@@ -10,12 +11,14 @@
 #include <memory>
 #include <nlohmann/json.hpp>
 #include <numeric>
+#include <random>
 #include <string>
 #include <vector>
 
 #include "Random.h"
 #include "UserInterface.h"
 #include "common/StreamContext.h"
+#include "common/SeededKey.h"
 #include "extension/BootContext.h"
 
 using namespace cheddar;
@@ -95,6 +98,7 @@ TimingStats MeasureCudaOp(int warmup, int iters, SetupFn &&setup_fn,
 
   std::vector<double> times;
   times.reserve(iters);
+  if (std::getenv("CHEDDAR_BENCH_PROFILE")) cudaProfilerStart();
   for (int it = 0; it < iters; ++it) {
     setup_fn();
     cudaDeviceSynchronize();
@@ -108,6 +112,7 @@ TimingStats MeasureCudaOp(int warmup, int iters, SetupFn &&setup_fn,
     peak_mib = std::max(peak_mib, CurrentUsedMiB());
   }
 
+  if (std::getenv("CHEDDAR_BENCH_PROFILE")) cudaProfilerStop();
   cudaEventDestroy(ev_start);
   cudaEventDestroy(ev_stop);
 
@@ -168,6 +173,12 @@ void RunBoot2Iter(const BootContext<uint32_t> &c, Ciphertext<uint32_t> &out,
 
   Ciphertext<uint32_t> b1;
   c.Boot(b1, work_in, evk_map, false);
+  if (c.boot_param_.stc_first_) {
+    std::vector<Ciphertext<uint32_t> *> first{&b1};
+    c.RefineStCFirst(first, {&work_in}, evk_map, precision);
+    c.Copy(out, b1);
+    return;
+  }
   Ciphertext<uint32_t> b1_down;
   c.LevelDown(b1_down, b1, work_lvl);
   b1_down.SetNumSlots(work_in.GetNumSlots());
@@ -196,6 +207,79 @@ void RunBoot2Iter(const BootContext<uint32_t> &c, Ciphertext<uint32_t> &out,
   NormalizeScaleIfClose(c, out, c.param_.GetScale(corr_lvl));
 }
 
+using Ct32 = Ciphertext<uint32_t>;
+
+// Mirror the shim's two-pass refinement, including its default precision cap.
+// All lanes use the same level so the second pass has the same batch width.
+void RunBootBatch(const BootContext<uint32_t> &ctx, std::vector<Ct32 *> dst,
+                  const std::vector<const Ct32 *> &src,
+                  const EvkMap<uint32_t> &keys, int passes, int precision) {
+  auto boot = [&](std::vector<Ct32 *> &out, const std::vector<const Ct32 *> &in) {
+    if (in.size() == 1)
+      ctx.Boot(*out.front(), *in.front(), keys, false);
+    else
+      ctx.BootBatch(out, in, keys, false);
+  };
+  boot(dst, src);
+  if (passes == 1) return;
+  if (ctx.boot_param_.stc_first_) {
+    ctx.RefineStCFirst(dst, src, keys, precision);
+    return;
+  }
+
+  const size_t n = src.size();
+  const int level = ctx.param_.NPToLevel(src.front()->GetNP());
+  std::vector<Ct32> amp(n), second(n), product(n), correction(n), low(n);
+  std::vector<Ct32 *> second_dst(n), product_dst(n), correction_dst(n);
+  std::vector<const Ct32 *> amp_src(n), second_src(n), product_src(n),
+      correction_src(n), low_src(n);
+  for (size_t i = 0; i < n; ++i) {
+    Ct32 down;
+    ctx.LevelDown(down, *dst[i], level);
+    ctx.SubMultInlineConst(amp[i], *src[i], down, std::ldexp(1., precision), 1.);
+    amp_src[i] = &amp[i];
+    second_dst[i] = &second[i];
+    second_src[i] = &second[i];
+    product_dst[i] = &product[i];
+    product_src[i] = &product[i];
+    correction_dst[i] = &correction[i];
+    correction_src[i] = &correction[i];
+    low_src[i] = &low[i];
+  }
+  boot(second_dst, amp_src);
+  const double inverse = std::ldexp(1., -precision);
+  if (n == 1) {
+    const int l = ctx.param_.NPToLevel(second[0].GetNP());
+    ctx.MultInlineConst(product[0], second[0], inverse, ctx.param_.GetScale(l));
+    ctx.Rescale(correction[0], product[0]);
+  } else {
+    ctx.MultInlineConstBatch(product_dst, second_src, {inverse},
+                             std::vector<int>(n, 0));
+    ctx.RescaleBatch(correction_dst, product_src);
+  }
+  for (size_t i = 0; i < n; ++i)
+    ctx.LevelDown(low[i], *dst[i], ctx.param_.NPToLevel(correction[i].GetNP()));
+  if (n == 1)
+    ctx.Add(*dst[0], low[0], correction[0]);
+  else
+    ctx.AddBatch(dst, low_src, correction_src);
+  for (size_t i = 0; i < n; ++i) dst[i]->SetNumSlots(src[i]->GetNumSlots());
+}
+
+bool EqualCiphertext(const Ct32 &a, const Ct32 &b) {
+  auto equal = [](const auto &x, const auto &y) {
+    if (x.size() != y.size()) return false;
+    HostVector<uint32_t> lhs, rhs;
+    CopyDeviceToHost(lhs, x);
+    CopyDeviceToHost(rhs, y);
+    return cudaDeviceSynchronize() == cudaSuccess &&
+           std::equal(lhs.begin(), lhs.end(), rhs.begin());
+  };
+  return a.GetNP() == b.GetNP() && a.GetScale() == b.GetScale() &&
+         a.GetNumSlots() == b.GetNumSlots() && !a.HasRx() && !b.HasRx() &&
+         equal(a.bx_, b.bx_) && equal(a.ax_, b.ax_);
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
@@ -206,6 +290,12 @@ int main(int argc, char **argv) {
   int warmup = 3;
   int iters = 12;
   bool complex_msg = true;
+  bool check_hot = false;
+  std::vector<int> slot_counts{256, 2048, 8192, 32768};
+  std::vector<int> widths{1, 4, 8};
+  int passes = 0;
+  int precision = 9;
+  int input_level = -1;
 
   for (int i = 1; i < argc; ++i) {
     if (std::strcmp(argv[i], "--param") == 0 && i + 1 < argc) {
@@ -216,11 +306,29 @@ int main(int argc, char **argv) {
       warmup = std::atoi(argv[++i]);
     } else if (std::strcmp(argv[i], "--iters") == 0 && i + 1 < argc) {
       iters = std::atoi(argv[++i]);
+    } else if (std::strcmp(argv[i], "--slots") == 0 && i + 1 < argc) {
+      slot_counts = {std::stoi(argv[++i])};
+    } else if (std::strcmp(argv[i], "--batch") == 0 && i + 1 < argc) {
+      const std::string width = argv[++i];
+      if (width == "all") widths = {1, 2, 3, 4, 5, 6, 7, 8};
+      else widths = {std::stoi(width)};
+    } else if (std::strcmp(argv[i], "--passes") == 0 && i + 1 < argc) {
+      passes = std::stoi(argv[++i]);
+    } else if (std::strcmp(argv[i], "--input-level") == 0 && i + 1 < argc) {
+      input_level = std::stoi(argv[++i]);
+    } else if (std::strcmp(argv[i], "--precision") == 0 && i + 1 < argc) {
+      precision = std::stoi(argv[++i]);
+    } else if (std::strcmp(argv[i], "--check-hot") == 0) {
+      check_hot = true;
     } else if (std::strcmp(argv[i], "--complex") == 0 && i + 1 < argc) {
       complex_msg = std::atoi(argv[++i]) != 0;
     }
   }
 
+  if (warmup < 0 || iters < 1 || widths.front() < 1 || widths.back() > 8 ||
+      passes < 0 || passes > 2 || precision < 4 || precision > 16 ||
+      slot_counts.front() < 1 || slot_counts.back() > 32768 ||
+      (slot_counts.front() & (slot_counts.front() - 1))) return 2;
   std::ifstream jf(param_path);
   if (!jf.is_open()) {
     std::cerr << "ERROR: cannot open " << param_path << std::endl;
@@ -281,6 +389,8 @@ int main(int argc, char **argv) {
   }
   const BootParameter &boot_param = *boot_param_ptr;
 
+  if (input_level != -1 && (input_level < boot_param.GetInputLevel() ||
+                           input_level > boot_param.GetEndLevel())) return 2;
   auto boot_ctx = BootContext<uint32_t>::Create(param, boot_param);
   auto ui = std::make_unique<UserInterface<uint32_t>>(boot_ctx);
 
@@ -320,6 +430,12 @@ int main(int argc, char **argv) {
   const bool run_ops = (mode == "all" || mode == "ops");
 
   EvkRequest req;
+  if (mode == "batch") {
+    for (int slots : slot_counts) {
+      boot_ctx->PrepareEvalSpecialFFT(slots, BootVariant::kNormal);
+      boot_ctx->AddRequiredRotations(req, slots, false);
+    }
+  }
   if (run_full) {
     boot_ctx->PrepareEvalSpecialFFT(32768, BootVariant::kNormal);
     boot_ctx->AddRequiredRotations(req, 32768, false);
@@ -365,6 +481,149 @@ int main(int argc, char **argv) {
   int exit_code = 0;
 
   const int boot_in_lvl = boot_param.GetInputLevel();
+
+  if (mode == "batch") {
+    // Compare the same encrypted inputs before and after promotion. Save
+    // the cold outputs first so no captured graph has to drop a live key.
+    if (check_hot) {
+      const size_t budget = HotEvkBudgetBytes();
+      if (!budget || stc_first || HotEvkUsedBytes() != 0) return 2;
+      struct Case {
+        int slots, pass;
+        std::vector<Ct32> inputs, cold;
+      };
+      std::vector<Case> cases;
+      boot_ctx->SetBootCacheBudget(0);
+      for (int slots : slot_counts) {
+        for (int pass : {1, 2}) {
+          if (passes && pass != passes) continue;
+          const int level = input_level >= 0 ? input_level : pass - 1;
+          Case row{slots, pass, std::vector<Ct32>(widths.back()),
+                   std::vector<Ct32>(widths.back())};
+          for (int lane = 0; lane < widths.back(); ++lane) {
+            encode_encrypt(row.inputs[lane], make_msg(slots), level);
+            RunBootBatch(*boot_ctx, {&row.cold[lane]}, {&row.inputs[lane]},
+                         ui->GetEvkMap(), pass, precision);
+          }
+          cases.push_back(std::move(row));
+        }
+      }
+      if (HotEvkUsedBytes() != 0) return 2;
+      boot_ctx->SetBootCacheBudget(budget);
+      for (const auto &row : cases) {
+        for (int b : widths) {
+          std::vector<Ct32> hot(b);
+          std::vector<Ct32 *> dst;
+          std::vector<const Ct32 *> src;
+          for (int i = 0; i < b; ++i) {
+            dst.push_back(&hot[i]);
+            src.push_back(&row.inputs[i]);
+          }
+          RunBootBatch(*boot_ctx, dst, src, ui->GetEvkMap(), row.pass, precision);
+          int matches = 0;
+          for (int i = 0; i < b; ++i)
+            matches += EqualCiphertext(hot[i], row.cold[i]);
+          json result = {{"slots", row.slots}, {"passes", row.pass},
+                         {"batch", b}, {"identical", matches},
+                         {"hot_bytes", HotEvkUsedBytes()}};
+          std::cout << result.dump() << std::endl;
+          if (matches != b || !HotEvkUsedBytes() || HotEvkUsedBytes() > budget)
+            return 1;
+        }
+      }
+      return cudaDeviceSynchronize() == cudaSuccess ? 0 : 2;
+    }
+    const double prep_mib = CurrentUsedMiB();
+    for (int slots : slot_counts) {
+      for (int pass : {1, 2}) {
+        if (passes && passes != pass) continue;
+        const int lvl = input_level >= 0 ? input_level :
+                        (pass == 1 ? boot_in_lvl : std::max(boot_in_lvl, 1));
+        std::vector<Ct32> inputs(widths.back());
+        std::vector<std::vector<Complex>> messages;
+        // Keep the plaintexts identical across processes without changing
+        // the cryptographic randomness of encryption or key generation.
+        std::mt19937 gen(42 + slots);
+        std::uniform_real_distribution<double> uniform(-0.5, 0.5);
+        for (auto &input : inputs) {
+          messages.emplace_back(slots);
+          for (auto &v : messages.back()) {
+            const double re = uniform(gen);
+            v = Complex(re, complex_msg ? uniform(gen) : 0.);
+          }
+          encode_encrypt(input, messages.back(), lvl);
+        }
+        for (int b : widths) {
+          std::vector<Ct32> outputs(b);
+          std::vector<Ct32 *> dst;
+          std::vector<const Ct32 *> src;
+          for (int i = 0; i < b; ++i) {
+            dst.push_back(&outputs[i]);
+            src.push_back(&inputs[i]);
+          }
+          const auto t = MeasureCudaOp(warmup, iters, [] {}, [&] {
+            RunBootBatch(*boot_ctx, dst, src, ui->GetEvkMap(), pass, precision);
+          });
+          if (cudaDeviceSynchronize() != cudaSuccess || cudaGetLastError() != cudaSuccess)
+            return 2;
+          json lanes = json::array();
+          bool exact = true;
+          std::vector<Complex> expected, obtained;
+          for (int i = 0; i < b; ++i) {
+            if (b > 1) {
+              Ct32 reference;
+              RunBootBatch(*boot_ctx, {&reference}, {src[i]}, ui->GetEvkMap(),
+                           pass, precision);
+              if (!EqualCiphertext(reference, outputs[i])) exact = false;
+            }
+            std::vector<Complex> dec;
+            decrypt_decode(dec, outputs[i]);
+            const auto stats = ComputeError(messages[i], dec);
+            if (!std::isfinite(stats.rms) || stats.max_abs > (pass == 1 ? 1e-2 : 1e-4))
+              exit_code = 1;
+            lanes.push_back({{"rms_bits", stats.rms_bits}, {"snr_db", stats.snr_db}});
+            expected.insert(expected.end(), messages[i].begin(), messages[i].end());
+            obtained.insert(obtained.end(), dec.begin(), dec.end());
+          }
+          const auto e = ComputeError(expected, obtained);
+          for (const auto &out : outputs) {
+            const int expected_level = boot_param.GetEndLevel() - (pass - 1);
+            if (param.NPToLevel(out.GetNP()) != expected_level ||
+                out.GetNumSlots() != slots ||
+                std::abs(out.GetScale() / param.GetScale(expected_level) - 1.) > 1e-8)
+              exit_code = 1;
+          }
+          json result = {{"stc_first", stc_first}, {"complex", complex_msg},
+                         {"slots", slots}, {"passes", pass}, {"batch", b},
+                         {"iterations", iters}, {"warmup", warmup},
+                         {"precision", precision}, {"input_level", lvl},
+                         {"output_level", param.NPToLevel(outputs[0].GetNP())},
+                         {"median_ms_ct", t.median_ms / b}, {"min_ms_ct", t.min_ms / b},
+                         {"p90_ms_ct", t.p90_ms / b}, {"mean_ms_ct", t.mean_ms / b},
+                         {"sampled_used_mib", t.peak_used_mib}, {"prep_mib", prep_mib},
+                         {"rms", e.rms}, {"rms_bits", e.rms_bits}, {"snr_db", e.snr_db},
+                         {"max_abs", e.max_abs}, {"exact", exact}, {"lanes", lanes}};
+#ifdef CHEDDAR_SEEDED_CHACHA_ROUNDS
+          result["rounds"] = CHEDDAR_SEEDED_CHACHA_ROUNDS;
+#endif
+          result["hot_bytes"] = HotEvkUsedBytes();
+          if (std::getenv("CHEDDAR_BENCH_KEYS")) {
+            json keys = json::array();
+            for (const auto &[id, key] : ui->GetEvkMap()) {
+              const size_t bytes = static_cast<size_t>(key.GetBeta()) *
+                  key.GetNP().GetNumTotal() * param.degree_ * sizeof(uint32_t);
+              keys.push_back({id, bytes, key.HasResidentAx(), key.IsBxPacked(),
+                              key.hot_bytes_});
+            }
+            result["keyinfo"] = std::move(keys);
+          }
+          std::cout << result.dump() << std::endl;
+          if (!exact) exit_code = 1;
+        }
+      }
+    }
+    return exit_code;
+  }
 
   if (mode == "all" || mode == "boot1") {
     const int slots = 32768;
